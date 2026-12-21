@@ -1,0 +1,46 @@
+[package]
+name = "fleet-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "fleet_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fleet-worker"
+path = "src/main.rs"
+
+[features]
+default = ["tls"]
+# mTLS WebSocket transport. Without it only the in-memory transport and
+# plain ws:// to loopback (--insecure) are available.
+tls = ["dep:rustls", "dep:tokio-rustls"]
+
+[dependencies]
+fleet-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+toml.workspace = true
+regex = "1.12"
+sha2 = "0.10"
+fastrand = "2.3"
+nix = { version = "0.30", features = ["signal", "fs", "process"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+
+[dev-dependencies]
+tempfile = "3"

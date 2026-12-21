@@ -1,0 +1,575 @@
+//! The test harness's output format and the per-command ledger built from
+//! it (design 8.4, 8.5).
+//!
+//! The harness prints one line per finished command,
+//!
+//! ```text
+//! === <command>: RC=<n|?> [<status>, <secs>s] fails=<k>[ flake=a/b]
+//! ```
+//!
+//! guard lines without an exit status (`=== sig_kick guard: FAIL ...`,
+//! `=== kernel-log: ...`), and one footer per run,
+//!
+//! ```text
+//! boots failed: <a>/<b>; overall: PASS|FAIL
+//! ```
+//!
+//! The task runner adds `runtests rc=<n> <secs>s` after each harness
+//! process, as the wrappers around the harness always did. A shard is only
+//! complete when both final lines were seen for every harness run.
+//!
+//! [`LedgerParser`] is the one parser of that format. The task runner uses
+//! it to classify a run, and [`LedgerObserver`] uses it on the worker side
+//! to turn the output into ledger rows as each command ends.
+
+use crate::tasks::RunnerReport;
+use crate::workspace::LineObserver;
+use fleet_proto::{
+    Accel, CommandResult, CommandStatus, InfraCause, MachineId, TaskId, TaskOutcome, TaskResult,
+};
+use regex::Regex;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// One `=== ` line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub name: String,
+    pub status: CommandStatus,
+    pub rc: Option<i32>,
+    pub seconds: f64,
+    /// The harness's own status word (`ok`, `rc-file`, `timeout`, ...).
+    pub raw_status: String,
+}
+
+fn row_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^=== (.+): RC=(\S+) \[([^,\]]+), ([0-9.]+)s\](?: fails=(.*))?$").unwrap()
+    })
+}
+
+fn guard_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^=== ([^:]+): (.*)$").unwrap())
+}
+
+fn footer_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^boots failed: (\d+)/(\d+); overall: (\w+)\s*$").unwrap())
+}
+
+fn rc_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^runtests rc=(-?\d+) \d+s\s*$").unwrap())
+}
+
+fn accel_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^runtests: arch=\S+ accel=([a-z]+)").unwrap())
+}
+
+/// Parses one `=== ` line. `None` for every other line.
+///
+/// A command is `Ok` only with exit status 0, a status of `ok` or `rc-file`
+/// and no FAIL line counted in its output. A status the harness gives a
+/// command it could not run (`not-run`, `reboot failed`, `error ...`) is
+/// `NotRun`: the command is planned again, it is never a pass.
+pub fn parse_row(line: &str) -> Option<Row> {
+    if let Some(c) = row_re().captures(line) {
+        let rc = c[2].parse::<i32>().ok();
+        let raw = c[3].trim().to_string();
+        let fails = c.get(5).map(|m| m.as_str()).unwrap_or("0");
+        let clean = fails == "0" || fails.starts_with("0 ");
+        let status = match raw.as_str() {
+            "ok" | "rc-file" if rc == Some(0) && clean => CommandStatus::Ok,
+            "skip" => CommandStatus::Skip,
+            "timeout" => CommandStatus::Timeout,
+            "not-run" | "reboot failed" => CommandStatus::NotRun,
+            s if s.starts_with("error") => CommandStatus::NotRun,
+            _ => CommandStatus::Fail,
+        };
+        return Some(Row {
+            name: c[1].to_string(),
+            status,
+            rc,
+            seconds: c[4].parse().unwrap_or(0.0),
+            raw_status: raw,
+        });
+    }
+    // A guard line: the run failed on something that is not a command.
+    let c = guard_re().captures(line)?;
+    Some(Row {
+        name: c[1].trim().to_string(),
+        status: CommandStatus::Fail,
+        rc: None,
+        seconds: 0.0,
+        raw_status: "guard".to_string(),
+    })
+}
+
+/// What a stretch of harness output said besides its rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Signs {
+    pub enospc: bool,
+    pub host_key: bool,
+    pub lost_ssh: bool,
+    pub qemu_missing: bool,
+    pub qemu_stderr: bool,
+    pub boot_failed: bool,
+    pub traceback: bool,
+    pub unknown_suite: Option<String>,
+}
+
+/// Incremental parser of harness output.
+#[derive(Debug, Default)]
+pub struct LedgerParser {
+    pub rows: Vec<Row>,
+    /// `overall:` footers seen.
+    pub footers: u32,
+    /// `runtests rc=` lines seen.
+    pub rc_lines: u32,
+    /// Sum of `a` and `b` over the `boots failed: a/b` footers.
+    pub bad_boots: u32,
+    pub boots: u32,
+    pub overall_fail: bool,
+    pub accel: Option<Accel>,
+    pub signs: Signs,
+}
+
+impl LedgerParser {
+    /// Feeds one line; returns the row it completed, if any.
+    pub fn feed(&mut self, line: &str) -> Option<Row> {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.starts_with("=== ") {
+            let row = parse_row(line)?;
+            self.rows.push(row.clone());
+            return Some(row);
+        }
+        if let Some(c) = footer_re().captures(line) {
+            self.footers += 1;
+            self.bad_boots += c[1].parse::<u32>().unwrap_or(0);
+            self.boots += c[2].parse::<u32>().unwrap_or(0);
+            if &c[3] != "PASS" {
+                self.overall_fail = true;
+            }
+            return None;
+        }
+        if rc_re().is_match(line) {
+            self.rc_lines += 1;
+            return None;
+        }
+        if let Some(c) = accel_re().captures(line) {
+            self.accel = match &c[1] {
+                "kvm" => Some(Accel::Kvm),
+                "hvf" => Some(Accel::Hvf),
+                "tcg" => Some(Accel::Tcg),
+                _ => self.accel,
+            };
+            return None;
+        }
+        self.note_signs(line);
+        None
+    }
+
+    fn note_signs(&mut self, line: &str) {
+        let s = &mut self.signs;
+        // Indented lines quote a test's own output; they describe the guest,
+        // not this host.
+        let own = !line.starts_with(' ') && !line.starts_with('\t');
+        if line.contains("No space left on device") || line.contains("ENOSPC") {
+            s.enospc = true;
+        }
+        if !own {
+            return;
+        }
+        if line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+            || line.contains("Host key verification failed")
+        {
+            s.host_key = true;
+        }
+        if line.starts_with("ssh: connect to host")
+            || line.contains("Connection closed by remote host")
+            || line.contains("Broken pipe") && line.contains("ssh")
+        {
+            s.lost_ssh = true;
+        }
+        if line.contains("qemu-system")
+            && (line.contains("No such file or directory")
+                || line.contains("not found")
+                || line.contains("FileNotFoundError"))
+        {
+            s.qemu_missing = true;
+        }
+        if line.starts_with("[qemu-stderr]") {
+            s.qemu_stderr = true;
+        }
+        if line.starts_with("run ")
+            && (line.contains(": boot failed") || line.contains(": login failed"))
+        {
+            s.boot_failed = true;
+        }
+        if line.starts_with("Traceback (most recent call last)") {
+            s.traceback = true;
+        }
+        if let Some(rest) = line.strip_prefix("unknown suite ") {
+            s.unknown_suite = Some(rest.chars().take(300).collect());
+        }
+    }
+}
+
+/// How one harness process ended, for [`classify`].
+#[derive(Clone, Debug)]
+pub struct RunEnd {
+    /// `None`: the harness could not be started.
+    pub rc: Option<i32>,
+    /// Rows of planned commands in this run.
+    pub planned_rows: usize,
+    /// Any row that is not `Ok` or `Skip`.
+    pub any_bad_row: bool,
+}
+
+/// Decides whether a harness run failed for a reason that says nothing
+/// about the commit (design 8.5). `None`: the rows speak for themselves.
+pub fn classify(p: &LedgerParser, end: &RunEnd) -> Option<(InfraCause, String)> {
+    let s = &p.signs;
+    let Some(rc) = end.rc else {
+        return Some((
+            InfraCause::HarnessCrash,
+            "the harness could not be started".into(),
+        ));
+    };
+    if s.host_key {
+        return Some((
+            InfraCause::HostKeyChanged,
+            "the harness reported a changed host key".into(),
+        ));
+    }
+    let footer = p.footers > 0;
+    if end.planned_rows == 0 {
+        if s.enospc {
+            return Some((
+                InfraCause::Enospc,
+                "no space left on device before the first command".into(),
+            ));
+        }
+        if s.qemu_missing {
+            return Some((
+                InfraCause::QemuMissing,
+                "QEMU is not installed or not in PATH".into(),
+            ));
+        }
+        if s.boot_failed || p.bad_boots > 0 {
+            return Some(if s.qemu_stderr {
+                (
+                    InfraCause::QemuCrashedEarly,
+                    "QEMU exited before the first command".into(),
+                )
+            } else {
+                (
+                    InfraCause::GuestNeverBooted,
+                    "the guest never booted".into(),
+                )
+            });
+        }
+        if s.lost_ssh {
+            return Some((
+                InfraCause::LostSsh,
+                "the connection to the device was lost".into(),
+            ));
+        }
+        if let Some(u) = &s.unknown_suite {
+            return Some((
+                InfraCause::Other,
+                format!("the harness refused the arguments: unknown suite {u}"),
+            ));
+        }
+        if s.traceback || !(0..=1).contains(&rc) || (!footer && rc != 0) {
+            return Some((
+                InfraCause::HarnessCrash,
+                format!("the harness ended (rc={rc}) before the first command finished"),
+            ));
+        }
+        return None;
+    }
+    if s.enospc && (end.any_bad_row || !footer) {
+        return Some((
+            InfraCause::Enospc,
+            "no space left on device during the run".into(),
+        ));
+    }
+    if !footer && (s.traceback || !(0..=1).contains(&rc)) {
+        return Some((
+            InfraCause::HarnessCrash,
+            format!(
+                "the harness crashed (rc={rc}) after {} command(s)",
+                end.planned_rows
+            ),
+        ));
+    }
+    None
+}
+
+/// The worker-side observer of a derived task (see [`crate::tasks`]).
+///
+/// For test tasks it turns the output into ledger rows. For every derived
+/// kind it merges the runner's report into the task result when the task
+/// ends.
+pub struct LedgerObserver {
+    pub task: TaskId,
+    pub machine: MachineId,
+    pub attempt: u32,
+    /// False for kinds without a ledger (plan, build, fetch, manifest).
+    pub ledger: bool,
+    pub report: PathBuf,
+    parser: LedgerParser,
+    sent: Vec<CommandResult>,
+}
+
+impl LedgerObserver {
+    pub fn new(
+        task: TaskId,
+        machine: MachineId,
+        attempt: u32,
+        ledger: bool,
+        report: PathBuf,
+    ) -> Self {
+        Self {
+            task,
+            machine,
+            attempt,
+            ledger,
+            report,
+            parser: LedgerParser::default(),
+            sent: Vec::new(),
+        }
+    }
+}
+
+impl LineObserver for LedgerObserver {
+    fn line(&mut self, line: &str) -> Vec<CommandResult> {
+        if !self.ledger {
+            return Vec::new();
+        }
+        match self.parser.feed(line) {
+            Some(row) => {
+                let r = CommandResult {
+                    task: self.task.clone(),
+                    name: row.name,
+                    status: row.status,
+                    rc: row.rc,
+                    seconds: row.seconds,
+                    ran_host: self.machine.clone(),
+                    accel: self.parser.accel,
+                    attempt: self.attempt,
+                };
+                self.sent.push(r.clone());
+                vec![r]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn finish(&mut self, result: &mut TaskResult) {
+        let report = RunnerReport::load(&self.report);
+        result.commands = std::mem::take(&mut self.sent);
+        if self.parser.footers > 0 {
+            result.boots_seen = Some(self.parser.boots);
+        }
+        match report {
+            Some(rep) => {
+                result.planned = rep.planned;
+                result.key = rep.key;
+                result.key_inputs = rep.key_inputs;
+                result.artifact = rep.artifact;
+                result.final_lines_seen = self.ledger
+                    && rep.invocations > 0
+                    && self.parser.footers == rep.invocations
+                    && self.parser.rc_lines == rep.invocations;
+                if let (TaskOutcome::Completed, Some((cause, detail))) =
+                    (&result.outcome, rep.infra)
+                {
+                    result.outcome = TaskOutcome::Infra { cause, detail };
+                }
+            }
+            // The runner always leaves a report before it exits by itself.
+            // A stopped runner (time limit, cancel) has no exit status here.
+            None => {
+                if let (TaskOutcome::Completed, Some(rc)) = (&result.outcome, result.rc) {
+                    result.outcome = TaskOutcome::Infra {
+                        cause: InfraCause::HarnessCrash,
+                        detail: format!("the task runner ended (rc={rc}) without a report"),
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_follow_the_harness_format() {
+        let r = parse_row("=== /bin/vfstest: RC=0 [ok, 12.3s] fails=0").unwrap();
+        assert_eq!(
+            (r.name.as_str(), r.status, r.rc),
+            ("/bin/vfstest", CommandStatus::Ok, Some(0))
+        );
+        assert_eq!(r.seconds, 12.3);
+        // A pass on the harness's own retry is still a pass.
+        let r = parse_row("=== host:x.py --quick: RC=0 [ok, 3.0s] fails=0 flake=1/2").unwrap();
+        assert_eq!(r.status, CommandStatus::Ok);
+        assert_eq!(r.name, "host:x.py --quick");
+        // Exit status 0 with FAIL lines is not a pass.
+        let r = parse_row("=== a: RC=0 [ok, 1.0s] fails=2 x,y").unwrap();
+        assert_eq!(r.status, CommandStatus::Fail);
+        let r = parse_row("=== a: RC=1 [ok, 1.0s] fails=? rc-only").unwrap();
+        assert_eq!(r.status, CommandStatus::Fail);
+        let r = parse_row("=== a: RC=? [timeout, 300.0s] fails=? rc-only").unwrap();
+        assert_eq!((r.status, r.rc), (CommandStatus::Timeout, None));
+        let r = parse_row("=== a: RC=0 [skip, 0.0s] fails=0").unwrap();
+        assert_eq!(r.status, CommandStatus::Skip);
+        for l in [
+            "=== a: RC=? [not-run, 0.0s] fails=? rc-only",
+            "=== a: RC=? [reboot failed, 0s] fails=? rc-only",
+            "=== a: RC=? [error boom, 0s] fails=? rc-only",
+        ] {
+            assert_eq!(parse_row(l).unwrap().status, CommandStatus::NotRun, "{l}");
+        }
+        // Command names may contain colons.
+        let r = parse_row("=== /bin/sh -c 'echo a: b': RC=0 [ok, 0.1s] fails=0").unwrap();
+        assert_eq!(r.name, "/bin/sh -c 'echo a: b'");
+        // Guard lines fail the run under their own name.
+        let r = parse_row("=== sig_kick guard: FAIL miss=3 (after x)").unwrap();
+        assert_eq!(
+            (r.name.as_str(), r.status),
+            ("sig_kick guard", CommandStatus::Fail)
+        );
+        assert!(parse_row("--- summary").is_none());
+        assert!(parse_row("    | === quoted: RC=0 [ok, 1s] fails=0").is_none());
+    }
+
+    #[test]
+    fn parser_counts_final_lines_and_boots() {
+        let mut p = LedgerParser::default();
+        for l in [
+            "runtests: arch=x86_64 accel=kvm gpu=none scale=1 timeout=300s repeat=1 out=/x",
+            "=== a: RC=0 [ok, 1.0s] fails=0",
+            "boots failed: 0/1; overall: PASS",
+            "runtests rc=0 12s",
+        ] {
+            p.feed(l);
+        }
+        assert_eq!(
+            (p.rows.len(), p.footers, p.rc_lines, p.boots, p.bad_boots),
+            (1, 1, 1, 1, 0)
+        );
+        assert_eq!(p.accel, Some(Accel::Kvm));
+        assert!(!p.overall_fail);
+        p.feed("boots failed: 1/1; overall: FAIL");
+        assert!(p.overall_fail);
+        assert_eq!((p.boots, p.bad_boots), (2, 1));
+    }
+
+    fn run(lines: &[&str], rc: Option<i32>) -> Option<InfraCause> {
+        let mut p = LedgerParser::default();
+        for l in lines {
+            p.feed(l);
+        }
+        let end = RunEnd {
+            rc,
+            planned_rows: p.rows.len(),
+            any_bad_row: p.rows.iter().any(|r| r.status != CommandStatus::Ok),
+        };
+        classify(&p, &end).map(|(c, _)| c)
+    }
+
+    #[test]
+    fn infra_classes() {
+        let foot_fail = "boots failed: 1/1; overall: FAIL";
+        assert_eq!(
+            run(
+                &["run 0: boot failed (attempt 2): timeout", foot_fail],
+                Some(1)
+            ),
+            Some(InfraCause::GuestNeverBooted)
+        );
+        assert_eq!(
+            run(
+                &[
+                    "run 0: boot failed (attempt 2): x",
+                    "[qemu-stderr] qemu: could not open",
+                    foot_fail
+                ],
+                Some(1)
+            ),
+            Some(InfraCause::QemuCrashedEarly)
+        );
+        assert_eq!(
+            run(
+                &["FileNotFoundError: [Errno 2] No such file or directory: 'qemu-system-x86_64'"],
+                Some(1)
+            ),
+            Some(InfraCause::QemuMissing)
+        );
+        assert_eq!(
+            run(&["OSError: [Errno 28] No space left on device"], Some(1)),
+            Some(InfraCause::Enospc)
+        );
+        assert_eq!(
+            run(&["Traceback (most recent call last):", "  File x"], Some(1)),
+            Some(InfraCause::HarnessCrash)
+        );
+        assert_eq!(run(&[], None), Some(InfraCause::HarnessCrash));
+        assert_eq!(
+            run(
+                &["@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @"],
+                Some(255)
+            ),
+            Some(InfraCause::HostKeyChanged)
+        );
+        assert_eq!(
+            run(
+                &["ssh: connect to host device port 22: No route to host"],
+                Some(255)
+            ),
+            Some(InfraCause::LostSsh)
+        );
+        // A command that ran and failed is a test failure.
+        assert_eq!(
+            run(
+                &[
+                    "=== a: RC=1 [ok, 1.0s] fails=1 x",
+                    "boots failed: 0/1; overall: FAIL"
+                ],
+                Some(1)
+            ),
+            None
+        );
+        // ... unless the disk filled up under it.
+        assert_eq!(
+            run(
+                &[
+                    "=== a: RC=1 [ok, 1.0s] fails=1 x",
+                    "write: No space left on device",
+                    "boots failed: 0/1; overall: FAIL"
+                ],
+                Some(1)
+            ),
+            Some(InfraCause::Enospc)
+        );
+        // A crash after some commands.
+        assert_eq!(
+            run(
+                &[
+                    "=== a: RC=0 [ok, 1.0s] fails=0",
+                    "Traceback (most recent call last):"
+                ],
+                Some(1)
+            ),
+            Some(InfraCause::HarnessCrash)
+        );
+    }
+}

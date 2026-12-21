@@ -1,0 +1,1442 @@
+//! The real task kinds, end to end over the in-memory transport: a test
+//! plays the server, a tiny git repository plays the source tree, a shell
+//! script plays the build and another one the test harness (same output
+//! format, with faults on request). No QEMU, no real tree.
+//!
+//! Children are the worker binary in its task-runner mode, `git` and `sh`,
+//! all short-lived and inside the test's temporary directory.
+
+use fleet_proto::*;
+use fleet_worker::cache::{ArtifactId, Cache};
+use fleet_worker::exec::{signal_group, ProcRecord};
+use fleet_worker::guard::FsGuard;
+use fleet_worker::outbox::seq_of;
+use fleet_worker::store::{ArtifactStore, HttpStoreCfg, MemoryStore, StoreError};
+use fleet_worker::tasks::{RunnerConfig, RunnerHooks};
+use fleet_worker::workspace::TaskHooks;
+use fleet_worker::{
+    memory_transport, shutdown_pair, MemoryPeer, ShutdownTrigger, Worker, WorkerOptions,
+};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+
+const WAIT: Duration = Duration::from_secs(60);
+const EXE: &str = env!("CARGO_BIN_EXE_fleet-worker");
+
+const BUILD_SH: &str = r#"#!/bin/sh
+# Fake build script: release only, like the real one.
+arch=
+while [ $# -gt 0 ]; do case $1 in
+  --arch) arch=$2; shift 2;;
+  *) echo "unknown option $1"; exit 1;;
+esac; done
+[ "$LEANDROS_IMAGE_STRICT" = 1 ] || { echo "strict image mode is off"; exit 9; }
+[ -n "$FAKE_COUNT" ] && echo build >> "$FAKE_COUNT"
+case "$FAKE_BUILD_FAULT" in
+  fail) echo "error: could not compile kernel"; exit 101;;
+  enospc) echo "write error: No space left on device"; exit 1;;
+esac
+[ -d ../brush ] || { echo "sibling ../brush missing"; exit 8; }
+sha=$(git rev-parse HEAD)
+mkdir -p target/final-$arch
+printf 'KERNEL tag=%s\n' "$(echo $sha | cut -c1-10)" > target/final-$arch/kernel
+[ "$FAKE_BUILD_FAULT" = stalekernel ] && echo "KERNEL tag=old" > target/final-$arch/kernel
+echo "image $arch $(cat kernel/main.rs)" > disk-$arch.img
+[ "$FAKE_BUILD_FAULT" = nolist ] || echo "sha256 mode uid gid size path" > disk-$arch.img.files
+echo "built $arch"
+"#;
+
+const HARNESS_SH: &str = r#"#!/bin/sh
+# Fake test harness: the argument and output format of the real one.
+arch=$1; tag=$2; shift 2
+suites=; only=; list=
+while [ $# -gt 0 ]; do case $1 in
+  --suite) suites="$suites $2"; shift 2;;
+  --only) only=$2; shift 2;;
+  --list) list=1; shift;;
+  --cmdline) shift 2;;
+  *) echo "bad argument $1"; exit 2;;
+esac; done
+[ -n "$suites" ] || suites=regress
+cmds=$(mktemp)
+for s in $suites; do case $s in
+  regress) printf '%s\n' "/bin/vfstest" "/bin/nettest --quick" "host:own.sh" "host:shared.sh" >> $cmds;;
+  net) printf '%s\n' "/bin/udptest" >> $cmds;;
+  empty) ;;
+  *) echo "unknown suite '$s'; known: regress, net, empty"; rm -f $cmds; exit 2;;
+esac; done
+if [ -n "$only" ]; then f=$(mktemp); grep -xF -f "$only" $cmds > $f; mv $f $cmds; fi
+if [ -n "$list" ]; then cat $cmds; rm -f $cmds; exit 0; fi
+case "$FAKE_FAULT" in
+  crash) echo "Traceback (most recent call last):"; echo '  File "runtests.py", line 1, in <module>'; exit 1;;
+  enospc) echo "OSError: [Errno 28] No space left on device"; exit 1;;
+  noqemu) echo "FileNotFoundError: [Errno 2] No such file or directory: 'qemu-system-$arch'"; exit 1;;
+  hostkey) echo "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @"; exit 255;;
+  noboot) echo "run 0: boot failed (attempt 1): timeout waiting for login"; echo "boots failed: 1/1; overall: FAIL"; exit 1;;
+  qemucrash) echo "run 0: boot failed (attempt 1): qemu exited"; echo "[qemu-stderr] qemu-system: cannot set up guest memory"; echo "boots failed: 1/1; overall: FAIL"; exit 1;;
+esac
+[ -s disk-$arch.img ] || { echo "run 0: boot failed (attempt 1): no image"; echo "boots failed: 1/1; overall: FAIL"; exit 1; }
+echo "runtests: arch=$arch accel=kvm gpu=none scale=1 timeout=300s repeat=1 out=$FFSESSION_OUT/tests-$tag"
+[ -n "$FAKE_BOOTLOG" ] && echo boot >> "$FAKE_BOOTLOG"
+bad=0
+while IFS= read -r c; do
+  [ "$FAKE_DROP" = "$c" ] && continue
+  [ "$FAKE_HANG" = "$c" ] && sleep 60
+  if [ "$FAKE_FAIL" = "$c" ]; then echo "=== $c: RC=1 [ok, 0.2s] fails=1 boom"; echo "    | FAIL boom"; bad=1
+  else echo "=== $c: RC=0 [ok, 0.1s] fails=0"; fi
+done < $cmds
+rm -f $cmds
+[ "$FAKE_FAULT" = guard ] && { echo "=== sig_kick guard: FAIL miss=1 (after x): # sigfast miss 1"; bad=1; }
+[ "$FAKE_FAULT" = overallfail ] && bad=1
+[ "$FAKE_FAULT" = nofinal ] && exit 0
+echo "--- summary"
+b=1; [ "$FAKE_FAULT" = boots2 ] && b=2
+if [ $bad = 0 ]; then echo "boots failed: 0/$b; overall: PASS"; exit 0; fi
+echo "boots failed: 0/$b; overall: FAIL"; exit 1
+"#;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn write(path: &Path, text: &str, exec: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    if exec {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn commit(repo: &Path, msg: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", msg]);
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+/// `<base>/siblings/{leandros (the mirror), brush}`. Returns the first sha.
+fn fake_repo(base: &Path) -> String {
+    let m = base.join("siblings/leandros");
+    std::fs::create_dir_all(&m).unwrap();
+    git(&m, &["init", "-q", "-b", "main"]);
+    write(&m.join("scripts/build-all.sh"), BUILD_SH, true);
+    write(
+        &m.join("scripts/imgmanifest.py"),
+        "# strict packer mode\n",
+        false,
+    );
+    write(
+        &m.join("ports/alpine/toolchain.lock"),
+        "clang 19.1.0 sha256:aaaa\n",
+        false,
+    );
+    write(&m.join("ports/foo/build.sh"), "cp -r ../brush out\n", true);
+    write(&m.join("harness/runtests.sh"), HARNESS_SH, true);
+    write(
+        &m.join("harness/own.sh"),
+        "#!/bin/sh\n# boots its own VM: cmd_start(arch)\n",
+        true,
+    );
+    write(&m.join("harness/shared.sh"), "#!/bin/sh\n", true);
+    write(&m.join("kernel/main.rs"), "fn main() {}\n", false);
+    write(&m.join("README.md"), "# fake\n", false);
+    let sha = commit(&m, "first");
+    let b = base.join("siblings/brush");
+    std::fs::create_dir_all(&b).unwrap();
+    git(&b, &["init", "-q", "-b", "main"]);
+    write(&b.join("src/lib.rs"), "// brush\n", false);
+    commit(&b, "brush");
+    sha
+}
+
+fn runner_cfg(base: &Path, farm: &Path) -> RunnerConfig {
+    let mut c = RunnerConfig::new(
+        base.join("siblings/leandros").to_str().unwrap(),
+        farm.join("cache").to_str().unwrap(),
+        "harness/runtests.sh",
+    );
+    c.harness_interpreter = "sh".into();
+    c.key_never_inputs = vec!["docs".into(), "harness".into()];
+    c.artifact_files = vec![
+        "disk-{arch}.img".into(),
+        "disk-{arch}.img.files".into(),
+        "target/final-{arch}/kernel".into(),
+        "?target/kconfig-{arch}/.config".into(),
+    ];
+    c.strict_files = vec!["disk-{arch}.img.files".into()];
+    c.sibling_floor = vec!["brush".into()];
+    c.boot_timeout_s = 0;
+    c.lock3_poll_ms = 50;
+    c.env.insert(
+        "FAKE_COUNT".into(),
+        base.join("builds.log").to_str().unwrap().into(),
+    );
+    c.env.insert(
+        "FAKE_BOOTLOG".into(),
+        base.join("boots.log").to_str().unwrap().into(),
+    );
+    c
+}
+
+// ---- a loopback HTTP front for the in-memory artifact store
+
+struct TestStore {
+    mem: Arc<MemoryStore>,
+    base: String,
+}
+
+fn unpct(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn serve_one(mem: &MemoryStore, stream: std::net::TcpStream) -> std::io::Result<()> {
+    let mut r = BufReader::new(stream.try_clone()?);
+    let mut w = stream;
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    let (method, path) = (
+        parts.next().unwrap_or("").to_string(),
+        parts.next().unwrap_or("").to_string(),
+    );
+    let mut headers = BTreeMap::new();
+    loop {
+        line.clear();
+        r.read_line(&mut line)?;
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let mut body = vec![
+        0u8;
+        headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    ];
+    r.read_exact(&mut body)?;
+    let mut answer = |status: &str, len: u64, data: &[u8]| -> std::io::Result<()> {
+        write!(
+            w,
+            "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        )?;
+        w.write_all(data)?;
+        w.flush()
+    };
+    let segs: Vec<String> = path.trim_start_matches('/').split('/').map(unpct).collect();
+    if segs.len() < 7 || segs[..3] != ["worker", "v1", "artifacts"] {
+        return answer("404 Not Found", 0, b"");
+    }
+    let board = (segs[5] != "-").then(|| segs[5].clone());
+    let Ok(arch) = segs[4].parse::<Arch>() else {
+        return answer("400 Bad Request", 0, b"");
+    };
+    let Ok(id) = ArtifactId::new(&BuildKey::new(segs[3].clone()), arch, board.as_deref()) else {
+        return answer("400 Bad Request", 0, b"");
+    };
+    if segs[6] == "record" {
+        return match method.as_str() {
+            "PUT" => match serde_json::from_slice::<ArtifactRecord>(&body) {
+                Ok(rec) => {
+                    mem.put_record(&id, &rec).unwrap();
+                    answer("204 No Content", 0, b"")
+                }
+                Err(_) => answer("400 Bad Request", 0, b""),
+            },
+            _ => match mem.get_record(&id).unwrap() {
+                Some(rec) => {
+                    let j = serde_json::to_vec(&rec).unwrap();
+                    answer("200 OK", j.len() as u64, &j)
+                }
+                None => answer("404 Not Found", 0, b""),
+            },
+        };
+    }
+    let file = segs[7..].join("/");
+    match method.as_str() {
+        "HEAD" => match mem.stored_len(&id, &file).unwrap() {
+            Some(n) => answer("200 OK", n, b""),
+            None => answer("404 Not Found", 0, b""),
+        },
+        "PUT" => {
+            let (offset, total) = match headers.get("content-range") {
+                Some(cr) => {
+                    let cr = cr.trim_start_matches("bytes ");
+                    let (range, total) = cr.split_once('/').unwrap();
+                    (
+                        range.split('-').next().unwrap().parse().unwrap(),
+                        total.parse().unwrap(),
+                    )
+                }
+                None => (0u64, body.len() as u64),
+            };
+            match mem.put_range(&id, &file, offset, total, &mut &body[..]) {
+                Ok(()) => answer("204 No Content", 0, b""),
+                Err(StoreError::Status(..)) => answer("409 Conflict", 0, b""),
+                // An injected cut: the connection just dies.
+                Err(_) => Ok(()),
+            }
+        }
+        _ => {
+            let Some(have) = mem.stored_len(&id, &file).unwrap() else {
+                return answer("404 Not Found", 0, b"");
+            };
+            let offset: u64 = headers
+                .get("range")
+                .and_then(|v| {
+                    v.trim_start_matches("bytes=")
+                        .trim_end_matches('-')
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0);
+            let mut data = Vec::new();
+            // On an injected cut only part of the promised body is sent.
+            let _ = mem.get_range(&id, &file, offset, &mut data);
+            let status = if offset > 0 {
+                "206 Partial Content"
+            } else {
+                "200 OK"
+            };
+            answer(status, have - offset, &data)
+        }
+    }
+}
+
+fn test_store() -> TestStore {
+    let mem = Arc::new(MemoryStore::default());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let m = mem.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let _ = serve_one(&m, s);
+        }
+    });
+    TestStore { mem, base }
+}
+
+// ---- the worker under test
+
+struct Host {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    farm: PathBuf,
+    state: PathBuf,
+    sha: String,
+    cfg: RunnerConfig,
+    receives_images: bool,
+    peer: MemoryPeer,
+    _trigger: ShutdownTrigger,
+    run: JoinHandle<anyhow::Result<()>>,
+    next_id: u32,
+}
+
+struct Done {
+    result: TaskResult,
+    rows: Vec<CommandResult>,
+    log: String,
+}
+
+impl Done {
+    fn infra(&self) -> (InfraCause, &str) {
+        match &self.result.outcome {
+            TaskOutcome::Infra { cause, detail } => (*cause, detail.as_str()),
+            o => panic!("expected an infra outcome, got {o:?}\n{}", self.log),
+        }
+    }
+    fn completed(&self) {
+        assert_eq!(self.result.outcome, TaskOutcome::Completed, "{}", self.log);
+    }
+    fn status(&self, name: &str) -> Option<CommandStatus> {
+        self.rows.iter().find(|r| r.name == name).map(|r| r.status)
+    }
+}
+
+impl Host {
+    async fn new(
+        name: &str,
+        receives_images: bool,
+        store: Option<&TestStore>,
+        tweak: impl FnOnce(&mut RunnerConfig, &Path),
+    ) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let farm = base.join("farm");
+        let state = base.join("state");
+        std::fs::create_dir_all(&farm).unwrap();
+        let sha = fake_repo(&base);
+        let mut cfg = runner_cfg(&base, &farm);
+        tweak(&mut cfg, &base);
+        let hooks = RunnerHooks::new(
+            cfg.clone(),
+            PathBuf::from(EXE),
+            name,
+            state.clone(),
+            store.map(|s| HttpStoreCfg {
+                base: s.base.clone(),
+                ca: None,
+                cert: None,
+                key: None,
+            }),
+        );
+        let mut o = WorkerOptions::new(
+            name,
+            state.clone(),
+            vec![farm.to_str().unwrap().to_string()],
+        );
+        o.heartbeat = Duration::from_millis(100);
+        o.kill_grace = Duration::from_millis(500);
+        o.log_poll = Duration::from_millis(20);
+        o.backoff_min = Duration::from_millis(20);
+        o.backoff_max = Duration::from_millis(100);
+        o.disk_floor_gb = 0;
+        o.hooks = Arc::new(hooks);
+        let (connector, mut listener) = memory_transport();
+        let (trigger, shutdown) = shutdown_pair();
+        let worker = Worker::new(o).await.unwrap();
+        let run = tokio::spawn(worker.run(connector, shutdown));
+        let mut peer = tokio::time::timeout(WAIT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let last_seq = match tokio::time::timeout(WAIT, peer.rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            WorkerMsg::Hello { last_seq, .. } => last_seq,
+            other => panic!("first frame must be Hello, got {other:?}"),
+        };
+        peer.tx
+            .send(ServerMsg::Welcome {
+                proto: PROTO_VERSION,
+                policy: MachinePolicy {
+                    receives_images,
+                    max_guests: 4,
+                    max_parallel_builds: 2,
+                    reserved_cpus: 0,
+                    disk_floor_gb: 0,
+                    farm_roots: vec![farm.to_str().unwrap().to_string()],
+                    protected_paths: vec![],
+                    never_reboot: false,
+                },
+                scrub: ScrubConfig::default(),
+                acked_seq: last_seq,
+                stop: vec![],
+            })
+            .await
+            .unwrap();
+        Self {
+            _tmp: tmp,
+            base,
+            farm,
+            state,
+            sha,
+            cfg,
+            receives_images,
+            peer,
+            _trigger: trigger,
+            run,
+            next_id: 0,
+        }
+    }
+
+    async fn desk() -> Self {
+        Self::new("desk", false, None, |_, _| {}).await
+    }
+
+    fn mirror(&self) -> PathBuf {
+        self.base.join("siblings/leandros")
+    }
+
+    fn spec(&mut self, kind: TaskKind) -> TaskSpec {
+        self.next_id += 1;
+        TaskSpec {
+            id: TaskId::new(format!("j-1.t{}", self.next_id)),
+            job: JobId::new("j-1"),
+            kind,
+            sha: Sha::new(self.sha.clone()),
+            requirements: Requirements {
+                arch: Arch::X86_64,
+                accel: vec![],
+                cpus: 1,
+                mem_mb: 16,
+                disk_mb: 1,
+                guests: 0,
+                exclusive: Exclusive::None,
+                image_policy: if self.receives_images {
+                    ImagePolicy::MayReceive
+                } else {
+                    ImagePolicy::BuildHere
+                },
+                needs_cargo: false,
+                pin: None,
+            },
+            depends_on: vec![],
+            commands: vec![],
+            argv: vec![],
+            env: Default::default(),
+            key: None,
+            board: None,
+            timeout_s: 120,
+            command_timeouts: Default::default(),
+            keep: false,
+            attempt: 1,
+            upload: false,
+        }
+    }
+
+    async fn offer(&mut self, spec: TaskSpec) {
+        self.peer
+            .tx
+            .send(ServerMsg::Offer {
+                task: Box::new(spec),
+                lease_expires: fleet_worker::now_ts() + 600,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Reads and acknowledges until the task is done.
+    async fn finish(&mut self, task: &TaskId) -> Done {
+        let mut rows = Vec::new();
+        let mut log = String::new();
+        loop {
+            let m = tokio::time::timeout(WAIT, self.peer.rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no message in time; log so far:\n{log}"))
+                .expect("worker hung up");
+            if let Some(seq) = seq_of(&m) {
+                self.peer.tx.send(ServerMsg::Ack { seq }).await.unwrap();
+            }
+            match m {
+                WorkerMsg::Log { data, .. } => log.push_str(&data),
+                WorkerMsg::Command { result, .. } => rows.push(result),
+                WorkerMsg::TaskRefused { reason, .. } => panic!("offer refused: {reason}"),
+                WorkerMsg::TaskDone { result, .. } if &result.task == task => {
+                    return Done { result, rows, log };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn run(&mut self, spec: TaskSpec) -> Done {
+        let id = spec.id.clone();
+        self.offer(spec).await;
+        self.finish(&id).await
+    }
+
+    async fn plan(&mut self) -> Done {
+        let s = self.spec(TaskKind::Plan);
+        let d = self.run(s).await;
+        d.completed();
+        assert_eq!(d.result.rc, Some(0), "{}", d.log);
+        d
+    }
+
+    /// Builds the current sha; returns the key.
+    async fn build(&mut self) -> BuildKey {
+        let s = self.spec(TaskKind::Build);
+        let d = self.run(s).await;
+        d.completed();
+        assert_eq!(d.result.rc, Some(0), "{}", d.log);
+        d.result.key.clone().unwrap()
+    }
+
+    fn shard(&mut self, key: &BuildKey, planned: &[PlannedCommand]) -> TaskSpec {
+        let mut s = self.spec(TaskKind::TestShard);
+        s.key = Some(key.clone());
+        s.commands = planned.to_vec();
+        s
+    }
+
+    fn builds(&self) -> usize {
+        std::fs::read_to_string(self.base.join("builds.log"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn boots(&self) -> usize {
+        std::fs::read_to_string(self.base.join("boots.log"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn cache(&self) -> Cache {
+        self.cfg.cache()
+    }
+
+    fn id(&self, key: &BuildKey, board: Option<&str>) -> ArtifactId {
+        ArtifactId::new(key, Arch::X86_64, board).unwrap()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.run.abort();
+        // Whatever a failed test left running: stop it, by its record only.
+        if let Ok(rd) = std::fs::read_dir(self.state.join("tasks")) {
+            for e in rd.flatten() {
+                if let Some(rec) = ProcRecord::load(&e.path()) {
+                    let _ = signal_group(&rec, nix::sys::signal::Signal::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let end = tokio::time::Instant::now() + WAIT;
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < end,
+            "timed out waiting for: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn names(p: &[PlannedCommand]) -> Vec<&str> {
+    p.iter().map(|c| c.name.as_str()).collect()
+}
+
+// ---- plan and the build key
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_lists_the_commands_and_keys_the_commit() {
+    let mut h = Host::desk().await;
+    let d = h.plan().await;
+    assert_eq!(
+        names(&d.result.planned),
+        vec![
+            "/bin/vfstest",
+            "/bin/nettest --quick",
+            "host:own.sh",
+            "host:shared.sh"
+        ]
+    );
+    for c in &d.result.planned {
+        assert_eq!(
+            (c.suite.as_str(), c.boot_group.as_str()),
+            ("regress", "regress")
+        );
+        // Declared by the script at this sha, as the harness itself reads it.
+        assert_eq!(c.self_boots, c.name == "host:own.sh", "{}", c.name);
+    }
+    let key = d.result.key.clone().expect("a plan reports the key");
+    assert_eq!(key.as_str().len(), 64);
+    let inputs: Vec<&str> = d
+        .result
+        .key_inputs
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    for want in [
+        "arch",
+        "board",
+        "toolchain.lock",
+        "tree:kernel",
+        "tree:scripts",
+        "srchash:ports/foo",
+        "sibling:brush",
+    ] {
+        assert!(inputs.contains(&want), "{want} missing in {inputs:?}");
+    }
+    assert!(!inputs.iter().any(|n| n.contains("README")), "{inputs:?}");
+
+    // Two suites; a second worktree of the same sha gives the same key.
+    let mut s = h.spec(TaskKind::Plan);
+    s.env.insert("FLEET_SUITES".into(), "net regress".into());
+    let d2 = h.run(s).await;
+    d2.completed();
+    assert_eq!(d2.result.planned.len(), 5);
+    assert_eq!(d2.result.planned[0].name, "/bin/udptest");
+    assert_eq!(d2.result.planned[0].boot_group, "net");
+    assert_eq!(d2.result.key, Some(key.clone()));
+    assert_eq!(d2.result.key_inputs, d.result.key_inputs);
+
+    // The mirror was only read: no extra worktree, no stash, clean, same HEAD.
+    let m = h.mirror();
+    assert_eq!(git(&m, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(git(&m, &["stash", "list"]), "");
+    assert_eq!(git(&m, &["status", "--porcelain"]), "");
+    assert_eq!(git(&m, &["rev-parse", "HEAD"]), h.sha);
+    // The workspaces go once the server has everything.
+    let ws = h.farm.join("ws");
+    eventually("workspaces collected", || {
+        std::fs::read_dir(&ws)
+            .map(|d| d.count() == 0)
+            .unwrap_or(true)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_follows_the_toolchain_lock_and_ignores_docs() {
+    let mut h = Host::desk().await;
+    let m = h.mirror();
+    let k1 = h.plan().await.result.key.unwrap();
+
+    // A docs-only commit, also deep in the tree and in a port.
+    write(&m.join("README.md"), "# fake, edited\n", false);
+    write(&m.join("kernel/NOTES.md"), "notes\n", false);
+    write(&m.join("ports/foo/README.md"), "port notes\n", false);
+    write(&m.join("docs/design.txt"), "design\n", false);
+    h.sha = commit(&m, "docs");
+    let k2 = h.plan().await.result.key.unwrap();
+    assert_eq!(k1, k2, "a docs-only change must not move the key");
+
+    // The toolchain lock moves it, and the input list says so.
+    let before = h.plan().await.result.key_inputs;
+    write(
+        &m.join("ports/alpine/toolchain.lock"),
+        "clang 20.0.0 sha256:bbbb\n",
+        false,
+    );
+    h.sha = commit(&m, "toolchain");
+    let d = h.plan().await;
+    let k3 = d.result.key.clone().unwrap();
+    assert_ne!(k2, k3);
+    let diff = fleet_worker::buildkey::diff_inputs(&d.result.key_inputs, &before);
+    assert!(
+        diff.iter().any(|l| l.starts_with("toolchain.lock: ")),
+        "{diff:?}"
+    );
+
+    // A sibling checkout the build reads moves it too.
+    write(
+        &h.base.join("siblings/brush/src/lib.rs"),
+        "// brush 2\n",
+        false,
+    );
+    commit(&h.base.join("siblings/brush"), "brush 2");
+    let k4 = h.plan().await.result.key.unwrap();
+    assert_ne!(k3, k4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_scan_gives_no_key() {
+    let mut h = Host::desk().await;
+    // The sibling checkout is broken: its HEAD cannot be read.
+    let dotgit = h.base.join("siblings/brush/.git");
+    std::fs::remove_dir_all(&dotgit).unwrap();
+    std::fs::create_dir(&dotgit).unwrap();
+    let s = h.spec(TaskKind::Plan);
+    let d = h.run(s).await;
+    let (cause, detail) = d.infra();
+    assert_eq!(cause, InfraCause::Other);
+    assert!(
+        detail.contains("build key scan failed") && detail.contains("brush"),
+        "{detail}"
+    );
+    assert_eq!(d.result.key, None, "never a guessed key");
+    assert!(d.result.key_inputs.is_empty() && d.result.planned.is_empty());
+    // A build fails the same way, before it builds anything.
+    let s = h.spec(TaskKind::Build);
+    let d = h.run(s).await;
+    assert_eq!(d.infra().0, InfraCause::Other);
+    assert_eq!(h.builds(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_or_empty_suite_fails_the_plan() {
+    let mut h = Host::desk().await;
+    let mut s = h.spec(TaskKind::Plan);
+    s.env.insert("FLEET_SUITES".into(), "regress nosuch".into());
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.rc, Some(2));
+    assert!(d.result.planned.is_empty());
+    assert!(
+        d.log.contains("plan FAILED: unknown suite 'nosuch'"),
+        "{}",
+        d.log
+    );
+
+    let mut s = h.spec(TaskKind::Plan);
+    s.env.insert("FLEET_SUITES".into(), "empty".into());
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.rc, Some(3), "an empty list is never a success");
+    assert!(d.result.planned.is_empty());
+    assert!(d.log.contains("lists no commands"), "{}", d.log);
+}
+
+// ---- build
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_stores_the_artifact_and_a_second_build_is_a_cache_hit() {
+    let mut h = Host::desk().await;
+    let planned_key = h.plan().await.result.key.unwrap();
+    let mut s = h.spec(TaskKind::Build);
+    s.key = Some(planned_key.clone());
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.rc, Some(0), "{}", d.log);
+    assert_eq!(
+        d.result.key,
+        Some(planned_key.clone()),
+        "plan and build agree on the key"
+    );
+    assert!(d.log.contains("built x86_64"), "{}", d.log);
+    let rec = d
+        .result
+        .artifact
+        .clone()
+        .expect("a build reports its artifact");
+    assert_eq!(
+        (rec.key.clone(), rec.arch, rec.board.clone(), rec.kind),
+        (
+            planned_key.clone(),
+            Arch::X86_64,
+            None,
+            ArtifactKind::ImageSet
+        )
+    );
+    assert_eq!(rec.built_on.as_str(), "desk");
+    assert_eq!(rec.kernel_tag.as_deref(), Some(&h.sha[..10]));
+    let mut paths: Vec<&str> = rec.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            "disk-x86_64.img",
+            "disk-x86_64.img.files",
+            "target/final-x86_64/kernel"
+        ]
+    );
+    assert!(rec.files.iter().all(|f| f.sha256.len() == 64 && f.size > 0));
+    let id = h.id(&planned_key, None);
+    let cache = h.cache();
+    assert!(cache.entry_dir(&id).join(".complete").is_file());
+    cache.verify(&id, &cache.lookup(&id).unwrap()).unwrap();
+    assert_eq!(h.builds(), 1);
+
+    // Same key again: nothing is built.
+    let s = h.spec(TaskKind::Build);
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.artifact, Some(rec));
+    assert!(d.log.contains("build: cached"), "{}", d.log);
+    assert_eq!(h.builds(), 1, "a cache hit skips the build");
+
+    // A damaged cache entry is not a hit.
+    std::fs::write(cache.files_dir(&id).join("disk-x86_64.img"), b"bitrot").unwrap();
+    let s = h.spec(TaskKind::Build);
+    let d = h.run(s).await;
+    d.completed();
+    assert!(d.log.contains("integrity check"), "{}", d.log);
+    assert_eq!(h.builds(), 2);
+    cache.verify(&id, &cache.lookup(&id).unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_whose_key_differs_from_the_plan_names_the_inputs() {
+    let mut h = Host::desk().await;
+    let planned = h.plan().await;
+    // The sibling moves between the plan and the build.
+    write(
+        &h.base.join("siblings/brush/src/lib.rs"),
+        "// moved\n",
+        false,
+    );
+    commit(&h.base.join("siblings/brush"), "moved");
+    let mut s = h.spec(TaskKind::Build);
+    s.key = planned.result.key.clone();
+    let d = h.run(s).await;
+    let (cause, detail) = d.infra();
+    assert_eq!(cause, InfraCause::Other);
+    assert!(detail.contains("build key mismatch"), "{detail}");
+    assert!(
+        detail.contains("sibling:brush: "),
+        "the moved input is named: {detail}"
+    );
+    assert!(
+        !detail.contains("tree:kernel"),
+        "only the differing inputs: {detail}"
+    );
+    assert_ne!(d.result.key, planned.result.key);
+    assert!(!d.result.key_inputs.is_empty());
+    assert_eq!(h.builds(), 0, "nothing was built under a wrong key");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_builds_store_nothing() {
+    let mut h = Host::desk().await;
+    for (fault, rc) in [("fail", 101), ("nolist", 96), ("stalekernel", 96)] {
+        let mut s = h.spec(TaskKind::Build);
+        s.env.insert("FAKE_BUILD_FAULT".into(), fault.into());
+        let d = h.run(s).await;
+        d.completed();
+        assert_eq!(d.result.rc, Some(rc), "{fault}: {}", d.log);
+        assert!(d.result.artifact.is_none(), "{fault}");
+        assert!(d.log.contains("build FAILED"), "{fault}: {}", d.log);
+        let key = d.result.key.clone().unwrap();
+        assert!(h.cache().lookup(&h.id(&key, None)).is_none(), "{fault}");
+    }
+    let mut s = h.spec(TaskKind::Build);
+    s.env.insert("FAKE_BUILD_FAULT".into(), "enospc".into());
+    let d = h.run(s).await;
+    assert_eq!(d.infra().0, InfraCause::Enospc);
+    // A commit without the strict packer mode cannot be built here.
+    let m = h.mirror();
+    std::fs::remove_file(m.join("scripts/imgmanifest.py")).unwrap();
+    h.sha = commit(&m, "no strict mode");
+    let before = h.builds();
+    let s = h.spec(TaskKind::Build);
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.rc, Some(97), "{}", d.log);
+    assert_eq!(h.builds(), before);
+}
+
+// ---- tests
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shard_reports_one_row_per_command_and_both_final_lines() {
+    let mut h = Host::desk().await;
+    let planned = h.plan().await.result.planned;
+    let key = h.build().await;
+    let mut s = h.shard(&key, &planned);
+    s.env
+        .insert("FAKE_FAIL".into(), "/bin/nettest --quick".into());
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.rows.len(), 4, "{}", d.log);
+    assert_eq!(
+        d.result.commands, d.rows,
+        "the result repeats the streamed rows"
+    );
+    assert_eq!(d.status("/bin/vfstest"), Some(CommandStatus::Ok));
+    assert_eq!(d.status("/bin/nettest --quick"), Some(CommandStatus::Fail));
+    assert_eq!(d.status("host:own.sh"), Some(CommandStatus::Ok));
+    assert_eq!(d.status("host:shared.sh"), Some(CommandStatus::Ok));
+    let r = &d.rows[0];
+    assert_eq!(
+        (r.ran_host.as_str(), r.accel, r.rc),
+        ("desk", Some(Accel::Kvm), Some(0))
+    );
+    assert!(d.result.final_lines_seen, "{}", d.log);
+    // The shared boot and the script that boots its own VM ran apart.
+    assert_eq!(d.result.boots_seen, Some(2));
+    assert_eq!(h.boots(), 2);
+    assert_eq!(d.log.matches("runtests rc=").count(), 2, "{}", d.log);
+    assert!(
+        d.log.contains("artifact x86_64/-/") && d.log.contains("verified"),
+        "{}",
+        d.log
+    );
+
+    // Exactly the commands of the shard run, nothing else of the suite.
+    let before = h.boots();
+    let mut s = h.shard(&key, &planned[..1]);
+    s.kind = TaskKind::HostTest;
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.rows.len(), 1);
+    assert_eq!(d.rows[0].name, "/bin/vfstest");
+    assert!(d.result.final_lines_seen);
+    assert_eq!(h.boots(), before + 1);
+
+    // No key, or no commands: refused, never an empty pass.
+    let mut s = h.shard(&key, &planned);
+    s.key = None;
+    assert!(h.run(s).await.infra().1.contains("without a build key"));
+    let s = h.shard(&key, &[]);
+    let d = h.run(s).await;
+    assert!(d.infra().1.contains("empty command list"));
+    assert!(d.rows.is_empty() && !d.result.final_lines_seen);
+    // A key this host never built.
+    let other = BuildKey::new("f".repeat(64));
+    let s = h.shard(&other, &planned);
+    assert!(h.run(s).await.infra().1.contains("no artifact"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrupt_image_or_a_board_image_never_boots() {
+    let mut h = Host::desk().await;
+    let planned = h.plan().await.result.planned;
+    let key = h.build().await;
+    let cache = h.cache();
+    let id = h.id(&key, None);
+
+    // An rpi5 board artifact is refused for a QEMU shard.
+    let mut s = h.shard(&key, &planned);
+    s.board = Some("rpi5".into());
+    let d = h.run(s).await;
+    let (cause, detail) = d.infra();
+    assert_eq!(cause, InfraCause::ImageMismatch);
+    assert!(detail.contains("rpi5"), "{detail}");
+
+    // One flipped byte in an image: mismatch, before any boot.
+    let img = cache.files_dir(&id).join("disk-x86_64.img");
+    let mut data = std::fs::read(&img).unwrap();
+    data[0] ^= 1;
+    std::fs::write(&img, &data).unwrap();
+    let s = h.shard(&key, &planned);
+    let d = h.run(s).await;
+    let (cause, detail) = d.infra();
+    assert_eq!(cause, InfraCause::ImageMismatch);
+    assert!(detail.contains("disk-x86_64.img"), "{detail}");
+    assert!(d.rows.is_empty());
+    assert_eq!(h.boots(), 0, "nothing booted");
+
+    // Only the board artifact of the key is on the host: still refused.
+    let from = cache.entry_dir(&id);
+    let to = cache.entry_dir(&h.id(&key, Some("rpi5")));
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::rename(&from, &to).unwrap();
+    let s = h.shard(&key, &planned);
+    let d = h.run(s).await;
+    let (cause, detail) = d.infra();
+    assert_eq!(cause, InfraCause::ImageMismatch);
+    assert!(detail.contains("board artifact"), "{detail}");
+    assert_eq!(h.boots(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn infra_failures_are_told_apart_from_test_failures() {
+    let mut h = Host::desk().await;
+    let planned: Vec<PlannedCommand> = h
+        .plan()
+        .await
+        .result
+        .planned
+        .into_iter()
+        .filter(|c| !c.self_boots)
+        .collect();
+    let key = h.build().await;
+    for (fault, want) in [
+        ("crash", InfraCause::HarnessCrash),
+        ("enospc", InfraCause::Enospc),
+        ("noqemu", InfraCause::QemuMissing),
+        ("qemucrash", InfraCause::QemuCrashedEarly),
+        ("noboot", InfraCause::GuestNeverBooted),
+        ("hostkey", InfraCause::HostKeyChanged),
+        ("boots2", InfraCause::HarnessCrash),
+    ] {
+        let mut s = h.shard(&key, &planned);
+        s.env.insert("FAKE_FAULT".into(), fault.into());
+        let d = h.run(s).await;
+        let (cause, detail) = d.infra();
+        assert_eq!(cause, want, "{fault}: {detail}\n{}", d.log);
+        if fault == "boots2" {
+            assert!(detail.contains("boot count inconsistent"), "{detail}");
+        } else {
+            assert!(d.rows.is_empty(), "{fault}: no command ran");
+        }
+    }
+    // A harness that cannot be started at all.
+    let mut bad = Host::new("desk2", false, None, |c, _| {
+        c.harness_interpreter = "no-such-interpreter".into()
+    })
+    .await;
+    let s = bad.spec(TaskKind::Plan);
+    assert_eq!(bad.run(s).await.infra().0, InfraCause::HarnessCrash);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_faults_never_read_as_a_pass() {
+    let mut h = Host::desk().await;
+    let planned: Vec<PlannedCommand> = h
+        .plan()
+        .await
+        .result
+        .planned
+        .into_iter()
+        .filter(|c| !c.self_boots)
+        .collect();
+    let key = h.build().await;
+
+    // A dropped command: its row is missing, the others are there.
+    let mut s = h.shard(&key, &planned);
+    s.env
+        .insert("FAKE_DROP".into(), "/bin/nettest --quick".into());
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.rows.len(), 2);
+    assert_eq!(d.status("/bin/nettest --quick"), None);
+
+    // Missing final lines: the shard is not complete.
+    let mut s = h.shard(&key, &planned);
+    s.env.insert("FAKE_FAULT".into(), "nofinal".into());
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.rows.len(), 3);
+    assert!(!d.result.final_lines_seen, "{}", d.log);
+    assert_eq!(d.result.boots_seen, None);
+
+    // A guard line fails the run under its own name.
+    let mut s = h.shard(&key, &planned);
+    s.env.insert("FAKE_FAULT".into(), "guard".into());
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(
+        d.status("sig_kick guard"),
+        Some(CommandStatus::Fail),
+        "{}",
+        d.log
+    );
+
+    // FAIL overall with every command ok: an explicit failing row.
+    let mut s = h.shard(&key, &planned);
+    s.env.insert("FAKE_FAULT".into(), "overallfail".into());
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(
+        d.status("fleet:overall[regress]"),
+        Some(CommandStatus::Fail),
+        "{}",
+        d.log
+    );
+    assert!(d.result.final_lines_seen);
+
+    // A command that is not in the suite at this commit is reported as
+    // not run, not skipped over.
+    let mut cmds = planned.clone();
+    cmds.push(PlannedCommand {
+        name: "/bin/gone".into(),
+        suite: "regress".into(),
+        boot_group: "regress".into(),
+        self_boots: false,
+        needs_cargo: false,
+    });
+    let s = h.shard(&key, &cmds);
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(
+        d.status("/bin/gone"),
+        Some(CommandStatus::NotRun),
+        "{}",
+        d.log
+    );
+    assert_eq!(d.rows.len(), 4);
+
+    // A command over its time limit: a timeout row, the rest unreported.
+    let mut s = h.shard(&key, &planned);
+    s.env
+        .insert("FAKE_HANG".into(), "/bin/nettest --quick".into());
+    s.command_timeouts.insert("/bin/nettest --quick".into(), 1);
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.status("/bin/vfstest"), Some(CommandStatus::Ok));
+    assert_eq!(
+        d.status("/bin/nettest --quick"),
+        Some(CommandStatus::Timeout),
+        "{}",
+        d.log
+    );
+    assert_eq!(d.status("host:shared.sh"), None);
+    assert!(!d.result.final_lines_seen);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_farm_lock_makes_the_task_wait() {
+    let locks = tempfile::tempdir().unwrap();
+    let lockdir = locks.path().to_path_buf();
+    let ld = lockdir.clone();
+    let mut h = Host::new("desk", false, None, move |c, _| {
+        c.lock3_dir = Some(ld.to_str().unwrap().into());
+        c.lock3_kinds = vec!["box".into()];
+    })
+    .await;
+    let planned = h.plan().await.result.planned;
+    let key = h.build().await;
+    // The farm scripts hold a slot (played by this test process).
+    std::fs::create_dir(lockdir.join("box.3")).unwrap();
+    std::fs::write(lockdir.join("box.3/pid"), std::process::id().to_string()).unwrap();
+    let s = h.shard(&key, &planned[..1]);
+    let id = s.id.clone();
+    h.offer(s).await;
+    // It waits: the log says so and nothing boots.
+    let mut log = String::new();
+    while !log.contains("lock3: waiting") {
+        let m = tokio::time::timeout(WAIT, h.peer.rx.recv())
+            .await
+            .expect("message")
+            .unwrap();
+        if let Some(seq) = seq_of(&m) {
+            h.peer.tx.send(ServerMsg::Ack { seq }).await.unwrap();
+        }
+        match m {
+            WorkerMsg::Log { data, .. } => log.push_str(&data),
+            WorkerMsg::TaskDone { .. } => panic!("the task ran while the lock was held:\n{log}"),
+            _ => {}
+        }
+    }
+    assert!(log.contains("box.3"), "{log}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.boots(), 0, "no guest while the scripts hold the lock");
+    // The worker never touched the lock.
+    assert_eq!(
+        std::fs::read_to_string(lockdir.join("box.3/pid")).unwrap(),
+        std::process::id().to_string()
+    );
+    // The scripts release it: the task goes on.
+    std::fs::remove_dir_all(lockdir.join("box.3")).unwrap();
+    let d = h.finish(&id).await;
+    d.completed();
+    assert_eq!(d.status("/bin/vfstest"), Some(CommandStatus::Ok));
+    assert!(d.log.contains("lock3: free after"), "{}", d.log);
+    assert_eq!(h.boots(), 1);
+
+    // With the switch off the lock is not looked at.
+    let ld = lockdir.clone();
+    let mut off = Host::new("desk2", false, None, move |c, _| {
+        c.lock3_dir = Some(ld.to_str().unwrap().into());
+        c.lock3_kinds = vec!["box".into()];
+        c.lock3 = false;
+    })
+    .await;
+    std::fs::create_dir(lockdir.join("box.1")).unwrap();
+    std::fs::write(lockdir.join("box.1/pid"), std::process::id().to_string()).unwrap();
+    let planned = off.plan().await.result.planned;
+    let key = off.build().await;
+    let s = off.shard(&key, &planned[..1]);
+    let d = off.run(s).await;
+    d.completed();
+    assert!(!d.log.contains("lock3"), "{}", d.log);
+}
+
+// ---- artifact transfer
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pi_fetches_what_a_builder_uploaded_and_resumes_a_broken_transfer() {
+    let store = test_store();
+    let mut desk = Host::new("desk", false, Some(&store), |_, _| {}).await;
+    let planned = desk.plan().await.result.planned;
+    // The first PUT of the build's upload breaks after 10 bytes.
+    store.mem.cut_after.lock().unwrap().push(10);
+    let mut s = desk.spec(TaskKind::Build);
+    s.upload = true;
+    let d = desk.run(s).await;
+    d.completed();
+    let rec = d.result.artifact.clone().unwrap();
+    let key = rec.key.clone();
+    let id = desk.id(&key, None);
+    assert!(d.log.contains("resuming at byte 10"), "{}", d.log);
+    assert_eq!(store.mem.get_record(&id).unwrap(), Some(rec.clone()));
+    for f in &rec.files {
+        let up = store.mem.file(&id, &f.path).unwrap();
+        assert_eq!(
+            fleet_worker::buildkey::sha256_hex(&up),
+            f.sha256,
+            "{}",
+            f.path
+        );
+    }
+
+    // A host that does not receive images refuses the fetch (policy 4.3).
+    let mut s = desk.spec(TaskKind::FetchArtifact);
+    s.key = Some(key.clone());
+    let d = desk.run(s).await;
+    let (cause, detail) = d.infra();
+    assert_eq!(cause, InfraCause::PathRefused);
+    assert!(
+        detail.contains("image-policy") && detail.contains("4.3"),
+        "{detail}"
+    );
+
+    // The Pi: same commit in its mirror, nothing built there.
+    let mut pi = Host::new("pi", true, Some(&store), |_, _| {}).await;
+    pi.sha = desk.sha.clone();
+    let m = pi.mirror();
+    git(
+        &m,
+        &["fetch", "-q", desk.mirror().to_str().unwrap(), "main"],
+    );
+    assert_eq!(pi.builds(), 0);
+    // The first GET breaks after 7 bytes.
+    store.mem.calls.lock().unwrap().clear();
+    store.mem.cut_after.lock().unwrap().push(7);
+    let mut s = pi.spec(TaskKind::FetchArtifact);
+    s.key = Some(key.clone());
+    let d = pi.run(s).await;
+    d.completed();
+    assert_eq!(d.result.artifact, Some(rec.clone()), "{}", d.log);
+    assert!(d.log.contains("resuming at byte 7"), "{}", d.log);
+    let gets: Vec<u64> = store
+        .mem
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.0 == "get")
+        .map(|c| c.2)
+        .collect();
+    assert_eq!(
+        &gets[..2],
+        &[0, 7],
+        "the second GET starts where the first one broke"
+    );
+    let cache = pi.cache();
+    let pid = pi.id(&key, None);
+    assert!(cache.entry_dir(&pid).join(".complete").is_file());
+    cache.verify(&pid, &cache.lookup(&pid).unwrap()).unwrap();
+    assert_eq!(cache.lookup(&pid).unwrap().built_on.as_str(), "desk");
+    // The fetched image is what the Pi tests.
+    let s = pi.shard(&key, &planned[..2]);
+    let d = pi.run(s).await;
+    d.completed();
+    assert_eq!(d.rows.len(), 2);
+    assert!(d
+        .rows
+        .iter()
+        .all(|r| r.status == CommandStatus::Ok && r.ran_host.as_str() == "pi"));
+    assert_eq!(pi.builds(), 0);
+    // Fetching again transfers nothing.
+    store.mem.calls.lock().unwrap().clear();
+    let mut s = pi.spec(TaskKind::FetchArtifact);
+    s.key = Some(key.clone());
+    pi.run(s).await.completed();
+    assert!(store.mem.calls.lock().unwrap().is_empty());
+
+    // A file that arrives damaged is a mismatch, and nothing is stored.
+    let mut other = Host::new("pi2", true, Some(&store), |_, _| {}).await;
+    let mut bad = store.mem.file(&id, "disk-x86_64.img").unwrap();
+    bad[0] ^= 1;
+    store
+        .mem
+        .files
+        .lock()
+        .unwrap()
+        .insert((id.clone(), "disk-x86_64.img".into()), bad);
+    let mut s = other.spec(TaskKind::FetchArtifact);
+    s.sha = Sha::new(desk.sha.clone());
+    s.key = Some(key.clone());
+    let d = other.run(s).await;
+    assert_eq!(d.infra().0, InfraCause::ImageMismatch, "{}", d.log);
+    assert!(other.cache().lookup(&other.id(&key, None)).is_none());
+
+    // The manifest task sends the file list only, never an image.
+    store.mem.calls.lock().unwrap().clear();
+    store.mem.files.lock().unwrap().clear();
+    let mut s = desk.spec(TaskKind::Manifest);
+    s.key = Some(key.clone());
+    let d = desk.run(s).await;
+    d.completed();
+    let man = d.result.artifact.unwrap();
+    assert_eq!(man.kind, ArtifactKind::Manifest);
+    assert_eq!(man.files.len(), 1);
+    let sent: Vec<String> = store
+        .mem
+        .files
+        .lock()
+        .unwrap()
+        .keys()
+        .map(|k| k.1.clone())
+        .collect();
+    assert_eq!(sent, vec!["disk-x86_64.img.files".to_string()]);
+}
+
+// ---- garbage collection
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn low_disk_collects_the_cache_but_not_pinned_keys() {
+    let mut h = Host::desk().await;
+    let k1 = h.build().await;
+    let m = h.mirror();
+    write(&m.join("kernel/main.rs"), "fn main() { /* 2 */ }\n", false);
+    h.sha = commit(&m, "second");
+    let k2 = h.build().await;
+    assert_ne!(k1, k2);
+    let cache = h.cache();
+    assert!(cache.lookup(&h.id(&k1, None)).is_some() && cache.lookup(&h.id(&k2, None)).is_some());
+
+    // The hooks' low-disk pass with a target of nothing: everything goes
+    // except the key a held task names.
+    let mut cfg = h.cfg.clone();
+    cfg.artifact_cache_lowdisk_gb = Some(0);
+    let hooks = RunnerHooks::new(cfg, PathBuf::from(EXE), "desk", h.state.clone(), None);
+    let guard = FsGuard::new(&[h.farm.to_str().unwrap()], &[]);
+    hooks.gc(&guard, std::slice::from_ref(&k2), true);
+    assert!(
+        cache.lookup(&h.id(&k1, None)).is_none(),
+        "unpinned key evicted"
+    );
+    assert!(cache.lookup(&h.id(&k2, None)).is_some(), "pinned key kept");
+    // The routine pass stays within the size limit and removes nothing here.
+    hooks.gc(&guard, &[], false);
+    assert!(cache.lookup(&h.id(&k2, None)).is_some());
+    // A guard that does not cover the cache deletes nothing.
+    let elsewhere = FsGuard::new(&[h.base.join("state").to_str().unwrap()], &[]);
+    hooks.gc(&elsewhere, &[], true);
+    assert!(cache.lookup(&h.id(&k2, None)).is_some());
+    // Outside the cache nothing was touched.
+    assert!(h.mirror().join("kernel/main.rs").is_file());
+    assert!(h.base.join("siblings/brush/src/lib.rs").is_file());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_without_a_runner_still_need_an_argv() {
+    let mut h = Host::desk().await;
+    let s = h.spec(TaskKind::PerfRun);
+    let id = s.id.clone();
+    h.offer(s).await;
+    loop {
+        match tokio::time::timeout(WAIT, h.peer.rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            WorkerMsg::TaskRefused { task, reason, .. } => {
+                assert_eq!(task, id);
+                assert!(reason.contains("empty argv"), "{reason}");
+                break;
+            }
+            WorkerMsg::Heartbeat { .. } => {}
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    // A task with an argv runs as before, whatever its kind.
+    let mut s = h.spec(TaskKind::Build);
+    s.argv = vec!["true".into()];
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.rc, Some(0));
+    assert!(d.result.key.is_none() && d.result.artifact.is_none());
+}

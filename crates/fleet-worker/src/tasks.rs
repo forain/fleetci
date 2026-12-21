@@ -1,0 +1,2006 @@
+//! The real task kinds: plan, build, fetch-artifact, test-shard, host-test
+//! and manifest (design 7.3, 7.5, 8, 13).
+//!
+//! For these kinds the server sends no command line. The worker derives it:
+//! the task's process is the worker binary itself in its `run-task` mode
+//! (the *task runner*), started and supervised like any other task: its
+//! own process group or scope, its output in the task log, stopped by the
+//! worker core on cancel or time-out, found again after a worker restart.
+//!
+//! The runner does the steps of the kind in order (worktree from the
+//! mirror, build key, build script or test harness, artifact cache and
+//! transfer) and leaves a [`RunnerReport`] in the task's state directory.
+//! The harness and the build script are exec'd by argv, never through a
+//! shell, and stay unchanged.
+//!
+//! [`RunnerHooks`] is the worker-core side: it writes the [`TaskFile`] the
+//! runner reads, supplies the runner's argv, and attaches the
+//! [`LedgerObserver`](crate::ledger::LedgerObserver) that turns harness
+//! output into ledger rows and merges the report into the task result.
+
+use crate::buildkey::{self, sha256_file, KeyRequest};
+use crate::cache::{ArtifactId, Cache, CacheError, Short12};
+use crate::guard::{expand_home, FsGuard};
+use crate::ledger::{self, LedgerObserver, LedgerParser, RunEnd};
+use crate::lock3::{self, Lock3Cfg};
+use crate::store::{self, ArtifactStore, HttpStore, HttpStoreCfg, StoreError};
+use crate::workspace::{LineObserver, PrepareError, TaskHooks, Workspace};
+use fleet_proto::{
+    ArtifactFile, ArtifactKind, ArtifactRecord, BuildKey, CommandStatus, InfraCause, KeyInput,
+    MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const TASK_FILE: &str = "task.json";
+pub const REPORT_FILE: &str = "report.json";
+/// The worktree inside a task workspace. Sibling checkouts are linked next
+/// to it, where the build looks for `../<name>`.
+pub const TREE_DIR: &str = "tree";
+/// Exit status of the runner when the task failed for an infra reason.
+pub const RC_INFRA: i32 = 70;
+/// Environment variable of a plan task: the suites to list, space separated.
+pub const ENV_SUITES: &str = "FLEET_SUITES";
+/// Environment variable of a test task: a kernel command line for the run.
+pub const ENV_CMDLINE: &str = "FLEET_CMDLINE";
+
+fn d_cache_gb() -> u64 {
+    60
+}
+fn d_interp() -> String {
+    "python3".into()
+}
+fn d_never() -> Vec<String> {
+    buildkey::DEFAULT_NEVER_INPUT_TOP
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+fn d_build_script() -> String {
+    "scripts/build-all.sh".into()
+}
+fn d_jobs() -> u32 {
+    6
+}
+fn d_lock() -> String {
+    "ports/alpine/toolchain.lock".into()
+}
+fn d_floor() -> Vec<String> {
+    buildkey::DEFAULT_SIBLING_FLOOR
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+fn d_files() -> Vec<String> {
+    [
+        "leandros-limine-{arch}.img",
+        "f2fs-data0-{arch}.img",
+        "f2fs-data0-{arch}.img.files",
+        "target/final-{arch}/kernel",
+        "?f2fs-data1-{arch}.img",
+        "?target/kconfig-{arch}/.config",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+fn d_strict_files() -> Vec<String> {
+    vec!["f2fs-data0-{arch}.img.files".into()]
+}
+fn d_strict_marker() -> String {
+    "scripts/imgmanifest.py".into()
+}
+fn d_kernel() -> String {
+    "target/final-{arch}/kernel".into()
+}
+fn d_suites() -> Vec<String> {
+    vec!["regress".into()]
+}
+fn d_true() -> bool {
+    true
+}
+fn d_poll() -> u64 {
+    10_000
+}
+fn d_wait_max() -> u64 {
+    7200
+}
+fn d_boot() -> u64 {
+    900
+}
+
+/// Per-board build settings (`[runner.boards.<name>]`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardCfg {
+    /// Extra arguments of the build script for this board.
+    #[serde(default)]
+    pub build_args: Vec<String>,
+    /// The artifact's files; same syntax as `artifact_files`.
+    #[serde(default)]
+    pub artifact_files: Vec<String>,
+    #[serde(default)]
+    pub strict_files: Vec<String>,
+    /// The kernel that must carry the build tag; empty: not checked.
+    #[serde(default)]
+    pub kernel_file: String,
+}
+
+/// The `[runner]` table of `worker.toml`: everything host specific about
+/// running real tasks. No path is built in.
+///
+/// ```toml
+/// [runner]
+/// mirror = "/srv/farm/siblings/leandros"   # local mirror; worktrees are cloned from it
+/// artifact_cache = "/srv/farm/cache"       # must lie in a farm root
+/// artifact_cache_gb = 60
+/// harness_interpreter = "python3"
+/// lock3_dir = "/srv/orch/box/locks"        # the farm scripts' lock directory
+/// lock3_kinds = ["box"]
+/// [runner.env]
+/// PATH = "/opt/qemu/bin:/usr/bin:/bin"
+/// ```
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerConfig {
+    /// The local mirror repository. Only read (and fetched into, when
+    /// `mirror_remote` is set); never the checkout somebody works in.
+    pub mirror: String,
+    /// A remote of the mirror to fetch from when a sha is missing.
+    #[serde(default)]
+    pub mirror_remote: Option<String>,
+    /// Where the sibling checkouts live. Default: the mirror's parent.
+    #[serde(default)]
+    pub siblings_dir: Option<String>,
+    pub artifact_cache: String,
+    /// Size limit of the artifact cache (design 10.5).
+    #[serde(default = "d_cache_gb")]
+    pub artifact_cache_gb: u64,
+    /// What the cache is cut down to while the host is low on disk.
+    /// Default: half the limit.
+    #[serde(default)]
+    pub artifact_cache_lowdisk_gb: Option<u64>,
+    #[serde(default = "d_interp")]
+    pub harness_interpreter: String,
+    /// The harness, relative to the worktree.
+    pub harness: String,
+    /// Top-level entries of a commit that never reach an image and are
+    /// left out of the build key (the directory of the harness, docs).
+    #[serde(default = "d_never")]
+    pub key_never_inputs: Vec<String>,
+    /// The build script, relative to the worktree. It only knows release
+    /// builds; there is no setting for anything else (policy 4.1).
+    #[serde(default = "d_build_script")]
+    pub build_script: String,
+    #[serde(default = "d_jobs")]
+    pub build_jobs: u32,
+    #[serde(default = "d_lock")]
+    pub toolchain_lock: String,
+    /// Optional file in the repo naming sibling checkouts, one per line.
+    #[serde(default)]
+    pub sibling_list: Option<String>,
+    #[serde(default = "d_floor")]
+    pub sibling_floor: Vec<String>,
+    /// The host's build environment file; a key input when set.
+    #[serde(default)]
+    pub build_env_file: Option<String>,
+    /// Base image archive per arch; a key input when set.
+    #[serde(default)]
+    pub base_image: BTreeMap<String, String>,
+    /// Files of an image-set artifact, relative to the worktree. `{arch}`
+    /// is replaced; a leading `?` marks a file that may be absent.
+    #[serde(default = "d_files")]
+    pub artifact_files: Vec<String>,
+    /// Files the strict image check wants present and non-empty.
+    #[serde(default = "d_strict_files")]
+    pub strict_files: Vec<String>,
+    /// A file the sha must have for its packer to know the strict mode;
+    /// empty: not checked.
+    #[serde(default = "d_strict_marker")]
+    pub strict_marker: String,
+    /// The kernel that must carry the build tag; empty: not checked.
+    #[serde(default = "d_kernel")]
+    pub kernel_file: String,
+    /// A regex with one group that captures the kernel's build tag in the
+    /// harness output or the serial log, where the harness exposes it.
+    #[serde(default)]
+    pub kernel_banner_regex: Option<String>,
+    #[serde(default)]
+    pub boards: BTreeMap<String, BoardCfg>,
+    /// The suites of a plan task whose `FLEET_SUITES` is empty.
+    #[serde(default = "d_suites")]
+    pub default_suites: Vec<String>,
+    /// Commands (substring match) that need a Rust toolchain on the host.
+    #[serde(default)]
+    pub cargo_commands: Vec<String>,
+    /// Honour the farm scripts' locks (design 20). Set to false once the
+    /// scripts are retired.
+    #[serde(default = "d_true")]
+    pub lock3: bool,
+    #[serde(default)]
+    pub lock3_dir: Option<String>,
+    #[serde(default)]
+    pub lock3_kinds: Vec<String>,
+    #[serde(default)]
+    pub lock3_max_held: u32,
+    #[serde(default)]
+    pub lock3_quiet_host: Option<String>,
+    #[serde(default = "d_poll")]
+    pub lock3_poll_ms: u64,
+    #[serde(default = "d_wait_max")]
+    pub lock3_wait_max_s: u64,
+    /// Added to a command's time limit: a boot may precede it.
+    #[serde(default = "d_boot")]
+    pub boot_timeout_s: u64,
+    /// The artifact store; default: the server of `server_url`.
+    #[serde(default)]
+    pub artifact_store_url: Option<String>,
+    /// Extra environment of builds and harness runs on this host.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl RunnerConfig {
+    /// A config with the defaults and the two required paths.
+    pub fn new(mirror: &str, artifact_cache: &str, harness: &str) -> Self {
+        Self {
+            mirror: mirror.into(),
+            mirror_remote: None,
+            siblings_dir: None,
+            artifact_cache: artifact_cache.into(),
+            artifact_cache_gb: d_cache_gb(),
+            artifact_cache_lowdisk_gb: None,
+            harness_interpreter: d_interp(),
+            harness: harness.into(),
+            key_never_inputs: d_never(),
+            build_script: d_build_script(),
+            build_jobs: d_jobs(),
+            toolchain_lock: d_lock(),
+            sibling_list: None,
+            sibling_floor: d_floor(),
+            build_env_file: None,
+            base_image: BTreeMap::new(),
+            artifact_files: d_files(),
+            strict_files: d_strict_files(),
+            strict_marker: d_strict_marker(),
+            kernel_file: d_kernel(),
+            kernel_banner_regex: None,
+            boards: BTreeMap::new(),
+            default_suites: d_suites(),
+            cargo_commands: Vec::new(),
+            lock3: true,
+            lock3_dir: None,
+            lock3_kinds: Vec::new(),
+            lock3_max_held: 0,
+            lock3_quiet_host: None,
+            lock3_poll_ms: d_poll(),
+            lock3_wait_max_s: d_wait_max(),
+            boot_timeout_s: d_boot(),
+            artifact_store_url: None,
+            env: BTreeMap::new(),
+        }
+    }
+
+    pub fn cache(&self) -> Cache {
+        Cache::new(
+            expand_home(&self.artifact_cache),
+            self.artifact_cache_gb.saturating_mul(1 << 30),
+        )
+    }
+
+    fn lowdisk_bytes(&self) -> u64 {
+        self.artifact_cache_lowdisk_gb
+            .unwrap_or(self.artifact_cache_gb / 2)
+            .saturating_mul(1 << 30)
+    }
+
+    fn lock3_cfg(&self) -> Lock3Cfg {
+        Lock3Cfg {
+            dir: if self.lock3 {
+                self.lock3_dir.as_deref().map(expand_home)
+            } else {
+                None
+            },
+            kinds: self.lock3_kinds.clone(),
+            max_held: self.lock3_max_held,
+            quiet_host: self.lock3_quiet_host.clone(),
+        }
+    }
+}
+
+/// True for the kinds whose command line the worker derives itself.
+pub fn is_derived(spec: &TaskSpec) -> bool {
+    spec.argv.is_empty()
+        && matches!(
+            spec.kind,
+            TaskKind::Plan
+                | TaskKind::Build
+                | TaskKind::TestShard
+                | TaskKind::HostTest
+                | TaskKind::FetchArtifact
+                | TaskKind::Manifest
+        )
+}
+
+/// What the worker core hands to the task runner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskFile {
+    pub spec: TaskSpec,
+    pub machine: String,
+    pub workspace: PathBuf,
+    pub report: PathBuf,
+    /// The policy at the moment the task started (design 10.4, policy 4.3).
+    pub farm_roots: Vec<String>,
+    pub protected_paths: Vec<String>,
+    pub receives_images: bool,
+    pub cfg: RunnerConfig,
+    pub store: Option<HttpStoreCfg>,
+}
+
+/// What the task runner leaves for the worker core.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunnerReport {
+    /// The task failed for a reason that says nothing about the commit.
+    #[serde(default)]
+    pub infra: Option<(InfraCause, String)>,
+    #[serde(default)]
+    pub planned: Vec<PlannedCommand>,
+    #[serde(default)]
+    pub key: Option<BuildKey>,
+    #[serde(default)]
+    pub key_inputs: Vec<KeyInput>,
+    #[serde(default)]
+    pub artifact: Option<ArtifactRecord>,
+    /// Harness processes run to their end; each owes both final lines.
+    #[serde(default)]
+    pub invocations: u32,
+}
+
+impl RunnerReport {
+    pub fn load(file: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+    }
+
+    pub fn save(&self, file: &Path) -> std::io::Result<()> {
+        let tmp = file.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec(self).expect("report serialises"))?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, file)
+    }
+}
+
+/// The worker-core side of the derived task kinds.
+pub struct RunnerHooks {
+    cfg: RunnerConfig,
+    /// The worker binary; `<exe> run-task <task.json>` is the task.
+    exe: PathBuf,
+    machine: String,
+    /// The worker's state directory.
+    state_dir: PathBuf,
+    store: Option<HttpStoreCfg>,
+    policy: Mutex<Option<MachinePolicy>>,
+}
+
+impl RunnerHooks {
+    pub fn new(
+        cfg: RunnerConfig,
+        exe: PathBuf,
+        machine: &str,
+        state_dir: PathBuf,
+        store: Option<HttpStoreCfg>,
+    ) -> Self {
+        Self {
+            cfg,
+            exe,
+            machine: machine.to_string(),
+            state_dir,
+            store,
+            policy: Mutex::new(None),
+        }
+    }
+
+    fn task_dir(&self, spec: &TaskSpec) -> Option<PathBuf> {
+        let name = crate::workspace::task_dir_name(&spec.id, spec.attempt).ok()?;
+        Some(self.state_dir.join(crate::worker::TASKS_DIR).join(name))
+    }
+}
+
+impl TaskHooks for RunnerHooks {
+    fn argv(&self, spec: &TaskSpec) -> Option<Vec<String>> {
+        if !is_derived(spec) {
+            return None;
+        }
+        let dir = self.task_dir(spec)?;
+        Some(vec![
+            self.exe.to_string_lossy().into_owned(),
+            "run-task".to_string(),
+            dir.join(TASK_FILE).to_string_lossy().into_owned(),
+        ])
+    }
+
+    fn prepare(
+        &self,
+        spec: &TaskSpec,
+        ws: &mut Workspace,
+        guard: &FsGuard,
+    ) -> Result<(), PrepareError> {
+        if !is_derived(spec) {
+            return Ok(());
+        }
+        let err = |detail: String| PrepareError {
+            cause: InfraCause::Other,
+            detail,
+        };
+        let dir = self
+            .task_dir(spec)
+            .ok_or_else(|| err("task id is not a plain name".into()))?;
+        let policy = self.policy.lock().expect("policy lock").clone();
+        let tf = TaskFile {
+            spec: spec.clone(),
+            machine: self.machine.clone(),
+            workspace: ws.dir.clone(),
+            report: dir.join(REPORT_FILE),
+            farm_roots: match &policy {
+                Some(p) => p.farm_roots.clone(),
+                None => guard
+                    .roots()
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            },
+            protected_paths: policy
+                .as_ref()
+                .map(|p| p.protected_paths.clone())
+                .unwrap_or_default(),
+            // Until the server says otherwise, this host receives nothing.
+            receives_images: policy.as_ref().map(|p| p.receives_images).unwrap_or(false),
+            cfg: self.cfg.clone(),
+            store: self.store.clone(),
+        };
+        std::fs::write(
+            dir.join(TASK_FILE),
+            serde_json::to_vec(&tf).expect("task file serialises"),
+        )
+        .map_err(|e| err(format!("cannot write the task file: {}", e.kind())))
+    }
+
+    fn observer(&self, spec: &TaskSpec) -> Option<Box<dyn LineObserver>> {
+        if !is_derived(spec) {
+            return None;
+        }
+        let dir = self.task_dir(spec)?;
+        Some(Box::new(LedgerObserver::new(
+            spec.id.clone(),
+            MachineId::new(self.machine.clone()),
+            spec.attempt,
+            matches!(spec.kind, TaskKind::TestShard | TaskKind::HostTest),
+            dir.join(REPORT_FILE),
+        )))
+    }
+
+    fn policy(&self, policy: &MachinePolicy) {
+        *self.policy.lock().expect("policy lock") = Some(policy.clone());
+    }
+
+    fn gc(&self, guard: &FsGuard, pinned: &[BuildKey], lowdisk: bool) {
+        let cache = self.cfg.cache();
+        let target = lowdisk.then(|| self.cfg.lowdisk_bytes());
+        match cache.evict(guard, pinned, target) {
+            Ok(ev) if !ev.removed.is_empty() => tracing::info!(
+                removed = ev.removed.len(),
+                before_mb = ev.bytes_before >> 20,
+                after_mb = ev.bytes_after >> 20,
+                lowdisk,
+                "artifact cache collected"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("artifact cache not collected: {e}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The task runner process.
+
+type Fail = (InfraCause, String);
+
+fn other(detail: impl Into<String>) -> Fail {
+    (InfraCause::Other, detail.into())
+}
+
+fn say(msg: impl AsRef<str>) {
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    let _ = writeln!(out, "[fleet-runner] {}", msg.as_ref());
+    let _ = out.flush();
+}
+
+fn emit(line: &str) {
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn cache_fail(e: CacheError) -> Fail {
+    match e {
+        CacheError::Guard(g) => (InfraCause::PathRefused, format!("artifact cache: {g}")),
+        CacheError::Mismatch(m) => (InfraCause::ImageMismatch, m),
+        CacheError::Io(op, io) if io.raw_os_error() == Some(nix::libc::ENOSPC) => (
+            InfraCause::Enospc,
+            format!("artifact cache: {op}: no space left on device"),
+        ),
+        other_ => other(format!("artifact cache: {other_}")),
+    }
+}
+
+fn io_fail(what: &str, e: std::io::Error) -> Fail {
+    if e.raw_os_error() == Some(nix::libc::ENOSPC) {
+        (
+            InfraCause::Enospc,
+            format!("{what}: no space left on device"),
+        )
+    } else {
+        other(format!("{what}: {e}"))
+    }
+}
+
+fn store_fail(what: &str, e: StoreError) -> Fail {
+    match e {
+        StoreError::Mismatch(m) => (InfraCause::ImageMismatch, format!("{what}: {m}")),
+        e => other(format!("{what}: {e}")),
+    }
+}
+
+struct Runner {
+    tf: TaskFile,
+    guard: FsGuard,
+    cache: Cache,
+    report: RunnerReport,
+    store_override: Option<Box<dyn ArtifactStore>>,
+}
+
+/// One child with its output forwarded line by line.
+struct Piped {
+    child: std::process::Child,
+    rx: std::sync::mpsc::Receiver<String>,
+}
+
+fn spawn_piped(mut cmd: Command) -> std::io::Result<Piped> {
+    let (reader, writer) = std::io::pipe()?;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer);
+    let child = cmd.spawn()?;
+    // The command holds the write ends: without this the pipe never ends.
+    drop(cmd);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut r = std::io::BufReader::new(reader);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    if tx
+                        .send(line.trim_end_matches(['\n', '\r']).to_string())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Ok(Piped { child, rx })
+}
+
+fn exit_code(st: std::process::ExitStatus) -> i32 {
+    crate::shim::exit_code(&st)
+}
+
+impl Piped {
+    /// Forwards the child's output until it exits. `on_line` sees every
+    /// line; `watch` may ask to stop the child (it returns a reason).
+    fn run(
+        mut self,
+        mut on_line: impl FnMut(&str),
+        mut watch: impl FnMut() -> Option<String>,
+    ) -> (i32, Option<String>) {
+        let mut stopped: Option<(String, Instant)> = None;
+        let mut eof = false;
+        let rc = loop {
+            if !eof {
+                match self.rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(l) => {
+                        emit(&l);
+                        on_line(&l);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => eof = true,
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            match self.child.try_wait() {
+                Ok(Some(st)) => break exit_code(st),
+                Ok(None) => {}
+                Err(_) => break -1,
+            }
+            match &stopped {
+                None => {
+                    if let Some(reason) = watch() {
+                        // Our own child, by its pid: the harness stops its
+                        // helpers on TERM where it can.
+                        let _ = nix::sys::signal::kill(
+                            nix::unistd::Pid::from_raw(self.child.id() as i32),
+                            nix::sys::signal::Signal::SIGTERM,
+                        );
+                        stopped = Some((reason, Instant::now()));
+                    }
+                }
+                Some((_, at)) if at.elapsed() > Duration::from_secs(10) => {
+                    let _ = self.child.kill();
+                }
+                Some(_) => {}
+            }
+        };
+        // What the child wrote last. Helpers it left behind may hold the
+        // pipe open, so do not wait for its end.
+        while let Ok(l) = self.rx.recv_timeout(Duration::from_millis(200)) {
+            emit(&l);
+            on_line(&l);
+        }
+        (rc, stopped.map(|s| s.0))
+    }
+}
+
+fn subst(pattern: &str, arch: &str) -> (String, bool) {
+    let (p, optional) = match pattern.strip_prefix('?') {
+        Some(p) => (p, true),
+        None => (pattern, false),
+    };
+    (p.replace("{arch}", arch), optional)
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<u64> {
+    if let Some(p) = to.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::copy(from, to)
+}
+
+/// The harness's own rule for a `host:` script that boots its own VM,
+/// applied to the script at the task's sha. Anything else shares the boot.
+fn self_boots(harness_dir: &Path, command: &str) -> bool {
+    let Some(rest) = command.strip_prefix("host:") else {
+        return false;
+    };
+    let script = rest.split_whitespace().next().unwrap_or("");
+    if crate::cache::safe_rel(script).is_err() {
+        return false;
+    }
+    match std::fs::read_to_string(harness_dir.join(script)) {
+        Ok(t) => {
+            t.contains("\"start\"")
+                || t.contains("cmd_start(")
+                || t.contains("ffsession.py")
+                || t.contains("SELF_BOOTS")
+        }
+        Err(_) => false,
+    }
+}
+
+impl Runner {
+    fn spec(&self) -> &TaskSpec {
+        &self.tf.spec
+    }
+
+    fn arch(&self) -> &'static str {
+        self.tf.spec.requirements.arch.as_str()
+    }
+
+    fn tree(&self) -> PathBuf {
+        self.tf.workspace.join(TREE_DIR)
+    }
+
+    fn siblings_dir(&self) -> PathBuf {
+        match &self.tf.cfg.siblings_dir {
+            Some(s) => expand_home(s),
+            None => expand_home(&self.tf.cfg.mirror)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn store(&self) -> Result<Box<dyn ArtifactStore + '_>, Fail> {
+        if let Some(s) = &self.store_override {
+            return Ok(Box::new(Borrowed(s.as_ref())));
+        }
+        let cfg = self
+            .tf
+            .store
+            .as_ref()
+            .ok_or_else(|| other("no artifact store is configured on this worker"))?;
+        Ok(Box::new(
+            HttpStore::new(cfg).map_err(|e| other(e.to_string()))?,
+        ))
+    }
+
+    /// The environment of builds and harness runs: the host's settings,
+    /// then the task's, then what the worker itself fixes.
+    fn child_env(&self, cmd: &mut Command, run_id: &str) {
+        let ws = &self.tf.workspace;
+        cmd.envs(&self.tf.cfg.env)
+            .envs(&self.tf.spec.env)
+            .env("LEANDROS_RUN_ID", run_id)
+            .env("FFSESSION_OUT", ws.join("logs"))
+            .env("TMPDIR", ws.join("tmp"))
+            .env(
+                "RUNTESTS_DURATIONS",
+                ws.join("logs")
+                    .join(format!("durations-{}.json", self.arch())),
+            )
+            .env(
+                "RUNTESTS_FLAKE_LEDGER",
+                ws.join("logs").join("flake-ledger.tsv"),
+            );
+    }
+
+    fn run_id(&self, suffix: &str) -> String {
+        let id: String = self
+            .tf
+            .spec
+            .id
+            .as_str()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        format!("fleet-{id}-a{}{suffix}", self.tf.spec.attempt)
+    }
+
+    /// A worktree of the task's sha, cloned from the local mirror with
+    /// shared objects. Nothing is written outside the workspace: the
+    /// mirror is only read, there is no stash and no checkout elsewhere.
+    fn checkout(&mut self) -> Result<PathBuf, Fail> {
+        let sha = self.spec().sha.clone();
+        if !sha.is_full() {
+            return Err(other(format!("{:?} is not a full sha", sha.as_str())));
+        }
+        let mirror = expand_home(&self.tf.cfg.mirror);
+        if !mirror.is_dir() {
+            return Err(other("the mirror repository does not exist on this host"));
+        }
+        let has = |m: &Path| {
+            buildkey::git(
+                m,
+                &["cat-file", "-e", &format!("{}^{{commit}}", sha.as_str())],
+            )
+            .is_ok()
+        };
+        if !has(&mirror) {
+            let Some(remote) = self.tf.cfg.mirror_remote.clone() else {
+                return Err(other(format!(
+                    "commit {} is not in the mirror",
+                    sha.short()
+                )));
+            };
+            say(format!(
+                "commit {} is not in the mirror: fetching {remote}",
+                sha.short()
+            ));
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&mirror)
+                .args(["fetch", "--quiet", "--no-tags", &remote])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| other(format!("cannot run git: {}", e.kind())))?;
+            if !out.status.success() || !has(&mirror) {
+                return Err(other(format!(
+                    "commit {} is not in the mirror after a fetch: {}",
+                    sha.short(),
+                    String::from_utf8_lossy(&out.stderr)
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                )));
+            }
+        }
+        let tree = self
+            .guard
+            .check_write(&self.tree())
+            .map_err(|e| (InfraCause::PathRefused, format!("worktree: {e}")))?;
+        let git = |dir: Option<&Path>, args: &[&std::ffi::OsStr]| -> Result<(), Fail> {
+            let mut c = Command::new("git");
+            if let Some(d) = dir {
+                c.arg("-C").arg(d);
+            }
+            let out = c
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| other(format!("cannot run git: {}", e.kind())))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            let err = String::from_utf8_lossy(&out.stderr);
+            let short: String = err.trim().chars().take(300).collect();
+            if err.contains("No space left on device") {
+                Err((InfraCause::Enospc, format!("worktree: {short}")))
+            } else {
+                Err(other(format!("worktree: git failed: {short}")))
+            }
+        };
+        git(
+            None,
+            &[
+                "clone".as_ref(),
+                "--quiet".as_ref(),
+                "--shared".as_ref(),
+                "--no-checkout".as_ref(),
+                mirror.as_os_str(),
+                tree.as_os_str(),
+            ],
+        )?;
+        git(
+            Some(&tree),
+            &[
+                "checkout".as_ref(),
+                "--quiet".as_ref(),
+                "--detach".as_ref(),
+                sha.as_str().as_ref(),
+            ],
+        )?;
+        // The build reads `../<name>`: link the sibling checkouts next to
+        // the worktree. Links only; the checkouts themselves are not touched.
+        let sib = self.siblings_dir();
+        let mirror_name = mirror.file_name().map(|n| n.to_os_string());
+        if let Ok(rd) = std::fs::read_dir(&sib) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                if Some(&name) == mirror_name.as_ref() || !e.path().is_dir() {
+                    continue;
+                }
+                let link = self.tf.workspace.join(&name);
+                if link.symlink_metadata().is_err() {
+                    let _ = std::os::unix::fs::symlink(e.path(), &link);
+                }
+            }
+        }
+        for d in ["logs", "tmp"] {
+            std::fs::create_dir_all(self.tf.workspace.join(d))
+                .map_err(|e| io_fail("workspace", e))?;
+        }
+        say(format!("worktree at {} from the mirror", sha.short()));
+        Ok(tree)
+    }
+
+    /// The build key of (sha, arch, board), computed from git objects and
+    /// host files only. An error is an infra failure: never a guessed key.
+    fn key(&mut self, tree: &Path) -> Result<(BuildKey, Vec<KeyInput>), Fail> {
+        let cfg = &self.tf.cfg;
+        let env_file = cfg.build_env_file.as_deref().map(expand_home);
+        let base = cfg.base_image.get(self.arch()).map(|s| expand_home(s));
+        let sib = self.siblings_dir();
+        let kconfig = self.tf.spec.env.get("LEANDROS_KCONFIG").map(String::as_str);
+        let req = KeyRequest {
+            repo: tree,
+            sha: self.tf.spec.sha.as_str(),
+            arch: self.tf.spec.requirements.arch,
+            board: self.tf.spec.board.as_deref(),
+            kconfig,
+            toolchain_lock: &cfg.toolchain_lock,
+            build_script: &cfg.build_script,
+            sibling_list: cfg.sibling_list.as_deref(),
+            sibling_floor: &cfg.sibling_floor,
+            never_inputs: &cfg.key_never_inputs,
+            siblings_dir: &sib,
+            env_file: env_file.as_deref(),
+            base_image: base.as_deref(),
+        };
+        let (key, inputs) = buildkey::compute(&req).map_err(|e| other(e.to_string()))?;
+        say(format!(
+            "build key {} ({} inputs)",
+            key.short12(),
+            inputs.len()
+        ));
+        if let Err(e) = self.cache.save_inputs(&self.guard, &key, &inputs) {
+            say(format!("note: input list not kept: {e}"));
+        }
+        self.report.key = Some(key.clone());
+        self.report.key_inputs = inputs.clone();
+        Ok((key, inputs))
+    }
+
+    fn harness_cmd(&self, tree: &Path, tag: &str, args: &[String]) -> Command {
+        let mut cmd = Command::new(&self.tf.cfg.harness_interpreter);
+        cmd.arg(&self.tf.cfg.harness)
+            .arg(self.arch())
+            .arg(tag)
+            .args(args)
+            .current_dir(tree);
+        cmd
+    }
+
+    /// The harness's list mode: boots nothing.
+    fn list(&self, tree: &Path, args: &[String]) -> Result<Vec<String>, Fail> {
+        let mut cmd = self.harness_cmd(tree, "fleet-list", args);
+        cmd.arg("--list").stdin(std::process::Stdio::null());
+        self.child_env(&mut cmd, &self.run_id("-list"));
+        let out = cmd.output().map_err(|e| {
+            (
+                InfraCause::HarnessCrash,
+                format!("cannot start the harness: {}", e.kind()),
+            )
+        })?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(l) = text.lines().find(|l| l.starts_with("unknown suite")) {
+            return Err(other(l.chars().take(400).collect::<String>()));
+        }
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let last = err
+                .lines()
+                .chain(text.lines())
+                .last()
+                .unwrap_or("")
+                .to_string();
+            return Err((
+                InfraCause::HarnessCrash,
+                format!(
+                    "the harness's list mode failed (rc={}): {}",
+                    exit_code(out.status),
+                    last.chars().take(300).collect::<String>()
+                ),
+            ));
+        }
+        Ok(text
+            .lines()
+            .map(str::to_string)
+            .filter(|l| !l.trim().is_empty())
+            .collect())
+    }
+
+    // ---- plan
+
+    fn plan(&mut self) -> Result<i32, Fail> {
+        let tree = self.checkout()?;
+        self.key(&tree)?;
+        let asked: Vec<String> = self
+            .tf
+            .spec
+            .env
+            .get(ENV_SUITES)
+            .map(|s| s.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
+        let suites = if asked.is_empty() {
+            self.tf.cfg.default_suites.clone()
+        } else {
+            asked
+        };
+        let harness_dir = tree
+            .join(&self.tf.cfg.harness)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        let mut planned = Vec::new();
+        for suite in &suites {
+            let cmds = match self.list(&tree, &["--suite".to_string(), suite.clone()]) {
+                Ok(c) => c,
+                // The request is wrong, not the host: a failed task.
+                Err((InfraCause::Other, d)) if d.starts_with("unknown suite") => {
+                    say(format!("plan FAILED: {d}"));
+                    return Ok(2);
+                }
+                Err(e) => return Err(e),
+            };
+            if cmds.is_empty() {
+                say(format!("plan FAILED: suite {suite:?} lists no commands"));
+                return Ok(3);
+            }
+            for name in cmds {
+                if !seen.insert(name.clone()) {
+                    say(format!(
+                        "note: {name:?} is in more than one suite; planned once, in the first"
+                    ));
+                    continue;
+                }
+                planned.push(PlannedCommand {
+                    self_boots: self_boots(&harness_dir, &name),
+                    needs_cargo: self
+                        .tf
+                        .cfg
+                        .cargo_commands
+                        .iter()
+                        .any(|c| name.contains(c.as_str())),
+                    // Suites of one harness run share the boot and its
+                    // kernel command line, so a suite is the boot group.
+                    boot_group: suite.clone(),
+                    suite: suite.clone(),
+                    name,
+                });
+            }
+        }
+        if planned.is_empty() {
+            say("plan FAILED: the planned command set is empty");
+            return Ok(3);
+        }
+        say(format!(
+            "planned {} command(s) in {} suite(s)",
+            planned.len(),
+            suites.len()
+        ));
+        self.report.planned = planned;
+        Ok(0)
+    }
+
+    // ---- build
+
+    fn board_cfg(&self) -> Result<(Vec<String>, Vec<String>, Vec<String>, String), Fail> {
+        let cfg = &self.tf.cfg;
+        match &self.tf.spec.board {
+            None => Ok((
+                Vec::new(),
+                cfg.artifact_files.clone(),
+                cfg.strict_files.clone(),
+                cfg.kernel_file.clone(),
+            )),
+            Some(b) => {
+                let bc = cfg
+                    .boards
+                    .get(b)
+                    .ok_or_else(|| other(format!("board {b:?} is not configured on this host")))?;
+                if bc.artifact_files.is_empty() {
+                    return Err(other(format!(
+                        "board {b:?} has no artifact_files configured"
+                    )));
+                }
+                Ok((
+                    bc.build_args.clone(),
+                    bc.artifact_files.clone(),
+                    bc.strict_files.clone(),
+                    bc.kernel_file.clone(),
+                ))
+            }
+        }
+    }
+
+    fn build(&mut self) -> Result<i32, Fail> {
+        let arch = self.arch();
+        let (board_args, files, strict, kernel) = self.board_cfg()?;
+        let tree = self.checkout()?;
+        // Before anything is mutated.
+        let (key, inputs) = self.key(&tree)?;
+        if let Some(want) = self.tf.spec.key.clone() {
+            if want != key {
+                let diff = match self.cache.load_inputs(&want) {
+                    Some(theirs) => buildkey::diff_inputs(&inputs, &theirs).join("; "),
+                    None => format!(
+                        "the input list of {} is not on this host; ours: {}",
+                        want.short12(),
+                        inputs
+                            .iter()
+                            .map(|i| format!(
+                                "{}={}",
+                                i.name,
+                                i.digest.chars().take(12).collect::<String>()
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                };
+                return Err(other(format!(
+                    "build key mismatch for {}: computed {}, the task names {}; differing inputs: {diff}",
+                    self.tf.spec.sha.short(),
+                    key.short12(),
+                    want.short12()
+                )));
+            }
+        }
+        let id = ArtifactId::new(
+            &key,
+            self.tf.spec.requirements.arch,
+            self.tf.spec.board.as_deref(),
+        )
+        .map_err(other)?;
+        let _pin = self.cache.pin(&self.guard, &id).map_err(cache_fail)?;
+        let _serial = self
+            .cache
+            .lock_artifact(&self.guard, &id)
+            .map_err(cache_fail)?;
+        if let Some(rec) = self.cache.lookup(&id) {
+            match self.cache.verify(&id, &rec) {
+                Ok(()) => {
+                    say(format!(
+                        "build: cached {id} (built on {}); nothing to build",
+                        rec.built_on
+                    ));
+                    return self.built(&id, rec);
+                }
+                Err(e) => {
+                    say(format!(
+                        "the cached artifact fails its integrity check ({e}): building again"
+                    ));
+                    self.cache.discard(&self.guard, &id).map_err(cache_fail)?;
+                }
+            }
+        }
+        let cfg = self.tf.cfg.clone();
+        if !cfg.strict_marker.is_empty() && !tree.join(&cfg.strict_marker).is_file() {
+            say(format!(
+                "build FAILED: this commit has no {} (no strict image check): it cannot be built here",
+                cfg.strict_marker
+            ));
+            return Ok(97);
+        }
+        // Release only: the script has no other mode and gets no flag for one.
+        let mut cmd = Command::new(tree.join(&cfg.build_script));
+        cmd.arg("--arch")
+            .arg(arch)
+            .args(&board_args)
+            .current_dir(&tree);
+        self.child_env(&mut cmd, &self.run_id("-build"));
+        cmd.env("BUILD_JOBS", cfg.build_jobs.to_string())
+            .env("LEANDROS_IMAGE_STRICT", "1");
+        say(format!(
+            "build: {} --arch {arch} {}",
+            cfg.build_script,
+            board_args.join(" ")
+        ));
+        let t0 = Instant::now();
+        let piped = spawn_piped(cmd)
+            .map_err(|e| other(format!("cannot start the build script: {}", e.kind())))?;
+        let mut compile_error = false;
+        let mut enospc = false;
+        let (rc, _) = piped.run(
+            |l| {
+                if l.starts_with("error: could not compile")
+                    || l.starts_with("error: ")
+                    || (l.starts_with("error[E") && l.contains("]: "))
+                {
+                    compile_error = true;
+                }
+                if l.contains("No space left on device") {
+                    enospc = true;
+                }
+            },
+            || None,
+        );
+        say(format!("build rc={rc} {}s", t0.elapsed().as_secs()));
+        if rc != 0 || compile_error {
+            if enospc {
+                return Err((
+                    InfraCause::Enospc,
+                    "no space left on device during the build".into(),
+                ));
+            }
+            if rc == 0 {
+                say("build FAILED: the script returned 0 but its log has compile errors");
+                return Ok(96);
+            }
+            say("build FAILED");
+            return Ok(rc);
+        }
+        // The strict image check: every file of the image set is there.
+        let mut rels: Vec<String> = Vec::new();
+        for pat in &files {
+            let (rel, optional) = subst(pat, arch);
+            crate::cache::safe_rel(&rel).map_err(other)?;
+            match std::fs::metadata(tree.join(&rel)) {
+                Ok(m) if m.is_file() && m.len() > 0 => rels.push(rel),
+                _ if optional => {}
+                _ => {
+                    say(format!(
+                        "build FAILED: strict image check: {rel} is missing or empty"
+                    ));
+                    return Ok(96);
+                }
+            }
+        }
+        for pat in &strict {
+            let (rel, _) = subst(pat, arch);
+            if !std::fs::metadata(tree.join(&rel))
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+            {
+                say(format!(
+                    "build FAILED: strict image check: {rel} is missing or empty"
+                ));
+                return Ok(96);
+            }
+            if !rels.contains(&rel) {
+                rels.push(rel);
+            }
+        }
+        let tag: String = self.tf.spec.sha.as_str().chars().take(10).collect();
+        let mut kernel_tag = None;
+        if !kernel.is_empty() {
+            let (rel, _) = subst(&kernel, arch);
+            let data = std::fs::read(tree.join(&rel)).map_err(|e| io_fail("kernel", e))?;
+            if !contains(&data, tag.as_bytes()) {
+                say(format!("build FAILED: {rel} does not carry the tag {tag}: not the kernel of this commit"));
+                return Ok(96);
+            }
+            kernel_tag = Some(tag);
+        }
+        // Into the cache: files, sha256 of what was stored, `.complete` last.
+        let staged = self.cache.stage(&self.guard, &id).map_err(cache_fail)?;
+        let mut recs = Vec::new();
+        for rel in &rels {
+            let to = staged.join("files").join(rel);
+            copy_file(&tree.join(rel), &to).map_err(|e| io_fail("store artifact", e))?;
+            let (sha256, size) = sha256_file(&to).map_err(|e| io_fail("store artifact", e))?;
+            recs.push(ArtifactFile {
+                path: rel.clone(),
+                size,
+                sha256,
+            });
+        }
+        let rec = ArtifactRecord {
+            key: key.clone(),
+            arch: self.tf.spec.requirements.arch,
+            board: self.tf.spec.board.clone(),
+            kind: ArtifactKind::ImageSet,
+            built_on: MachineId::new(self.tf.machine.clone()),
+            files: recs,
+            kernel_tag,
+        };
+        self.cache
+            .commit(&self.guard, &id, &staged, &rec)
+            .map_err(cache_fail)?;
+        say(format!("build: stored {id} ({} files)", rec.files.len()));
+        let r = self.built(&id, rec);
+        if let Err(e) = self
+            .cache
+            .evict(&self.guard, std::slice::from_ref(&key), None)
+        {
+            say(format!("note: cache not collected: {e}"));
+        }
+        r
+    }
+
+    fn built(&mut self, id: &ArtifactId, rec: ArtifactRecord) -> Result<i32, Fail> {
+        if self.tf.spec.upload {
+            let store = self.store()?;
+            store::upload(
+                store.as_ref(),
+                id,
+                &self.cache.files_dir(id),
+                &rec,
+                &mut |l| say(l),
+            )
+            .map_err(|e| store_fail("upload", e))?;
+            drop(store);
+        }
+        self.report.artifact = Some(rec);
+        Ok(0)
+    }
+
+    // ---- fetch
+
+    fn fetch(&mut self) -> Result<i32, Fail> {
+        if !self.tf.receives_images {
+            // Policy 4.3: only the Pis receive images. Anywhere else this
+            // task is a scheduler error, not something to work around.
+            return Err((
+                InfraCause::PathRefused,
+                "image-policy: this host does not receive images (policy 4.3); it tests what it built itself".into(),
+            ));
+        }
+        let key = self
+            .tf
+            .spec
+            .key
+            .clone()
+            .ok_or_else(|| other("fetch-artifact without a build key"))?;
+        let id = ArtifactId::new(
+            &key,
+            self.tf.spec.requirements.arch,
+            self.tf.spec.board.as_deref(),
+        )
+        .map_err(other)?;
+        let _pin = self.cache.pin(&self.guard, &id).map_err(cache_fail)?;
+        let _serial = self
+            .cache
+            .lock_artifact(&self.guard, &id)
+            .map_err(cache_fail)?;
+        if let Some(rec) = self.cache.lookup(&id) {
+            if self.cache.verify(&id, &rec).is_ok() {
+                say(format!("fetch: {id} is already here"));
+                self.report.artifact = Some(rec);
+                return Ok(0);
+            }
+            say("the cached artifact fails its integrity check: fetching again");
+            self.cache.discard(&self.guard, &id).map_err(cache_fail)?;
+        }
+        let partial = self.cache.partial(&self.guard, &id).map_err(cache_fail)?;
+        let rec = {
+            let store = self.store()?;
+            store::download(store.as_ref(), &id, &partial, &mut |l| say(l))
+                .map_err(|e| store_fail("fetch", e))?
+        };
+        self.cache
+            .commit(&self.guard, &id, &partial, &rec)
+            .map_err(cache_fail)?;
+        say(format!(
+            "fetch: stored {id} ({} files, built on {})",
+            rec.files.len(),
+            rec.built_on
+        ));
+        self.report.artifact = Some(rec);
+        if let Err(e) = self
+            .cache
+            .evict(&self.guard, std::slice::from_ref(&key), None)
+        {
+            say(format!("note: cache not collected: {e}"));
+        }
+        Ok(0)
+    }
+
+    // ---- manifest
+
+    fn manifest(&mut self) -> Result<i32, Fail> {
+        let key = self
+            .tf
+            .spec
+            .key
+            .clone()
+            .ok_or_else(|| other("manifest task without a build key"))?;
+        let id = ArtifactId::new(
+            &key,
+            self.tf.spec.requirements.arch,
+            self.tf.spec.board.as_deref(),
+        )
+        .map_err(other)?;
+        let _pin = self.cache.pin(&self.guard, &id).map_err(cache_fail)?;
+        let rec = self
+            .cache
+            .lookup(&id)
+            .ok_or_else(|| other(format!("no artifact {id} on this host")))?;
+        self.cache.verify(&id, &rec).map_err(cache_fail)?;
+        let (_, _, strict, _) = self.board_cfg()?;
+        let names: Vec<String> = strict.iter().map(|p| subst(p, self.arch()).0).collect();
+        let files: Vec<ArtifactFile> = rec
+            .files
+            .iter()
+            .filter(|f| names.contains(&f.path))
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return Err(other("the artifact holds no image manifest file"));
+        }
+        // Only the manifest leaves the host, never the images (design 8.3).
+        let man = ArtifactRecord {
+            kind: ArtifactKind::Manifest,
+            files,
+            ..rec
+        };
+        let store = self.store()?;
+        let no_record = SkipRecord(store.as_ref());
+        store::upload(
+            &no_record,
+            &id,
+            &self.cache.files_dir(&id),
+            &man,
+            &mut |l| say(l),
+        )
+        .map_err(|e| store_fail("upload", e))?;
+        drop(store);
+        self.report.artifact = Some(man);
+        Ok(0)
+    }
+
+    // ---- tests
+
+    fn wait_for_lock3(&self) -> Result<(), Fail> {
+        let cfg = self.tf.cfg.lock3_cfg();
+        if cfg.dir.is_none() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let mut told = None::<Instant>;
+        loop {
+            let held = lock3::blocking(&cfg);
+            if held.is_empty() {
+                if told.is_some() {
+                    say(format!("lock3: free after {}s", t0.elapsed().as_secs()));
+                }
+                return Ok(());
+            }
+            if told
+                .map(|t| t.elapsed() > Duration::from_secs(300))
+                .unwrap_or(true)
+            {
+                let names: Vec<&str> = held.iter().take(6).map(|h| h.name.as_str()).collect();
+                say(format!(
+                    "lock3: waiting, the farm scripts hold {} lock(s): {}",
+                    held.len(),
+                    names.join(" ")
+                ));
+                told = Some(Instant::now());
+            }
+            if t0.elapsed() > Duration::from_secs(self.tf.cfg.lock3_wait_max_s) {
+                return Err(other(format!(
+                    "lock3: the farm scripts still hold {} lock(s) after {}s",
+                    held.len(),
+                    t0.elapsed().as_secs()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(self.tf.cfg.lock3_poll_ms.max(10)));
+        }
+    }
+
+    fn test(&mut self) -> Result<i32, Fail> {
+        let arch = self.arch();
+        let key = self
+            .tf
+            .spec
+            .key
+            .clone()
+            .ok_or_else(|| other("test task without a build key"))?;
+        if self.tf.spec.commands.is_empty() {
+            return Err(other(
+                "test task with an empty command list: nothing would be tested",
+            ));
+        }
+        // A QEMU test never gets a board image (design 8.2).
+        if let Some(b) = &self.tf.spec.board {
+            return Err((
+                InfraCause::ImageMismatch,
+                format!("a {b} board artifact cannot be booted by a QEMU test"),
+            ));
+        }
+        let id = ArtifactId::new(&key, self.tf.spec.requirements.arch, None).map_err(other)?;
+        let _pin = self.cache.pin(&self.guard, &id).map_err(cache_fail)?;
+        let Some(rec) = self.cache.lookup(&id) else {
+            let pi = self
+                .cache
+                .root()
+                .join(arch)
+                .read_dir()
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|b| {
+                    b.file_name() != "-" && b.path().join(key.as_str()).join(".complete").is_file()
+                });
+            return Err(if pi {
+                (
+                    InfraCause::ImageMismatch,
+                    format!(
+                        "only a board artifact of {} is on this host; a QEMU test cannot use it",
+                        key.short12()
+                    ),
+                )
+            } else {
+                other(format!(
+                    "no artifact {id} on this host: it must be built or fetched here first"
+                ))
+            });
+        };
+        if rec.board.is_some() {
+            return Err((
+                InfraCause::ImageMismatch,
+                "the artifact record names a board: a QEMU test cannot use it".into(),
+            ));
+        }
+        // Every image file, before anything boots.
+        self.cache.verify(&id, &rec).map_err(cache_fail)?;
+        if let Some(tag) = &rec.kernel_tag {
+            let (krel, _) = subst(&self.tf.cfg.kernel_file, arch);
+            if !krel.is_empty() && rec.files.iter().any(|f| f.path == krel) {
+                let data = std::fs::read(self.cache.files_dir(&id).join(&krel))
+                    .map_err(|e| io_fail("kernel", e))?;
+                if !contains(&data, tag.as_bytes()) {
+                    return Err((
+                        InfraCause::ImageMismatch,
+                        format!("the artifact's kernel does not carry its tag {tag}"),
+                    ));
+                }
+            }
+        }
+        say(format!(
+            "artifact {id} verified ({} files, built on {})",
+            rec.files.len(),
+            rec.built_on
+        ));
+        let tree = self.checkout()?;
+        for f in &rec.files {
+            let to = self
+                .guard
+                .check_write(&tree.join(&f.path))
+                .map_err(|e| (InfraCause::PathRefused, e.to_string()))?;
+            // A private copy: a boot writes to its disk image.
+            copy_file(&self.cache.files_dir(&id).join(&f.path), &to)
+                .map_err(|e| io_fail("image copy", e))?;
+        }
+
+        // Boot groups in the order of the task; inside a group the scripts
+        // that boot their own VM run apart from the shared boot.
+        let mut runs: Vec<Vec<PlannedCommand>> = Vec::new();
+        let mut index: BTreeMap<(String, bool), usize> = BTreeMap::new();
+        for c in &self.tf.spec.commands {
+            let k = (c.boot_group.clone(), c.self_boots);
+            let i = *index.entry(k).or_insert_with(|| {
+                runs.push(Vec::new());
+                runs.len() - 1
+            });
+            runs[i].push(c.clone());
+        }
+        let banner = match &self.tf.cfg.kernel_banner_regex {
+            Some(r) => {
+                Some(regex::Regex::new(r).map_err(|e| other(format!("kernel_banner_regex: {e}")))?)
+            }
+            None => None,
+        };
+        let mut worst = 0;
+        let total = runs.len();
+        for (n, cmds) in runs.into_iter().enumerate() {
+            let rc = self.harness_run(
+                &tree,
+                n,
+                total,
+                &cmds,
+                banner.as_ref(),
+                rec.kernel_tag.as_deref(),
+            )?;
+            match rc {
+                HarnessEnd::Done(rc) => worst = worst.max(i32::from(rc != 0)),
+                // A command ran into its time limit: the rest of the shard
+                // stays unreported and is planned again by the server.
+                HarnessEnd::Stopped => return Ok(1),
+            }
+        }
+        Ok(worst)
+    }
+
+    fn harness_run(
+        &mut self,
+        tree: &Path,
+        n: usize,
+        total: usize,
+        cmds: &[PlannedCommand],
+        banner: Option<&regex::Regex>,
+        kernel_tag: Option<&str>,
+    ) -> Result<HarnessEnd, Fail> {
+        let mut suites: Vec<String> = Vec::new();
+        for c in cmds {
+            if !suites.contains(&c.suite) {
+                suites.push(c.suite.clone());
+            }
+        }
+        let only = self.tf.workspace.join(format!("only-{n}.txt"));
+        let mut text = String::new();
+        for c in cmds {
+            if c.name.contains('\n') {
+                return Err(other("a command name contains a newline"));
+            }
+            text.push_str(&c.name);
+            text.push('\n');
+        }
+        std::fs::write(&only, text).map_err(|e| io_fail("command list", e))?;
+        let mut args: Vec<String> = Vec::new();
+        for s in &suites {
+            args.push("--suite".into());
+            args.push(s.clone());
+        }
+        args.push("--only".into());
+        args.push(only.to_string_lossy().into_owned());
+        if let Some(c) = self.tf.spec.env.get(ENV_CMDLINE).filter(|c| !c.is_empty()) {
+            args.push("--cmdline".into());
+            args.push(c.clone());
+        }
+        // What the harness will really run at this sha, and in which order.
+        let order = self.list(tree, &args)?;
+        let pending: Vec<String> = order
+            .iter()
+            .filter(|o| cmds.iter().any(|c| &c.name == *o))
+            .cloned()
+            .collect();
+        for c in cmds {
+            if !pending.contains(&c.name) {
+                // Never silently dropped: reported as not run.
+                emit(&format!(
+                    "=== {}: RC=? [not-run, 0.0s] fails=? not a command of suite {} at this commit",
+                    c.name, c.suite
+                ));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(HarnessEnd::Done(1));
+        }
+        self.wait_for_lock3()?;
+        let tag = self.run_id(&format!("-g{n}"));
+        let mut cmd = self.harness_cmd(tree, &tag, &args);
+        self.child_env(&mut cmd, &tag);
+        say(format!(
+            "boot group {}/{total} ({}): {} command(s){}",
+            n + 1,
+            cmds[0].boot_group,
+            pending.len(),
+            if cmds[0].self_boots {
+                ", each boots its own VM"
+            } else {
+                ""
+            }
+        ));
+        let t0 = Instant::now();
+        let piped = match spawn_piped(cmd) {
+            Ok(p) => p,
+            Err(e) => {
+                return Err((
+                    InfraCause::HarnessCrash,
+                    format!(
+                        "cannot start the harness ({}): {}",
+                        self.tf.cfg.harness_interpreter,
+                        e.kind()
+                    ),
+                ))
+            }
+        };
+        let limits = &self.tf.spec.command_timeouts;
+        let fallback = self.tf.spec.timeout_s;
+        let boot = self.tf.cfg.boot_timeout_s;
+        // Shared between the two closures of the run.
+        let state = std::cell::RefCell::new((
+            LedgerParser::default(),
+            pending.clone(),
+            Instant::now(),
+            false,
+        ));
+        let (rc, stopped) = piped.run(
+            |l| {
+                let mut s = state.borrow_mut();
+                if let Some(row) = s.0.feed(l) {
+                    s.1.retain(|p| p != &row.name);
+                    s.2 = Instant::now();
+                }
+                if let (Some(re), Some(tag)) = (banner, kernel_tag) {
+                    if let Some(c) = re.captures(l) {
+                        if c.get(1).map(|m| m.as_str() != tag).unwrap_or(false) {
+                            s.3 = true;
+                        }
+                    }
+                }
+            },
+            || {
+                let s = state.borrow();
+                let current = s.1.first()?;
+                let limit = limits
+                    .get(current)
+                    .copied()
+                    .unwrap_or(fallback)
+                    .saturating_add(boot);
+                (s.2.elapsed().as_secs() > limit).then(|| format!("{current}\t{limit}"))
+            },
+        );
+        let (parser, pending, since, mut wrong_kernel) = state.into_inner();
+        if let Some(why) = &stopped {
+            let (name, limit) = why.split_once('\t').unwrap_or((why, "?"));
+            emit(&format!(
+                "=== {name}: RC=? [timeout, {:.1}s] fails=? stopped by the worker after its limit of {limit}s",
+                since.elapsed().as_secs_f64()
+            ));
+        }
+        emit(&format!("runtests rc={rc} {}s", t0.elapsed().as_secs()));
+        self.report.invocations += 1;
+
+        // The serial log, where the harness keeps one: the booted kernel
+        // must be the artifact's.
+        if let (Some(re), Some(tag)) = (banner, kernel_tag) {
+            let log = self
+                .tf
+                .workspace
+                .join("logs")
+                .join(format!(
+                    "tests-{tag_dir}",
+                    tag_dir = self.run_id(&format!("-g{n}"))
+                ))
+                .join("serial.log");
+            if let Ok(m) = std::fs::metadata(&log) {
+                if m.len() < 64 << 20 {
+                    if let Ok(data) = std::fs::read(&log) {
+                        for l in String::from_utf8_lossy(&data).lines() {
+                            if let Some(c) = re.captures(l) {
+                                if c.get(1).map(|m| m.as_str() != tag).unwrap_or(false) {
+                                    wrong_kernel = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if wrong_kernel {
+            return Err((
+                InfraCause::ImageMismatch,
+                "the booted guest's kernel is not the artifact's kernel".into(),
+            ));
+        }
+        if stopped.is_some() {
+            return Ok(HarnessEnd::Stopped);
+        }
+        let planned_rows: Vec<&ledger::Row> = parser
+            .rows
+            .iter()
+            .filter(|r| cmds.iter().any(|c| c.name == r.name))
+            .collect();
+        let end = RunEnd {
+            rc: Some(rc),
+            planned_rows: planned_rows.len(),
+            any_bad_row: planned_rows
+                .iter()
+                .any(|r| !matches!(r.status, CommandStatus::Ok | CommandStatus::Skip)),
+        };
+        if let Some((cause, detail)) = ledger::classify(&parser, &end) {
+            return Err((cause, format!("boot group {} of {total}: {detail}", n + 1)));
+        }
+        if parser.footers > 0 && parser.boots != 1 {
+            return Err((
+                InfraCause::HarnessCrash,
+                format!(
+                    "boot group {} of {total}: boot count inconsistent: the harness reported {} boot(s) for one run",
+                    n + 1,
+                    parser.boots
+                ),
+            ));
+        }
+        // The harness says FAIL but no row does (a failure outside any
+        // command): the ledger must not read as a pass.
+        let any_fail_row = parser
+            .rows
+            .iter()
+            .any(|r| !matches!(r.status, CommandStatus::Ok | CommandStatus::Skip));
+        if (parser.overall_fail || rc != 0) && !any_fail_row && pending.is_empty() {
+            emit(&format!(
+                "=== fleet:overall[{}]: RC={rc} [fail, 0.0s] fails=1 the harness reported FAIL with every command ok",
+                cmds[0].boot_group
+            ));
+        }
+        Ok(HarnessEnd::Done(rc))
+    }
+}
+
+enum HarnessEnd {
+    Done(i32),
+    Stopped,
+}
+
+/// A borrowed store as a boxed one.
+struct Borrowed<'a>(&'a dyn ArtifactStore);
+impl ArtifactStore for Borrowed<'_> {
+    fn stored_len(&self, id: &ArtifactId, path: &str) -> Result<Option<u64>, StoreError> {
+        self.0.stored_len(id, path)
+    }
+    fn put_range(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        offset: u64,
+        total: u64,
+        body: &mut dyn std::io::Read,
+    ) -> Result<(), StoreError> {
+        self.0.put_range(id, path, offset, total, body)
+    }
+    fn get_range(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        offset: u64,
+        out: &mut dyn Write,
+    ) -> Result<u64, StoreError> {
+        self.0.get_range(id, path, offset, out)
+    }
+    fn put_record(&self, id: &ArtifactId, rec: &ArtifactRecord) -> Result<(), StoreError> {
+        self.0.put_record(id, rec)
+    }
+    fn get_record(&self, id: &ArtifactId) -> Result<Option<ArtifactRecord>, StoreError> {
+        self.0.get_record(id)
+    }
+}
+
+/// A manifest upload sends files only: the image set's record on the
+/// server stays what the builder put there.
+struct SkipRecord<'a>(&'a dyn ArtifactStore);
+impl ArtifactStore for SkipRecord<'_> {
+    fn stored_len(&self, id: &ArtifactId, path: &str) -> Result<Option<u64>, StoreError> {
+        self.0.stored_len(id, path)
+    }
+    fn put_range(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        offset: u64,
+        total: u64,
+        body: &mut dyn std::io::Read,
+    ) -> Result<(), StoreError> {
+        self.0.put_range(id, path, offset, total, body)
+    }
+    fn get_range(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        offset: u64,
+        out: &mut dyn Write,
+    ) -> Result<u64, StoreError> {
+        self.0.get_range(id, path, offset, out)
+    }
+    fn put_record(&self, _id: &ArtifactId, _rec: &ArtifactRecord) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn get_record(&self, id: &ArtifactId) -> Result<Option<ArtifactRecord>, StoreError> {
+        self.0.get_record(id)
+    }
+}
+
+/// Runs the task described by `task_file` and returns the exit status of
+/// the runner process. `store` replaces the HTTP store (tests).
+pub fn run_with_store(task_file: &Path, store: Option<Box<dyn ArtifactStore>>) -> i32 {
+    let tf: TaskFile = match std::fs::read(task_file)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+    {
+        Ok(tf) => tf,
+        Err(e) => {
+            say(format!("cannot read the task file: {e}"));
+            return RC_INFRA;
+        }
+    };
+    let guard = FsGuard::new(&tf.farm_roots, &tf.protected_paths);
+    let report_file = tf.report.clone();
+    let kind = tf.spec.kind;
+    let mut r = Runner {
+        cache: tf.cfg.cache(),
+        tf,
+        guard,
+        report: RunnerReport::default(),
+        store_override: store,
+    };
+    say(format!(
+        "{kind:?} task {} attempt {} at {} for {}",
+        r.tf.spec.id,
+        r.tf.spec.attempt,
+        r.tf.spec.sha.short(),
+        r.arch()
+    ));
+    let out = match kind {
+        TaskKind::Plan => r.plan(),
+        TaskKind::Build => r.build(),
+        TaskKind::FetchArtifact => r.fetch(),
+        TaskKind::Manifest => r.manifest(),
+        TaskKind::TestShard | TaskKind::HostTest => r.test(),
+        other_ => Err(other(format!("{other_:?} tasks need an argv"))),
+    };
+    let rc = match out {
+        Ok(rc) => rc,
+        Err((cause, detail)) => {
+            say(format!("infra failure ({cause:?}): {detail}"));
+            r.report.infra = Some((cause, detail));
+            RC_INFRA
+        }
+    };
+    if let Err(e) = r.report.save(&report_file) {
+        say(format!("cannot write the report: {e}"));
+        return RC_INFRA;
+    }
+    rc
+}
+
+/// The `run-task` mode of the worker binary.
+pub fn run(task_file: &Path) -> i32 {
+    run_with_store(task_file, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_and_tags() {
+        assert_eq!(
+            subst("a-{arch}.img", "x86_64"),
+            ("a-x86_64.img".to_string(), false)
+        );
+        assert_eq!(
+            subst("?t/{arch}/.config", "aarch64"),
+            ("t/aarch64/.config".to_string(), true)
+        );
+        assert!(contains(b"xx0123456789yy", b"0123456789"));
+        assert!(!contains(b"xx", b"0123456789"));
+        assert!(!contains(b"xx", b""));
+    }
+
+    #[test]
+    fn self_boot_follows_the_harness_rule() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("own.py"), "driver.cmd_start(arch)\n").unwrap();
+        std::fs::write(t.path().join("shared.py"), "print('hi')\n").unwrap();
+        assert!(self_boots(t.path(), "host:own.py --quick"));
+        assert!(!self_boots(t.path(), "host:shared.py"));
+        assert!(!self_boots(t.path(), "host:missing.py"));
+        assert!(!self_boots(t.path(), "host:../own.py"));
+        assert!(!self_boots(t.path(), "/bin/vfstest"));
+    }
+
+    #[test]
+    fn config_defaults_and_lock3_switch() {
+        let cfg: RunnerConfig =
+            toml::from_str("mirror = \"/m/leandros\"\nartifact_cache = \"/f/cache\"\nharness = \"tests/runtests.py\"\n").unwrap();
+        assert_eq!(
+            cfg,
+            RunnerConfig::new("/m/leandros", "/f/cache", "tests/runtests.py")
+        );
+        assert_eq!(cfg.harness_interpreter, "python3");
+        assert!(cfg.lock3 && cfg.lock3_cfg().dir.is_none());
+        let mut c = cfg.clone();
+        c.lock3_dir = Some("/locks".into());
+        assert!(c.lock3_cfg().dir.is_some());
+        c.lock3 = false;
+        assert!(
+            c.lock3_cfg().dir.is_none(),
+            "the switch turns the check off"
+        );
+        // There is no build-type setting to get wrong (policy 4.1).
+        assert!(toml::from_str::<RunnerConfig>(
+            "mirror = \"/m\"\nartifact_cache = \"/c\"\nbuild_type = \"debug\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn only_argv_less_tasks_of_the_real_kinds_are_derived() {
+        let spec = |kind, argv: &[&str]| TaskSpec {
+            id: "j-1.t1".into(),
+            job: "j-1".into(),
+            kind,
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            requirements: fleet_proto::Requirements {
+                arch: fleet_proto::Arch::X86_64,
+                accel: vec![],
+                cpus: 1,
+                mem_mb: 1,
+                disk_mb: 1,
+                guests: 0,
+                exclusive: Default::default(),
+                image_policy: fleet_proto::ImagePolicy::NoImages,
+                needs_cargo: false,
+                pin: None,
+            },
+            depends_on: vec![],
+            commands: vec![],
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            env: Default::default(),
+            key: None,
+            board: None,
+            timeout_s: 1,
+            command_timeouts: Default::default(),
+            keep: false,
+            attempt: 1,
+            upload: false,
+        };
+        assert!(is_derived(&spec(TaskKind::Plan, &[])));
+        assert!(is_derived(&spec(TaskKind::TestShard, &[])));
+        assert!(!is_derived(&spec(TaskKind::Build, &["true"])));
+        assert!(!is_derived(&spec(TaskKind::PerfRun, &[])));
+    }
+}
