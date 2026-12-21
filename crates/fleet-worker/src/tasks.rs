@@ -216,6 +216,14 @@ pub struct RunnerConfig {
     /// The suites of a plan task whose `FLEET_SUITES` is empty.
     #[serde(default = "d_suites")]
     pub default_suites: Vec<String>,
+    /// Outputs of the build that are no image but that tests which build a
+    /// variant of the tree read from the built tree (same syntax as
+    /// `artifact_files`, all required). They are stored with the key's
+    /// artifact, checked like the images, and laid into a shard's tree as
+    /// own copies. A cached artifact without them is built again, and a
+    /// shard with a `cargo_commands` command never runs without them.
+    #[serde(default)]
+    pub built_tree_files: Vec<String>,
     /// Commands (substring match) that need a Rust toolchain on the host.
     #[serde(default)]
     pub cargo_commands: Vec<String>,
@@ -281,6 +289,7 @@ impl RunnerConfig {
             kernel_banner_regex: None,
             boards: BTreeMap::new(),
             default_suites: d_suites(),
+            built_tree_files: Vec::new(),
             cargo_commands: Vec::new(),
             lock3: true,
             lock3_dir: None,
@@ -1236,6 +1245,21 @@ impl Runner {
         }
     }
 
+    /// The built-tree files of this host's config that `rec` lacks.
+    fn missing_tree_files(&self, rec: &ArtifactRecord) -> Vec<String> {
+        if rec.board.is_some() {
+            return Vec::new();
+        }
+        let arch = self.arch();
+        self.tf
+            .cfg
+            .built_tree_files
+            .iter()
+            .map(|pat| subst(pat, arch).0)
+            .filter(|rel| !rec.files.iter().any(|f| &f.path == rel))
+            .collect()
+    }
+
     fn build(&mut self) -> Result<i32, Fail> {
         let arch = self.arch();
         let (board_args, files, strict, kernel) = self.board_cfg()?;
@@ -1280,7 +1304,17 @@ impl Runner {
             .lock_artifact(&self.guard, &id)
             .map_err(cache_fail)?;
         if let Some(rec) = self.cache.lookup(&id) {
+            let lacks = self.missing_tree_files(&rec);
             match self.cache.verify(&id, &rec) {
+                Ok(()) if !lacks.is_empty() => {
+                    // Stored before these files belonged to an artifact (or
+                    // by another host's list): incomplete here.
+                    say(format!(
+                        "the cached artifact lacks {}: building again",
+                        lacks.join(", ")
+                    ));
+                    self.cache.discard(&self.guard, &id).map_err(cache_fail)?;
+                }
                 Ok(()) => {
                     say(format!(
                         "build: cached {id} (built on {}); nothing to build",
@@ -1370,6 +1404,24 @@ impl Runner {
                         "build FAILED: strict image check: {rel} is missing or empty"
                     ));
                     return Ok(96);
+                }
+            }
+        }
+        if self.tf.spec.board.is_none() {
+            for pat in &cfg.built_tree_files {
+                let (rel, _) = subst(pat, arch);
+                crate::cache::safe_rel(&rel).map_err(other)?;
+                if !std::fs::metadata(tree.join(&rel))
+                    .map(|m| m.is_file() && m.len() > 0)
+                    .unwrap_or(false)
+                {
+                    say(format!(
+                        "build FAILED: built-tree file {rel} is missing or empty"
+                    ));
+                    return Ok(96);
+                }
+                if !rels.contains(&rel) {
+                    rels.push(rel);
                 }
             }
         }
@@ -1663,6 +1715,17 @@ impl Runner {
         }
         // Every image file, before anything boots.
         self.cache.verify(&id, &rec).map_err(cache_fail)?;
+        // A command that builds a variant of the tree reads the built tree:
+        // without those files it would fail as if the commit were broken.
+        if self.tf.spec.commands.iter().any(|c| c.needs_cargo) {
+            let lacks = self.missing_tree_files(&rec);
+            if !lacks.is_empty() {
+                return Err(other(format!(
+                    "the artifact {id} lacks the built-tree file(s) {}: it must be built again on this host before these commands run",
+                    lacks.join(", ")
+                )));
+            }
+        }
         if let Some(tag) = &rec.kernel_tag {
             let (krel, _) = subst(&self.tf.cfg.kernel_file, arch);
             if !krel.is_empty() && rec.files.iter().any(|f| f.path == krel) {

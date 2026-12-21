@@ -47,6 +47,9 @@ mkdir -p target/final-$arch
 printf 'KERNEL tag=%s\n' "$(echo $sha | cut -c1-10)" > target/final-$arch/kernel
 [ "$FAKE_BUILD_FAULT" = stalekernel ] && echo "KERNEL tag=old" > target/final-$arch/kernel
 echo "image $arch $(cat kernel/main.rs)" > disk-$arch.img
+# the built tree: userland outputs that are no image (tests that build a variant of the tree read them)
+mkdir -p userland/target/$arch-unknown-none/release
+[ "$FAKE_BUILD_FAULT" = noinit ] || echo "init $arch" > userland/target/$arch-unknown-none/release/init
 [ "$FAKE_BUILD_FAULT" = nolist ] || echo "sha256 mode uid gid size path" > disk-$arch.img.files
 echo "built $arch"
 "#;
@@ -87,6 +90,13 @@ bad=0
 while IFS= read -r c; do
   [ "$FAKE_DROP" = "$c" ] && continue
   [ "$FAKE_HANG" = "$c" ] && sleep 60
+  init=userland/target/$arch-unknown-none/release/init
+  if [ "$c" = host:own.sh ] && [ ! -s $init ]; then
+    # the real variant tests: a copy of the tree, rebuilt with KMOD_ONLY=1, needs the built tree's init
+    echo "=== $c: RC=1 [ok, 0.3s] fails=1 variant"; echo "    | cp: cannot stat '$init': No such file or directory"; echo "    | BUILD FAILED: create_initrd (exit 1)"; bad=1; continue
+  fi
+  # a test may scribble on its tree; the cached artifact must not see it
+  [ "$c" = host:own.sh ] && echo "variant" >> $init
   if [ "$FAKE_FAIL" = "$c" ]; then echo "=== $c: RC=1 [ok, 0.2s] fails=1 boom"; echo "    | FAIL boom"; bad=1
   else echo "=== $c: RC=0 [ok, 0.1s] fails=0"; fi
 done < $cmds
@@ -188,6 +198,8 @@ fn runner_cfg(base: &Path, farm: &Path) -> RunnerConfig {
         "?target/kconfig-{arch}/.config".into(),
     ];
     c.strict_files = vec!["disk-{arch}.img.files".into()];
+    c.built_tree_files = vec!["userland/target/{arch}-unknown-none/release/init".into()];
+    c.cargo_commands = vec!["host:own.sh".into()];
     c.sibling_floor = vec!["brush".into()];
     c.boot_timeout_s = 0;
     c.lock3_poll_ms = 50;
@@ -846,7 +858,8 @@ async fn build_stores_the_artifact_and_a_second_build_is_a_cache_hit() {
         vec![
             "disk-x86_64.img",
             "disk-x86_64.img.files",
-            "target/final-x86_64/kernel"
+            "target/final-x86_64/kernel",
+            "userland/target/x86_64-unknown-none/release/init"
         ]
     );
     assert!(rec.files.iter().all(|f| f.sha256.len() == 64 && f.size > 0));
@@ -1083,6 +1096,113 @@ async fn a_shard_reports_one_row_per_command_and_both_final_lines() {
     let other = BuildKey::new("f".repeat(64));
     let s = h.shard(&other, &planned);
     assert!(h.run(s).await.infra().1.contains("no artifact"));
+}
+
+const INIT: &str = "userland/target/x86_64-unknown-none/release/init";
+
+/// The real kernel-module tests copy the tree and rebuild it with
+/// `KMOD_ONLY=1`, which reads the built tree's `init`. A shard tree is a
+/// checkout plus the artifact: without the built-tree files in the artifact
+/// they failed as if the commit were broken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn variant_tests_get_the_built_tree_files_as_their_own_copy() {
+    let mut h = Host::desk().await;
+    let planned = h.plan().await.result.planned;
+    assert!(planned
+        .iter()
+        .any(|c| c.name == "host:own.sh" && c.needs_cargo));
+    let key = h.build().await;
+    let id = h.id(&key, None);
+    let cached = h.cache().files_dir(&id).join(INIT);
+    assert_eq!(std::fs::read_to_string(&cached).unwrap(), "init x86_64\n");
+    let rec = h.cache().lookup(&id).unwrap();
+    assert!(
+        rec.files
+            .iter()
+            .any(|f| f.path == INIT && f.sha256.len() == 64),
+        "checked like the images"
+    );
+    for _ in 0..2 {
+        // The test appends to the init of its tree, twice over: the cached
+        // file stays what the build made, and still passes its check.
+        let s = h.shard(&key, &planned);
+        let d = h.run(s).await;
+        d.completed();
+        assert_eq!(
+            d.status("host:own.sh"),
+            Some(CommandStatus::Ok),
+            "{}",
+            d.log
+        );
+        assert_eq!(std::fs::read_to_string(&cached).unwrap(), "init x86_64\n");
+    }
+    assert_eq!(h.builds(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_artifact_without_the_built_tree_files_is_built_again_never_tested() {
+    let mut h = Host::desk().await;
+    let planned = h.plan().await.result.planned;
+    let key = h.build().await;
+    let id = h.id(&key, None);
+    // As stored before these files belonged to an artifact.
+    let entry = h.cache().entry_dir(&id);
+    let mut rec = h.cache().lookup(&id).unwrap();
+    rec.files.retain(|f| f.path != INIT);
+    std::fs::write(entry.join("record.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+    std::fs::remove_file(h.cache().files_dir(&id).join(INIT)).unwrap();
+
+    // The variant test does not run without them, and it is no test failure.
+    let boots = h.boots();
+    let s = h.shard(&key, &planned);
+    let d = h.run(s).await;
+    let (cause, detail) = d.infra();
+    assert_eq!(cause, InfraCause::Other);
+    assert!(
+        detail.contains("lacks the built-tree file") && detail.contains(INIT),
+        "{detail}"
+    );
+    assert!(d.rows.is_empty(), "no command got a verdict: {}", d.log);
+    assert_eq!(h.boots(), boots, "nothing booted");
+    // Commands that read no built tree still use the images.
+    let plain: Vec<PlannedCommand> = planned.iter().filter(|c| !c.needs_cargo).cloned().collect();
+    let s = h.shard(&key, &plain);
+    h.run(s).await.completed();
+
+    // The build does not call the incomplete artifact a hit.
+    let mut b = h.spec(TaskKind::Build);
+    b.key = Some(key.clone());
+    let d = h.run(b).await;
+    assert!(
+        d.log.contains("lacks") && d.log.contains("building again"),
+        "{}",
+        d.log
+    );
+    assert_eq!(d.result.key.as_ref(), Some(&key), "the key does not move");
+    assert_eq!(h.builds(), 2);
+    let s = h.shard(&key, &planned);
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(
+        d.status("host:own.sh"),
+        Some(CommandStatus::Ok),
+        "{}",
+        d.log
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_that_leaves_no_built_tree_file_stores_nothing() {
+    let mut h = Host::desk().await;
+    let mut b = h.spec(TaskKind::Build);
+    b.env.insert("FAKE_BUILD_FAULT".into(), "noinit".into());
+    let d = h.run(b).await;
+    assert!(
+        d.log.contains("built-tree file") && d.log.contains("missing"),
+        "{}",
+        d.log
+    );
+    assert!(d.result.artifact.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
