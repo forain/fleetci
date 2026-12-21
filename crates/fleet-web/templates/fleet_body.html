@@ -1,0 +1,44 @@
+{% if !alerts.is_empty() %}
+<ul class="banner" aria-label="Alerts">
+{% for a in alerts %}<li class="{{ a.class }}">{{ a.text }}</li>
+{% endfor %}</ul>
+{% endif %}
+<p class="summary">{{ summary }}</p>
+{% if cards.is_empty() %}<p class="empty">No machines are configured.</p>{% endif %}
+<div class="cards">
+{% for c in cards %}
+<section class="card {{ c.state_class }}{% if c.stale %} stale{% endif %}" id="m-{{ c.name }}">
+  <h2>{{ c.name }} <span class="pill {{ c.state_class }}">{{ c.state }}</span></h2>
+  <p class="sub">{{ c.arch }}{% if !c.accel.is_empty() %} · {{ c.accel }}{% endif %}</p>
+  {% if !c.hw.is_empty() %}<p class="sub">{{ c.hw }}</p>{% endif %}
+  {% if !c.reason.is_empty() %}<p class="reason">{{ c.reason }}</p>{% endif %}
+  {% if c.has_snapshot %}
+  <dl class="rows live">
+    <dt>CPU</dt>
+    <dd><div class="meter"><div class="bar"><i style="width:{{ c.cpu_pct }}%"></i></div><span>{{ c.cpu_pct }}% · load {{ c.load }}</span></div></dd>
+    <dt>Memory</dt>
+    <dd><div class="meter"><div class="bar {{ c.mem_class }}"><i style="width:{{ c.mem_pct }}%"></i></div><span>{{ c.mem_label }}</span></div></dd>
+    <dt>Pressure</dt>
+    <dd>{% if c.psi.is_empty() %}<span class="dim">not available on this host</span>{% else %}<div class="psi">
+      {% for p in c.psi %}<div><div class="bar {{ p.class }}"><i style="width:{{ p.pct }}%"></i></div><span>{{ p.label }} {{ p.text }}</span></div>
+      {% endfor %}</div>{% endif %}</dd>
+    <dt>Disk</dt>
+    <dd>{% if c.disks.is_empty() %}<span class="dim">no roots reported</span>{% endif %}
+      {% for d in c.disks %}<div class="disk"><span class="path mono" title="{{ d.label }}">{{ d.label }}</span>
+        <div class="meter"><div class="bar {{ d.class }}"><i style="width:{{ d.pct }}%"></i></div><span>{{ d.text }}</span></div></div>
+      {% endfor %}</dd>
+    {% if !c.temp.is_empty() %}<dt>Temp</dt><dd>{{ c.temp }}</dd>{% endif %}
+    {% if !c.power.is_empty() %}<dt>Power</dt><dd><span class="pill {{ c.power_class }}">{{ c.power }}</span></dd>{% endif %}
+    <dt>Tasks</dt>
+    <dd>{% if c.tasks.is_empty() %}<span class="dim">none running</span>{% else %}<ul class="tasks mono">{% for t in c.tasks %}<li>{{ t }}</li>{% endfor %}</ul>{% endif %}
+      {% if c.guests > 0 %}<span class="dim">{{ c.guests }} guest{% if c.guests != 1 %}s{% endif %}</span>{% endif %}</dd>
+    <dt>Health</dt>
+    <dd>{% if c.flags.is_empty() %}<span class="pill ok">healthy</span>{% else %}<div class="flags">{% for f in c.flags %}<span class="pill {{ f.class }}" title="{{ f.note }}">{{ f.name }}{% if !f.note.is_empty() %}: {{ f.note }}{% endif %}</span>{% endfor %}</div>{% endif %}</dd>
+  </dl>
+  {% else %}
+  <p class="empty">No snapshot yet.</p>
+  {% endif %}
+  <p class="foot"><span>last seen {{ c.last_seen }}</span><span>{{ c.tags }}</span></p>
+</section>
+{% endfor %}
+</div>

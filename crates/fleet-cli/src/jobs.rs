@@ -1,0 +1,1252 @@
+//! Jobs, the merge queue, artifacts and flakes (design 19.1).
+//!
+//! `fleet result` and `fleet wait` exit with the verdict: 0 PASS, 1 FAIL,
+//! 3 for an infra error and for anything that is not a verdict yet.
+
+use crate::client::{CliError, Client};
+use crate::cmd::{duration_arg, io_err, put_json, server_now};
+use crate::exit;
+use crate::render::{self, age, kebab, table, utc};
+use clap::Subcommand;
+use fleet_proto::{
+    ArtifactManifest, ArtifactRecord, ArtifactView, Event, FlakeView, Job, JobDetail, JobResult,
+    LedgerRow, LegView, LogChunk, LogInfo, PushCheckReport, PushDone, QueueStatus, Ts, Verdict,
+    WaitResult,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::time::Duration;
+
+#[derive(Debug, Subcommand)]
+pub enum WorkCmd {
+    /// Build and test a commit on the fleet.
+    Run {
+        /// The full commit sha.
+        sha: String,
+        /// Suite to run; repeat for several. Default: the server's.
+        #[arg(long = "suite", value_name = "K")]
+        suites: Vec<String>,
+        /// both, x86_64 or aarch64.
+        #[arg(long, default_value = "both")]
+        arch: String,
+        /// Kernel config fragment, e.g. kvm.
+        #[arg(long)]
+        kcfg: Option<String>,
+        /// Build a board image instead of testing, e.g. rpi5.
+        #[arg(long)]
+        board: Option<String>,
+        /// Extra kernel command line for the guests.
+        #[arg(long)]
+        cmdline: Option<String>,
+        /// Card key this run belongs to.
+        #[arg(long = "card", value_name = "KEY")]
+        card: Option<String>,
+        /// Keep work directories and logs past the usual retention.
+        #[arg(long)]
+        keep: bool,
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        priority: i32,
+    },
+    /// List jobs, newest first.
+    Jobs {
+        /// queued, running, finished or cancelled.
+        #[arg(long)]
+        state: Option<String>,
+        /// lane-run, queue-batch, build, ...
+        #[arg(long)]
+        kind: Option<String>,
+        /// A sha or its prefix.
+        #[arg(long)]
+        sha: Option<String>,
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(long)]
+        card: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Show one job: owner, age, legs and tasks.
+    Job { id: String },
+    /// The verdict and the ledger of a job. Exit: 0 PASS, 1 FAIL, 3 otherwise.
+    Result {
+        id: String,
+        /// Only the commands that failed for good.
+        #[arg(long)]
+        bad_only: bool,
+    },
+    /// Task logs of a job (scrubbed).
+    Logs {
+        id: String,
+        /// One task, e.g. j-000012.t3. Without it: every log of the job.
+        #[arg(long, value_name = "T")]
+        task: Option<String>,
+        /// Keep printing until the task ends.
+        #[arg(long)]
+        follow: bool,
+        /// Only lines matching this regex.
+        #[arg(long, value_name = "RE")]
+        grep: Option<String>,
+    },
+    /// Cancel a job.
+    Cancel {
+        id: String,
+        /// Needed for a job someone else asked for. It is logged.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Run a job again as a new job.
+    Retry {
+        id: String,
+        /// Only the commands that failed for good.
+        #[arg(long)]
+        only_bad: bool,
+    },
+    /// Run a job's bad commands on main or another commit.
+    Compare {
+        id: String,
+        /// main or a full sha.
+        #[arg(long)]
+        against: String,
+    },
+    /// Wait for a job to end. Exit: 0 PASS, 1 FAIL, 3 otherwise.
+    Wait {
+        id: String,
+        #[arg(long, default_value = "4h", value_name = "DURATION")]
+        timeout: String,
+    },
+    /// The merge queue. Without a subcommand: list it.
+    Queue {
+        #[command(subcommand)]
+        cmd: Option<QueueCmd>,
+    },
+    /// The server's artifact store.
+    Artifacts {
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+    },
+    /// Compare what hosts built for one key. Exit: 0 same, 1 different.
+    ManifestCompare {
+        key: String,
+        /// The host to check against all others; repeat to compare a set.
+        #[arg(long = "host", value_name = "H", required = true)]
+        hosts: Vec<String>,
+    },
+    /// Commands that failed and then passed on a re-run.
+    Flakes {
+        /// Only the chronic ones (6 or more in 7 days).
+        #[arg(long)]
+        chronic: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QueueCmd {
+    /// Show the queue (the default).
+    List,
+    /// Queue a lane at a commit.
+    Add {
+        lane: String,
+        sha: String,
+        /// The merge commit message.
+        desc: String,
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        priority: i32,
+        #[arg(long = "card", value_name = "KEY")]
+        card: Option<String>,
+    },
+    /// Take a lane out of the queue.
+    Rm {
+        lane: String,
+    },
+    Pause {
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Resume,
+    /// Fix the batch size, or `auto` for the adaptive one.
+    BatchSize {
+        k: String,
+    },
+    /// What the queue did.
+    History {
+        #[arg(long, default_value = "1d", value_name = "DURATION")]
+        since: String,
+        #[arg(long, default_value_t = 200)]
+        limit: u32,
+    },
+    /// Run the push gate on a commit. Exit: 0 clean, 1 findings.
+    PushCheck {
+        sha: String,
+    },
+    /// Record that the commit was pushed (after a clean push-check).
+    PushDone {
+        sha: String,
+    },
+}
+
+/// Ids and names that go into a URL path.
+fn seg(what: &str, v: &str) -> Result<String, CliError> {
+    let ok = !v.is_empty()
+        && !v.contains("..")
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if ok {
+        Ok(v.to_string())
+    } else {
+        Err(CliError::usage(format!(
+            "{what} {v:?}: use letters, digits, '-', '_' and '.' only"
+        )))
+    }
+}
+
+fn verdict_exit(v: Option<Verdict>) -> i32 {
+    match v {
+        Some(Verdict::Pass) => exit::OK,
+        Some(Verdict::Fail) => exit::FAIL,
+        _ => exit::INFRA,
+    }
+}
+
+fn verdict_text(job: &Job) -> String {
+    match (job.verdict, job.state) {
+        (Some(v), _) => kebab(&v).to_uppercase(),
+        (None, s) => kebab(&s),
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..10).unwrap_or(sha)
+}
+
+fn w(out: &mut dyn Write, text: impl AsRef<str>) -> Result<(), CliError> {
+    out.write_all(text.as_ref().as_bytes()).map_err(io_err)
+}
+
+pub fn jobs_table(jobs: &[Job], now: Ts) -> String {
+    let rows: Vec<Vec<String>> = jobs
+        .iter()
+        .map(|j| {
+            vec![
+                j.id.to_string(),
+                kebab(&j.spec.kind),
+                short(j.spec.sha.as_str()).to_string(),
+                verdict_text(j),
+                j.requested_by.clone(),
+                age(now - j.created),
+                j.note
+                    .clone()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(60)
+                    .collect(),
+            ]
+        })
+        .collect();
+    table(
+        &["JOB", "KIND", "SHA", "RESULT", "OWNER", "AGE", "NOTE"],
+        &rows,
+    )
+}
+
+fn legs_table(legs: &[LegView]) -> String {
+    let rows: Vec<Vec<String>> = legs
+        .iter()
+        .map(|l| {
+            vec![
+                l.leg.clone(),
+                match l.verdict {
+                    Some(v) => kebab(&v).to_uppercase(),
+                    None => l.state.clone(),
+                },
+                l.key
+                    .as_ref()
+                    .map(|k| short(k.as_str()).to_string())
+                    .unwrap_or_else(|| "-".into()),
+                if l.build_only {
+                    "build only".to_string()
+                } else {
+                    format!(
+                        "{}/{} ok, {} flaky-ok, {} failed, {} pending",
+                        l.ledger.ok,
+                        l.ledger.planned,
+                        l.ledger.flaky_ok,
+                        l.ledger.failed,
+                        l.ledger.pending
+                    )
+                },
+                l.note.clone().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    table(&["LEG", "RESULT", "KEY", "LEDGER", "NOTE"], &rows)
+}
+
+pub fn job_detail(d: &JobDetail) -> String {
+    let j = &d.job;
+    let mut s = format!(
+        "job {}  {}  {}  {}\nowner: {}   age: {}   created: {} UTC\n",
+        j.id,
+        kebab(&j.spec.kind),
+        j.spec.sha,
+        verdict_text(j),
+        j.requested_by,
+        age(d.age_s),
+        utc(j.created),
+    );
+    if !d.lanes.is_empty() {
+        s += &format!("lanes: {}\n", d.lanes.join(" "));
+    }
+    if let Some(o) = &d.retry_of {
+        s += &format!("retry of: {o}\n");
+    }
+    if let Some(o) = &d.compare_of {
+        s += &format!("compares: {o}\n");
+    }
+    if !d.only_commands.is_empty() {
+        s += &format!("only: {}\n", d.only_commands.join(", "));
+    }
+    if let Some(n) = &j.note {
+        s += &format!("note: {n}\n");
+    }
+    s += "\n";
+    s += &legs_table(&d.legs);
+    s += "\n";
+    let rows: Vec<Vec<String>> = d
+        .tasks
+        .iter()
+        .map(|t| {
+            vec![
+                t.spec.id.to_string(),
+                kebab(&t.spec.kind),
+                t.spec.requirements.arch.as_str().to_string(),
+                kebab(&t.state),
+                t.machine
+                    .as_ref()
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                t.spec.commands.len().to_string(),
+                match &t.result {
+                    Some(r) => match (&r.outcome, r.rc) {
+                        (fleet_proto::TaskOutcome::Completed, Some(rc)) => format!("rc={rc}"),
+                        (fleet_proto::TaskOutcome::Completed, None) => "timeout".to_string(),
+                        (fleet_proto::TaskOutcome::Infra { cause, .. }, _) => {
+                            format!("infra: {}", kebab(cause))
+                        }
+                        (fleet_proto::TaskOutcome::Cancelled, _) => "cancelled".to_string(),
+                    },
+                    None => String::new(),
+                },
+            ]
+        })
+        .collect();
+    s += &table(
+        &[
+            "TASK", "KIND", "ARCH", "STATE", "MACHINE", "CMDS", "OUTCOME",
+        ],
+        &rows,
+    );
+    s
+}
+
+pub fn ledger_table(rows: &[LedgerRow]) -> String {
+    let lines: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let tries: Vec<String> = r
+                .attempts
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{}@{}",
+                        kebab(&a.status),
+                        a.host.as_ref().map(|h| h.as_str()).unwrap_or("?")
+                    )
+                })
+                .collect();
+            vec![
+                r.leg.clone(),
+                r.command.clone(),
+                r.verdict.clone(),
+                tries.join(" "),
+                r.attempts
+                    .last()
+                    .map(|a| a.task.to_string())
+                    .unwrap_or_default(),
+            ]
+        })
+        .collect();
+    table(
+        &["LEG", "COMMAND", "VERDICT", "ATTEMPTS", "LAST TASK"],
+        &lines,
+    )
+}
+
+pub fn result_text(r: &JobResult, bad_only: bool) -> String {
+    let j = &r.job;
+    let mut s = format!(
+        "job {}  {}  {}\n{}/{} ok, {} flaky-ok, {} failed, {} pending\n",
+        j.id,
+        short(j.spec.sha.as_str()),
+        verdict_text(j),
+        r.ledger.ok,
+        r.ledger.planned,
+        r.ledger.flaky_ok,
+        r.ledger.failed,
+        r.ledger.pending
+    );
+    if let Some(n) = &j.note {
+        s += &format!("note: {n}\n");
+    }
+    if !bad_only {
+        s += "\n";
+        s += &legs_table(&r.legs);
+    }
+    if !r.bad.is_empty() {
+        s += "\nbad commands:\n";
+        s += &ledger_table(&r.bad);
+    } else if bad_only {
+        s += "no bad commands\n";
+    }
+    if !bad_only && !r.flaky_ok.is_empty() {
+        s += "\nflaky-ok:\n";
+        s += &ledger_table(&r.flaky_ok);
+    }
+    s
+}
+
+pub fn queue_text(q: &QueueStatus) -> String {
+    let mut s = format!(
+        "queue: {}{}  batch size {}  main {}\n",
+        q.mode,
+        if q.view.paused {
+            format!(
+                ", PAUSED ({})",
+                q.pause_reason.as_deref().unwrap_or("no reason given")
+            )
+        } else {
+            String::new()
+        },
+        q.view.batch_size,
+        q.main
+            .as_ref()
+            .map(|m| short(m.as_str()).to_string())
+            .unwrap_or_else(|| "?".into()),
+    );
+    if let Some(p) = &q.last_push {
+        s += &format!("last push: {}\n", short(p.as_str()));
+    }
+    if let Some(t) = &q.view.train {
+        s += &format!("train {} on {}:\n", t.id, short(t.base.as_str()));
+        for (i, st) in t.stages.iter().enumerate() {
+            s += &format!(
+                "  {}. {}  [{}]{}{}\n",
+                i + 1,
+                kebab(&st.state),
+                st.lanes.join(" "),
+                st.tip
+                    .as_ref()
+                    .map(|t| format!("  tip {}", short(t.as_str())))
+                    .unwrap_or_default(),
+                st.job
+                    .as_ref()
+                    .map(|j| format!("  {j}"))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    let rows: Vec<Vec<String>> = q
+        .view
+        .entries
+        .iter()
+        .map(|e| {
+            vec![
+                e.lane.clone(),
+                short(e.sha.as_str()).to_string(),
+                kebab(&e.state),
+                e.priority.to_string(),
+                e.strikes.to_string(),
+                e.added_by.clone(),
+                e.reason
+                    .clone()
+                    .unwrap_or_else(|| e.desc.clone())
+                    .chars()
+                    .take(70)
+                    .collect(),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        s += "the queue is empty\n";
+    } else {
+        s += &table(
+            &[
+                "LANE",
+                "SHA",
+                "STATE",
+                "PRIO",
+                "STRIKES",
+                "BY",
+                "DESC / REASON",
+            ],
+            &rows,
+        );
+    }
+    s
+}
+
+pub fn push_report(r: &PushCheckReport) -> String {
+    let mut s = format!(
+        "push-check {}: {}  ({} commit{} since {})\n",
+        short(r.sha.as_str()),
+        if r.ok { "CLEAN" } else { "REFUSED" },
+        r.commits,
+        if r.commits == 1 { "" } else { "s" },
+        r.base
+            .as_ref()
+            .map(|b| short(b.as_str()).to_string())
+            .unwrap_or_else(|| "the beginning".into()),
+    );
+    for c in &r.checks {
+        s += &format!("  {} {}\n", if c.ok { "ok  " } else { "FAIL" }, c.name);
+        for d in &c.detail {
+            s += &format!("       {d}\n");
+        }
+    }
+    s
+}
+
+pub fn artifacts_table(list: &[ArtifactView], now: Ts) -> String {
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|a| {
+            vec![
+                a.key.to_string(),
+                a.arch.as_str().to_string(),
+                a.board.clone().unwrap_or_else(|| "-".into()),
+                kebab(&a.kind),
+                render::gb(a.size / (1024 * 1024)),
+                a.files.to_string(),
+                a.built_on
+                    .as_ref()
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                a.gc_state.clone(),
+                age(now - a.created),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "KEY", "ARCH", "BOARD", "KIND", "SIZE", "FILES", "BUILT ON", "GC", "AGE",
+        ],
+        &rows,
+    )
+}
+
+pub fn flakes_table(list: &[FlakeView], now: Ts) -> String {
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|f| {
+            vec![
+                f.command.clone(),
+                f.arch.as_str().to_string(),
+                f.count_7d.to_string(),
+                f.total.to_string(),
+                if f.chronic {
+                    "CHRONIC".into()
+                } else {
+                    String::new()
+                },
+                age(now - f.last),
+                f.hosts
+                    .iter()
+                    .map(|h| h.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                f.last_job
+                    .as_ref()
+                    .map(|j| j.to_string())
+                    .unwrap_or_default(),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "COMMAND", "ARCH", "7D", "TOTAL", "", "LAST", "HOSTS", "LAST JOB",
+        ],
+        &rows,
+    )
+}
+
+fn files_of(r: &ArtifactRecord) -> BTreeMap<&str, (u64, &str)> {
+    r.files
+        .iter()
+        .map(|f| (f.path.as_str(), (f.size, f.sha256.as_str())))
+        .collect()
+}
+
+/// The differences between what `hosts` (or, for one host, that host and
+/// everyone else) reported for a key. `Err` names a host without a record.
+pub fn manifest_diff(m: &ArtifactManifest, hosts: &[String]) -> Result<Vec<String>, String> {
+    let mut named: Vec<(String, &ArtifactRecord)> = Vec::new();
+    for h in hosts {
+        let recs: Vec<_> = m.hosts.iter().filter(|x| x.machine.as_str() == h).collect();
+        if recs.is_empty() {
+            return Err(format!("{h} reported nothing for key {}", m.key));
+        }
+        named.extend(recs.into_iter().map(|x| (h.clone(), &x.record)));
+    }
+    // One host: it against everyone else. Several: each pair of them.
+    let mut pairs: Vec<(&(String, &ArtifactRecord), (String, &ArtifactRecord))> = Vec::new();
+    if hosts.len() == 1 {
+        for subject in &named {
+            for x in m.hosts.iter().filter(|x| x.machine.as_str() != hosts[0]) {
+                pairs.push((subject, (x.machine.to_string(), &x.record)));
+            }
+            for r in &m.store {
+                pairs.push((subject, ("store".to_string(), r)));
+            }
+        }
+    } else {
+        for (i, a) in named.iter().enumerate() {
+            for b in named.iter().skip(i + 1) {
+                pairs.push((a, b.clone()));
+            }
+        }
+    }
+    let mut diffs = Vec::new();
+    {
+        for ((an, a), (bn, b)) in &pairs {
+            if a.arch != b.arch || a.board != b.board || an == bn {
+                continue;
+            }
+            let (fa, fb) = (files_of(a), files_of(b));
+            for (path, (size, sha)) in &fa {
+                match fb.get(path) {
+                    None => diffs.push(format!("{path}: on {an}, not on {bn}")),
+                    Some((s2, h2)) if s2 != size || h2 != sha => diffs.push(format!(
+                        "{path}: {an} {size} bytes {}, {bn} {s2} bytes {}",
+                        short(sha),
+                        short(h2)
+                    )),
+                    _ => {}
+                }
+            }
+            for path in fb.keys().filter(|p| !fa.contains_key(*p)) {
+                diffs.push(format!("{path}: on {bn}, not on {an}"));
+            }
+        }
+    }
+    diffs.sort();
+    diffs.dedup();
+    Ok(diffs)
+}
+
+/// Prints text line by line through an optional filter; keeps an
+/// unfinished last line for the next piece.
+struct LineOut {
+    re: Option<regex::Regex>,
+    pending: String,
+}
+
+impl LineOut {
+    fn new(grep: Option<&str>) -> Result<Self, CliError> {
+        let re = match grep {
+            Some(g) => {
+                Some(regex::Regex::new(g).map_err(|e| CliError::usage(format!("--grep: {e}")))?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            re,
+            pending: String::new(),
+        })
+    }
+
+    fn push(&mut self, out: &mut dyn Write, text: &str) -> Result<(), CliError> {
+        self.pending.push_str(text);
+        while let Some(i) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=i).collect();
+            if self
+                .re
+                .as_ref()
+                .is_none_or(|r| r.is_match(line.trim_end_matches('\n')))
+            {
+                w(out, &line)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut dyn Write) -> Result<(), CliError> {
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            if self.re.as_ref().is_none_or(|r| r.is_match(&line)) {
+                w(out, format!("{line}\n"))?;
+            }
+        }
+        out.flush().map_err(io_err)
+    }
+}
+
+pub async fn run(
+    json_out: bool,
+    cmd: &WorkCmd,
+    client: &Client,
+    out: &mut dyn Write,
+) -> Result<i32, CliError> {
+    match cmd {
+        WorkCmd::Run {
+            sha,
+            suites,
+            arch,
+            kcfg,
+            board,
+            cmdline,
+            card,
+            keep,
+            priority,
+        } => {
+            let arches: Vec<&str> = match arch.as_str() {
+                "both" | "all" => vec![],
+                "x86_64" | "x86" | "amd64" => vec!["x86_64"],
+                "aarch64" | "arm64" | "a64" => vec!["aarch64"],
+                other => {
+                    return Err(CliError::usage(format!(
+                        "--arch {other:?}: want both, x86_64 or aarch64"
+                    )))
+                }
+            };
+            let body = json!({
+                "kind": if board.is_some() { "build" } else { "lane-run" },
+                "ref": sha, "suites": suites, "arches": arches, "kcfg": kcfg, "board": board,
+                "cmdline": cmdline, "priority": priority, "card_key": card, "keep": keep,
+            });
+            let job: Job = client.post("/jobs", &body).await?;
+            if json_out {
+                put_json(out, &job)?;
+            } else {
+                w(out, format!("{}\n", job.id))?;
+            }
+            Ok(exit::OK)
+        }
+        WorkCmd::Jobs {
+            state,
+            kind,
+            sha,
+            lane,
+            card,
+            limit,
+        } => {
+            let mut q = vec![("limit", limit.to_string())];
+            for (k, v) in [
+                ("state", state),
+                ("kind", kind),
+                ("sha", sha),
+                ("lane", lane),
+                ("card", card),
+            ] {
+                if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
+                    q.push((k, v.clone()));
+                }
+            }
+            let jobs: Vec<Job> = client.get("/jobs", &q).await?;
+            if json_out {
+                put_json(out, &jobs)?;
+            } else {
+                let now = server_now(client).await;
+                w(out, jobs_table(&jobs, now))?;
+            }
+            Ok(exit::OK)
+        }
+        WorkCmd::Job { id } => {
+            let d: JobDetail = client
+                .get(&format!("/jobs/{}", seg("job id", id)?), &[])
+                .await?;
+            if json_out {
+                put_json(out, &d)?;
+            } else {
+                w(out, job_detail(&d))?;
+            }
+            Ok(exit::OK)
+        }
+        WorkCmd::Result { id, bad_only } => {
+            let r: JobResult = client
+                .get(&format!("/jobs/{}/result", seg("job id", id)?), &[])
+                .await?;
+            if json_out {
+                if *bad_only {
+                    put_json(
+                        out,
+                        &json!({"job": r.job, "verdict": r.verdict, "bad": r.bad}),
+                    )?;
+                } else {
+                    put_json(out, &r)?;
+                }
+            } else {
+                w(out, result_text(&r, *bad_only))?;
+            }
+            Ok(verdict_exit(r.verdict))
+        }
+        WorkCmd::Logs {
+            id,
+            task,
+            follow,
+            grep,
+        } => {
+            let id = seg("job id", id)?;
+            let mut lines = LineOut::new(grep.as_deref())?;
+            let logs: Vec<LogInfo> = client.get(&format!("/jobs/{id}/logs"), &[]).await?;
+            let task = match (task, follow) {
+                (Some(t), _) => Some(seg("task id", t)?),
+                (None, true) => {
+                    // Follow the one log that is still growing.
+                    let open: Vec<&LogInfo> = logs.iter().filter(|l| !l.closed).collect();
+                    match open.as_slice() {
+                        [one] => Some(one.task.to_string()),
+                        _ => {
+                            let names: Vec<String> = logs
+                                .iter()
+                                .map(|l| {
+                                    format!(
+                                        "{}{}",
+                                        l.task,
+                                        if l.closed { "" } else { " (running)" }
+                                    )
+                                })
+                                .collect();
+                            return Err(CliError::usage(format!(
+                                "--follow needs --task; the job's logs: {}",
+                                if names.is_empty() {
+                                    "none yet".to_string()
+                                } else {
+                                    names.join(", ")
+                                }
+                            )));
+                        }
+                    }
+                }
+                (None, false) => None,
+            };
+            if json_out && task.is_none() {
+                put_json(out, &logs)?;
+                return Ok(exit::OK);
+            }
+            match task {
+                Some(t) if *follow => {
+                    let mut err = None;
+                    let mut on = |data: &str| -> Result<bool, CliError> {
+                        let chunk: LogChunk = match serde_json::from_str(data) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                err = Some(CliError::infra(format!("unexpected log message: {e}")));
+                                return Ok(false);
+                            }
+                        };
+                        lines.push(out, &chunk.data)?;
+                        out.flush().map_err(io_err)?;
+                        Ok(!chunk.end)
+                    };
+                    client
+                        .get_events(
+                            &format!("/jobs/{id}/logs/{t}"),
+                            &[("follow", "1".to_string())],
+                            &mut on,
+                        )
+                        .await?;
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    lines.finish(out)?;
+                }
+                Some(t) => {
+                    let text = client
+                        .get_text(&format!("/jobs/{id}/logs/{t}"), &[])
+                        .await?;
+                    lines.push(out, &text)?;
+                    lines.finish(out)?;
+                }
+                None => {
+                    for l in &logs {
+                        w(
+                            out,
+                            format!(
+                                "== {} {} on {} ({} bytes{}) ==\n",
+                                l.task,
+                                kebab(&l.kind),
+                                l.machine.as_ref().map(|m| m.as_str()).unwrap_or("?"),
+                                l.bytes,
+                                if l.closed { "" } else { ", running" }
+                            ),
+                        )?;
+                        let text = client
+                            .get_text(&format!("/jobs/{id}/logs/{}", l.task), &[])
+                            .await?;
+                        lines.push(out, &text)?;
+                        lines.finish(out)?;
+                    }
+                }
+            }
+            Ok(exit::OK)
+        }
+        WorkCmd::Cancel { id, force, reason } => {
+            let body = json!({"force": force, "reason": reason});
+            let job: Job = client
+                .post(&format!("/jobs/{}/cancel", seg("job id", id)?), &body)
+                .await?;
+            job_line(json_out, out, &job, "cancelled")
+        }
+        WorkCmd::Retry { id, only_bad } => {
+            let job: Job = client
+                .post(
+                    &format!("/jobs/{}/retry", seg("job id", id)?),
+                    &json!({"only_bad": only_bad}),
+                )
+                .await?;
+            job_line(json_out, out, &job, &format!("retries {id}"))
+        }
+        WorkCmd::Compare { id, against } => {
+            let job: Job = client
+                .post(
+                    &format!("/jobs/{}/compare", seg("job id", id)?),
+                    &json!({"against": against}),
+                )
+                .await?;
+            job_line(
+                json_out,
+                out,
+                &job,
+                &format!(
+                    "runs the bad commands of {id} at {}",
+                    short(job.spec.sha.as_str())
+                ),
+            )
+        }
+        WorkCmd::Wait { id, timeout } => {
+            let id = seg("job id", id)?;
+            let total = render::parse_duration(timeout).ok_or_else(|| {
+                CliError::usage(format!(
+                    "--timeout {timeout:?}: want a duration like 90s, 15m, 4h"
+                ))
+            })?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(total as u64);
+            let res: WaitResult = loop {
+                let left = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs();
+                let slice = left.clamp(0, 50);
+                let r: WaitResult = client
+                    .get_slow(
+                        &format!("/jobs/{id}/wait"),
+                        &[("timeout", slice.to_string())],
+                        Duration::from_secs(slice + 30),
+                    )
+                    .await?;
+                if !r.timed_out || left <= slice {
+                    break r;
+                }
+            };
+            if json_out {
+                put_json(out, &res)?;
+            } else if res.timed_out {
+                w(
+                    out,
+                    format!(
+                        "{} still {} after {timeout}\n",
+                        res.job.id,
+                        kebab(&res.job.state)
+                    ),
+                )?;
+            } else {
+                w(
+                    out,
+                    format!(
+                        "{} {}{}\n",
+                        res.job.id,
+                        verdict_text(&res.job),
+                        res.job
+                            .note
+                            .as_ref()
+                            .map(|n| format!(": {n}"))
+                            .unwrap_or_default()
+                    ),
+                )?;
+            }
+            Ok(if res.timed_out {
+                exit::INFRA
+            } else {
+                verdict_exit(res.job.verdict)
+            })
+        }
+        WorkCmd::Queue { cmd } => {
+            queue(
+                json_out,
+                cmd.as_ref().unwrap_or(&QueueCmd::List),
+                client,
+                out,
+            )
+            .await
+        }
+        WorkCmd::Artifacts { key, arch } => {
+            let mut q = Vec::new();
+            if let Some(k) = key.as_ref().filter(|k| !k.is_empty()) {
+                q.push(("key", k.clone()));
+            }
+            if let Some(a) = arch.as_ref().filter(|a| !a.is_empty()) {
+                q.push(("arch", a.clone()));
+            }
+            let list: Vec<ArtifactView> = client.get("/artifacts", &q).await?;
+            if json_out {
+                put_json(out, &list)?;
+            } else {
+                let now = server_now(client).await;
+                w(out, artifacts_table(&list, now))?;
+            }
+            Ok(exit::OK)
+        }
+        WorkCmd::ManifestCompare { key, hosts } => {
+            let m: ArtifactManifest = client
+                .get(&format!("/artifacts/{}/manifest", seg("key", key)?), &[])
+                .await?;
+            let diffs = manifest_diff(&m, hosts).map_err(|e| CliError {
+                exit: exit::NOT_FOUND,
+                code: "not-found".into(),
+                message: e,
+            })?;
+            if json_out {
+                put_json(
+                    out,
+                    &json!({"key": m.key, "hosts": hosts, "same": diffs.is_empty(), "differences": diffs}),
+                )?;
+            } else if diffs.is_empty() {
+                w(out, format!("{}: the same on every host compared\n", m.key))?;
+            } else {
+                w(out, format!("{}: {} difference(s)\n", m.key, diffs.len()))?;
+                for d in &diffs {
+                    w(out, format!("  {d}\n"))?;
+                }
+            }
+            Ok(if diffs.is_empty() {
+                exit::OK
+            } else {
+                exit::FAIL
+            })
+        }
+        WorkCmd::Flakes { chronic } => {
+            let q: Vec<(&str, String)> = if *chronic {
+                vec![("chronic", "1".to_string())]
+            } else {
+                vec![]
+            };
+            let list: Vec<FlakeView> = client.get("/flakes", &q).await?;
+            if json_out {
+                put_json(out, &list)?;
+            } else if list.is_empty() {
+                w(
+                    out,
+                    if *chronic {
+                        "no chronic flakes\n"
+                    } else {
+                        "no flakes recorded\n"
+                    },
+                )?;
+            } else {
+                let now = server_now(client).await;
+                w(out, flakes_table(&list, now))?;
+            }
+            Ok(exit::OK)
+        }
+    }
+}
+
+fn job_line(json_out: bool, out: &mut dyn Write, job: &Job, what: &str) -> Result<i32, CliError> {
+    if json_out {
+        put_json(out, job)?;
+    } else {
+        w(out, format!("{} {what}\n", job.id))?;
+    }
+    Ok(exit::OK)
+}
+
+async fn queue(
+    json_out: bool,
+    cmd: &QueueCmd,
+    client: &Client,
+    out: &mut dyn Write,
+) -> Result<i32, CliError> {
+    let show = |out: &mut dyn Write, q: &QueueStatus| -> Result<i32, CliError> {
+        if json_out {
+            put_json(out, q)?;
+        } else {
+            w(out, queue_text(q))?;
+        }
+        Ok(exit::OK)
+    };
+    match cmd {
+        QueueCmd::List => show(out, &client.get("/queue", &[]).await?),
+        QueueCmd::Add {
+            lane,
+            sha,
+            desc,
+            priority,
+            card,
+        } => {
+            let body = json!({"lane": lane, "sha": sha, "desc": desc, "priority": priority, "card_key": card});
+            show(out, &client.post("/queue", &body).await?)
+        }
+        QueueCmd::Rm { lane } => {
+            if lane.is_empty() || lane.contains("..") || lane.contains(['?', '#', '%']) {
+                return Err(CliError::usage(format!("lane name {lane:?} is not usable")));
+            }
+            show(out, &client.delete(&format!("/queue/{lane}")).await?)
+        }
+        QueueCmd::Pause { reason } => show(
+            out,
+            &client
+                .post("/queue/pause", &json!({"reason": reason}))
+                .await?,
+        ),
+        QueueCmd::Resume => show(out, &client.post("/queue/resume", &json!({})).await?),
+        QueueCmd::BatchSize { k } => {
+            let k: Option<u32> = match k.as_str() {
+                "auto" => None,
+                n => Some(n.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
+                    CliError::usage(format!("batch size {n:?}: want a number from 1, or auto"))
+                })?),
+            };
+            show(
+                out,
+                &client.post("/queue/batch-size", &json!({"k": k})).await?,
+            )
+        }
+        QueueCmd::History { since, limit } => {
+            let events: Vec<Event> = client
+                .get(
+                    "/events",
+                    &[
+                        ("since", duration_arg("--since", since)?),
+                        ("type", "queue.".to_string()),
+                        ("limit", limit.to_string()),
+                    ],
+                )
+                .await?;
+            if json_out {
+                put_json(out, &events)?;
+            } else {
+                w(out, render::events_table(&events))?;
+            }
+            Ok(exit::OK)
+        }
+        QueueCmd::PushCheck { sha } => {
+            let r: PushCheckReport = client
+                .post("/queue/push-check", &json!({"sha": sha}))
+                .await?;
+            if json_out {
+                put_json(out, &r)?;
+            } else {
+                w(out, push_report(&r))?;
+            }
+            Ok(if r.ok { exit::OK } else { exit::FAIL })
+        }
+        QueueCmd::PushDone { sha } => {
+            let d: PushDone = client
+                .post("/queue/push-done", &json!({"sha": sha}))
+                .await?;
+            if json_out {
+                put_json(out, &d)?;
+            } else {
+                w(
+                    out,
+                    format!("recorded: {} is pushed\n", short(d.sha.as_str())),
+                )?;
+            }
+            Ok(exit::OK)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleet_proto::{Arch, ArtifactFile, ArtifactKind, BuildKey, HostArtifact};
+
+    fn rec(host: &str, files: &[(&str, u64, &str)]) -> HostArtifact {
+        HostArtifact {
+            machine: host.into(),
+            ts: 0,
+            record: ArtifactRecord {
+                key: BuildKey::new("0123456789abcdef"),
+                arch: Arch::Aarch64,
+                board: None,
+                kind: ArtifactKind::ImageSet,
+                built_on: host.into(),
+                files: files
+                    .iter()
+                    .map(|(p, s, h)| ArtifactFile {
+                        path: p.to_string(),
+                        size: *s,
+                        sha256: h.to_string(),
+                    })
+                    .collect(),
+                kernel_tag: None,
+            },
+        }
+    }
+
+    #[test]
+    fn manifest_diff_names_what_differs() {
+        let m = ArtifactManifest {
+            key: BuildKey::new("0123456789abcdef"),
+            inputs: vec![],
+            store: vec![],
+            hosts: vec![
+                rec("mac", &[("disk.img", 10, "aaaa"), ("kernel", 5, "kkkk")]),
+                rec(
+                    "desktop",
+                    &[
+                        ("disk.img", 10, "bbbb"),
+                        ("kernel", 5, "kkkk"),
+                        ("extra", 1, "e"),
+                    ],
+                ),
+                rec("pi1", &[("disk.img", 10, "aaaa"), ("kernel", 5, "kkkk")]),
+            ],
+        };
+        assert!(manifest_diff(&m, &["mac".into(), "pi1".into()])
+            .unwrap()
+            .is_empty());
+        let d = manifest_diff(&m, &["mac".into()]).unwrap();
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert!(d[0].starts_with("disk.img: mac 10 bytes aaaa, desktop 10 bytes bbbb"));
+        assert_eq!(d[1], "extra: on desktop, not on mac");
+        assert!(manifest_diff(&m, &["ghost".into()]).is_err());
+    }
+
+    #[test]
+    fn exit_codes_of_verdicts() {
+        assert_eq!(verdict_exit(Some(Verdict::Pass)), 0);
+        assert_eq!(verdict_exit(Some(Verdict::Fail)), 1);
+        assert_eq!(verdict_exit(Some(Verdict::InfraError)), 3);
+        assert_eq!(verdict_exit(Some(Verdict::Cancelled)), 3);
+        assert_eq!(verdict_exit(None), 3);
+        assert!(seg("job id", "j-000001").is_ok());
+        assert!(seg("job id", "../x").is_err());
+        assert!(seg("job id", "a/b").is_err());
+    }
+
+    #[test]
+    fn grep_filters_whole_lines_across_pieces() {
+        let mut out = Vec::new();
+        let mut l = LineOut::new(Some("^ok")).unwrap();
+        l.push(&mut out, "ok one\nfail two\no").unwrap();
+        l.push(&mut out, "k three\nlast").unwrap();
+        l.finish(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "ok one\nok three\n");
+        assert!(LineOut::new(Some("(")).is_err());
+    }
+}

@@ -1,0 +1,728 @@
+//! The job, queue, artifact and flake commands against the real server over
+//! loopback HTTP, with one scripted worker that runs whatever it is offered.
+
+use clap::Parser;
+use fleet_cli::{exit, Cli, CliError, Client, Settings};
+use fleet_proto::*;
+use fleet_server::config::{MachineConfig, QueueMode, TokenConfig};
+use fleet_server::git::testrepo::Repo;
+use fleet_server::net::WorkerSecurity;
+use fleet_server::{attach_in_process, Core, ManualClock, Peer, ServerConfig};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const TOKEN: &str = "cli-test-token-0123456789";
+const OTHER: &str = "other-test-token-0123456789";
+const T0: Ts = 1_800_000_000;
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// Runs `fleet <args>` in-process: exit code, stdout, the error if any.
+async fn fleet(url: &str, token: Option<&str>, args: &[&str]) -> (i32, String, Option<CliError>) {
+    let cli = match Cli::try_parse_from(std::iter::once("fleet").chain(args.iter().copied())) {
+        Ok(c) => c,
+        Err(e) => return (e.exit_code(), e.to_string(), None),
+    };
+    let client = Client::new(Settings::new(url, token.map(str::to_string))).unwrap();
+    let mut out = Vec::new();
+    match fleet_cli::run(&cli, &client, &mut out).await {
+        Ok(code) => (code, String::from_utf8(out).unwrap(), None),
+        Err(e) => (e.exit, String::from_utf8(out).unwrap(), Some(e)),
+    }
+}
+
+/// How the scripted worker misbehaves.
+#[derive(Default)]
+struct Script {
+    /// Commands that fail, at these shas.
+    fail: Vec<(String, String)>,
+    /// Plans report no commands.
+    empty_plan: bool,
+    /// Test shards hang until cancelled.
+    hang: bool,
+}
+
+struct Rig {
+    url: String,
+    core: Arc<Core>,
+    script: Arc<Mutex<Script>>,
+    repo: Repo,
+    base: Sha,
+    running: fleet_server::server::Running,
+    _tmp: tempfile::TempDir,
+}
+
+fn snapshot(now: Ts) -> Snapshot {
+    Snapshot {
+        machine: "desktop".into(),
+        ts: now,
+        cpu_pct: 3.0,
+        load1: 0.5,
+        load5: 0.5,
+        load15: 0.5,
+        psi: Psi::default(),
+        mem_used_mb: 4_000,
+        mem_free_mb: 60_000,
+        swap_used_mb: 0,
+        disks: vec![DiskFree {
+            root: "/farm/desktop".into(),
+            free_mb: 400_000,
+            total_mb: 500_000,
+        }],
+        temp_c: None,
+        throttled: None,
+        on_ac: None,
+        running_tasks: vec![],
+        guest_count: 0,
+        flags: vec![],
+        flag_notes: BTreeMap::new(),
+    }
+}
+
+/// One worker, `desktop`: builds and tests x86_64.
+async fn worker(core: Arc<Core>, script: Arc<Mutex<Script>>) {
+    let mut w = attach_in_process(
+        core.clone(),
+        Peer::Cert {
+            cn: "desktop".into(),
+        },
+    );
+    w.send(WorkerMsg::Hello {
+        proto: PROTO_VERSION,
+        info: MachineInfo {
+            id: "desktop".into(),
+            arch: Arch::X86_64,
+            guest_caps: vec![GuestCap {
+                arch: Arch::X86_64,
+                accel: Accel::Kvm,
+            }],
+            cpus: 16,
+            mem_mb: 64_000,
+            os: "linux".into(),
+            worker_version: "0.1.0-test".into(),
+            has_cargo: true,
+        },
+        running: vec![],
+        last_seq: 0,
+    });
+    let mut seq = 0u64;
+    let mut next = || {
+        seq += 1;
+        seq
+    };
+    w.send(WorkerMsg::Heartbeat {
+        snapshot: snapshot(T0),
+    });
+    let mut held: Vec<TaskSpec> = Vec::new();
+    while let Some(msg) = w.rx.recv().await {
+        let spec = match msg {
+            ServerMsg::Offer { task, .. } => *task,
+            ServerMsg::Cancel { task, .. } => {
+                if let Some(i) = held.iter().position(|s| s.id == task) {
+                    let spec = held.remove(i);
+                    w.send(WorkerMsg::TaskDone {
+                        seq: next(),
+                        result: result(&spec, &Script::default(), TaskOutcome::Cancelled),
+                    });
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        w.send(WorkerMsg::TaskAccepted {
+            seq: next(),
+            task: spec.id.clone(),
+        });
+        w.send(WorkerMsg::TaskStarted {
+            seq: next(),
+            task: spec.id.clone(),
+            ts: T0,
+        });
+        w.send(WorkerMsg::Log {
+            seq: next(),
+            task: spec.id.clone(),
+            offset: 0,
+            data: format!(
+                "boot ok\nrunning {} commands\nall done\n",
+                spec.commands.len()
+            ),
+        });
+        let s = script.lock().unwrap();
+        if s.hang && spec.kind == TaskKind::TestShard {
+            held.push(spec);
+            continue;
+        }
+        let r = result(&spec, &s, TaskOutcome::Completed);
+        drop(s);
+        for c in r.commands.clone() {
+            w.send(WorkerMsg::Command {
+                seq: next(),
+                result: c,
+            });
+        }
+        w.send(WorkerMsg::TaskDone {
+            seq: next(),
+            result: r,
+        });
+    }
+}
+
+fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
+    let done = outcome == TaskOutcome::Completed;
+    let key = BuildKey::new(format!("{}8686", &spec.sha.as_str()[..12]));
+    let mut r = TaskResult {
+        task: spec.id.clone(),
+        machine: "desktop".into(),
+        rc: done.then_some(0),
+        outcome,
+        started: T0,
+        finished: T0,
+        commands: vec![],
+        final_lines_seen: false,
+        boots_seen: None,
+        planned: vec![],
+        key: None,
+        key_inputs: vec![],
+        artifact: None,
+    };
+    if !done {
+        return r;
+    }
+    match spec.kind {
+        TaskKind::Plan => {
+            r.key = Some(key);
+            if !s.empty_plan {
+                r.planned = ["t1", "t2", "t3"]
+                    .iter()
+                    .map(|n| PlannedCommand {
+                        name: n.to_string(),
+                        suite: "boot".into(),
+                        boot_group: String::new(),
+                        self_boots: true,
+                        needs_cargo: false,
+                    })
+                    .collect();
+            }
+        }
+        TaskKind::Build => {
+            r.key = spec.key.clone();
+            r.artifact = spec.key.clone().map(|key| ArtifactRecord {
+                key,
+                arch: spec.requirements.arch,
+                board: None,
+                kind: ArtifactKind::ImageSet,
+                built_on: "desktop".into(),
+                files: vec![ArtifactFile {
+                    path: "disk.img".into(),
+                    size: 4,
+                    sha256: "ab".repeat(32),
+                }],
+                kernel_tag: None,
+            });
+        }
+        TaskKind::TestShard => {
+            r.final_lines_seen = true;
+            r.commands = spec
+                .commands
+                .iter()
+                .map(|c| {
+                    let bad = s
+                        .fail
+                        .iter()
+                        .any(|(sha, name)| sha == spec.sha.as_str() && name == &c.name);
+                    CommandResult {
+                        task: spec.id.clone(),
+                        name: c.name.clone(),
+                        status: if bad {
+                            CommandStatus::Fail
+                        } else {
+                            CommandStatus::Ok
+                        },
+                        rc: Some(i32::from(bad)),
+                        seconds: 2.0,
+                        ran_host: "desktop".into(),
+                        accel: Some(Accel::Kvm),
+                        attempt: spec.attempt,
+                    }
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    r
+}
+
+async fn rig() -> Rig {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repo::new(tmp.path());
+    let base = repo.commit(None, &[("README", b"base\n")], "base");
+    repo.set_ref("refs/heads/main", &base);
+    let mut cfg = ServerConfig::minimal(tmp.path().join("fleet.db"));
+    cfg.api_bind = "127.0.0.1:0".parse().unwrap();
+    cfg.worker_bind = "127.0.0.1:0".parse().unwrap();
+    for (user, token) in [("cli-user", TOKEN), ("other-user", OTHER)] {
+        cfg.tokens.push(TokenConfig {
+            user: user.into(),
+            token: token.into(),
+        });
+    }
+    cfg.tasks.default_suites = vec!["boot".into()];
+    cfg.queue.mode = QueueMode::Off;
+    cfg.queue.git_dir = Some(repo.git.dir().to_path_buf());
+    cfg.queue.push_base_ref = Some("refs/heads/main".into());
+    cfg.machines.push(MachineConfig {
+        name: "desktop".into(),
+        arch: Arch::X86_64,
+        tags: vec![MachineTag::BuilderX86, MachineTag::TesterX86],
+        policy: MachinePolicy {
+            receives_images: false,
+            max_guests: 8,
+            max_parallel_builds: 2,
+            reserved_cpus: 0,
+            disk_floor_gb: 20,
+            farm_roots: vec!["/farm/desktop".into()],
+            protected_paths: vec![],
+            never_reboot: false,
+        },
+        class: None,
+        transfer_s: None,
+    });
+    let clock = Arc::new(ManualClock::new(T0));
+    let core = Core::open(cfg, clock).await.unwrap();
+    let running = fleet_server::server::start(core.clone(), WorkerSecurity::InsecureLoopback)
+        .await
+        .unwrap();
+    let url = format!("http://{}", running.api_addr);
+    let script: Arc<Mutex<Script>> = Arc::default();
+    tokio::spawn(worker(core.clone(), script.clone()));
+    for _ in 0..1000 {
+        if core
+            .machine(&"desktop".into())
+            .await
+            .unwrap()
+            .snapshot
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Rig {
+        url,
+        core,
+        script,
+        repo,
+        base,
+        running,
+        _tmp: tmp,
+    }
+}
+
+impl Rig {
+    async fn ok(&self, args: &[&str]) -> String {
+        let (code, out, err) = fleet(&self.url, Some(TOKEN), args).await;
+        assert_eq!(code, 0, "fleet {args:?}: {err:?} {out}");
+        out
+    }
+
+    /// `fleet run` for x86_64; returns the job id.
+    async fn run(&self, sha: &str) -> String {
+        let out = self.ok(&["run", sha, "--arch", "x86_64"]).await;
+        let id = out.trim().to_string();
+        assert!(id.starts_with("j-"), "{out}");
+        id
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_wait_result_and_logs_with_their_exit_codes() {
+    let r = rig().await;
+
+    // PASS: exit 0 from wait and result.
+    let id = r.run(SHA_A).await;
+    let (code, out, _) = fleet(&r.url, None, &["wait", &id, "--timeout", "30s"]).await;
+    assert_eq!((code, out.as_str()), (0, format!("{id} PASS\n").as_str()));
+    let (code, out, _) = fleet(&r.url, None, &["result", &id]).await;
+    assert_eq!(code, 0);
+    assert!(
+        out.starts_with(&format!(
+            "job {id}  aaaaaaaaaa  PASS\n3/3 ok, 0 flaky-ok, 0 failed, 0 pending\n"
+        )),
+        "{out}"
+    );
+    assert!(out.contains("x86_64  PASS"), "{out}");
+
+    // `fleet job` shows the owner and the age.
+    let out = r.ok(&["job", &id]).await;
+    assert!(out.contains("owner: cli-user   age: 0s"), "{out}");
+    assert!(
+        out.contains(&format!("job {id}  lane-run  {SHA_A}  PASS")),
+        "{out}"
+    );
+    assert!(
+        out.contains("test-shard") && out.contains("plan") && out.contains("desktop"),
+        "{out}"
+    );
+    let out = r.ok(&["jobs"]).await;
+    assert!(
+        out.starts_with("JOB       KIND      SHA         RESULT  OWNER     AGE"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("{id}  lane-run  aaaaaaaaaa  PASS    cli-user  0s")),
+        "{out}"
+    );
+    assert_eq!(
+        r.ok(&["jobs", "--state", "running"]).await.lines().count(),
+        1,
+        "header only"
+    );
+    let jobs: Vec<Job> =
+        serde_json::from_str(&r.ok(&["jobs", "--json", "--sha", "aaaa"]).await).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let detail: JobDetail = serde_json::from_str(&r.ok(&["job", &id, "--json"]).await).unwrap();
+    assert_eq!(detail.job.requested_by, "cli-user");
+
+    // Logs: one task, filtered, followed, and all of them.
+    let shard = detail
+        .tasks
+        .iter()
+        .find(|t| t.spec.kind == TaskKind::TestShard)
+        .unwrap()
+        .spec
+        .id
+        .to_string();
+    let out = r.ok(&["logs", &id, "--task", &shard]).await;
+    assert_eq!(out, "boot ok\nrunning 3 commands\nall done\n");
+    let out = r
+        .ok(&["logs", &id, "--task", &shard, "--grep", "^running|done$"])
+        .await;
+    assert_eq!(out, "running 3 commands\nall done\n");
+    let out = r.ok(&["logs", &id, "--task", &shard, "--follow"]).await;
+    assert_eq!(out, "boot ok\nrunning 3 commands\nall done\n");
+    let out = r.ok(&["logs", &id, "--grep", "boot"]).await;
+    assert!(
+        out.contains(&format!("== {shard} test-shard on desktop")),
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("boot ok\n").count(),
+        3,
+        "plan, build and shard: {out}"
+    );
+    let (code, _, err) = fleet(&r.url, None, &["logs", &id, "--grep", "("]).await;
+    assert_eq!(code, 2, "{err:?}");
+    let (code, _, err) = fleet(&r.url, None, &["logs", &id, "--follow"]).await;
+    assert_eq!(code, 2, "nothing is running: {err:?}");
+    let (code, _, _) = fleet(&r.url, None, &["logs", &id, "--task", "j-999999.t9"]).await;
+    assert_eq!(code, 4);
+
+    // FAIL: exit 1, and the bad commands are named.
+    r.script.lock().unwrap().fail = vec![(SHA_A.to_string(), "t2".to_string())];
+    let bad = r.run(SHA_A).await;
+    let (code, out, _) = fleet(&r.url, None, &["wait", &bad]).await;
+    assert_eq!((code, out.as_str()), (1, format!("{bad} FAIL\n").as_str()));
+    let (code, out, _) = fleet(&r.url, None, &["result", &bad, "--bad-only"]).await;
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("bad commands:\n") && out.contains("x86_64  t2       failed"),
+        "{out}"
+    );
+    assert!(!out.contains("t1"), "{out}");
+    let (code, out, _) = fleet(&r.url, None, &["result", &bad, "--bad-only", "--json"]).await;
+    assert_eq!(code, 1);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["bad"][0]["command"], "t2");
+    assert_eq!(v["verdict"], "fail");
+
+    // retry --only-bad and compare are new jobs over the bad command only.
+    let out = r.ok(&["retry", &bad, "--only-bad"]).await;
+    let retry = out.split_whitespace().next().unwrap().to_string();
+    assert_eq!(out, format!("{retry} retries {bad}\n"));
+    let (code, _, _) = fleet(&r.url, None, &["wait", &retry]).await;
+    assert_eq!(code, 1);
+    let out = r.ok(&["compare", &bad, "--against", SHA_B]).await;
+    let cmp = out.split_whitespace().next().unwrap().to_string();
+    let (code, _, _) = fleet(&r.url, None, &["wait", &cmp]).await;
+    assert_eq!(code, 0, "t2 passes at the other commit");
+    let out = r.ok(&["job", &cmp]).await;
+    assert!(
+        out.contains(&format!("compares: {bad}\nonly: t2\n")),
+        "{out}"
+    );
+    let (code, _, err) = fleet(&r.url, Some(TOKEN), &["compare", &cmp, "--against", SHA_A]).await;
+    assert_eq!(code, 2, "a passing job has nothing to compare: {err:?}");
+
+    // An empty plan is an infra error: exit 3, never 0.
+    r.script.lock().unwrap().empty_plan = true;
+    let empty = r.run(SHA_B).await;
+    let (code, out, _) = fleet(&r.url, None, &["wait", &empty]).await;
+    assert_eq!(code, 3);
+    assert!(
+        out.starts_with(&format!("{empty} INFRA-ERROR: "))
+            && out.contains("empty planned command set"),
+        "{out}"
+    );
+    let (code, _, _) = fleet(&r.url, None, &["result", &empty]).await;
+    assert_eq!(code, 3);
+    r.script.lock().unwrap().empty_plan = false;
+
+    // A job that does not end: wait times out with 3; result is not 0.
+    r.script.lock().unwrap().hang = true;
+    let hung = r.run(SHA_B).await;
+    let (code, out, _) = fleet(&r.url, None, &["wait", &hung, "--timeout", "1s"]).await;
+    assert_eq!(code, 3);
+    assert!(out.contains("still") && out.contains("after 1s"), "{out}");
+    let (code, _, _) = fleet(&r.url, None, &["result", &hung]).await;
+    assert_eq!(code, 3, "no verdict yet is not a pass");
+    let w: WaitResult = serde_json::from_str(
+        &fleet(&r.url, None, &["wait", &hung, "--timeout", "0s", "--json"])
+            .await
+            .1,
+    )
+    .unwrap();
+    assert!(w.timed_out);
+
+    // Someone else's job: refused (5) without --force, done and logged with it.
+    let (code, _, err) = fleet(&r.url, Some(OTHER), &["cancel", &hung]).await;
+    assert_eq!(code, exit::REFUSED);
+    assert!(err.unwrap().message.contains("--force"));
+    let (code, _, _) = fleet(&r.url, None, &["cancel", &hung]).await;
+    assert_eq!(code, 2, "no token");
+    let (code, out, _) = fleet(
+        &r.url,
+        Some(OTHER),
+        &["cancel", &hung, "--force", "--reason", "stuck"],
+    )
+    .await;
+    assert_eq!(
+        (code, out.as_str()),
+        (0, format!("{hung} cancelled\n").as_str())
+    );
+    let (code, out, _) = fleet(&r.url, None, &["wait", &hung]).await;
+    assert_eq!(code, 3);
+    assert!(out.starts_with(&format!("{hung} CANCELLED")), "{out}");
+    let events = r.ok(&["events", "--type", "job.cancel"]).await;
+    assert!(
+        events.contains("other-user") && events.contains("\"forced\":true"),
+        "{events}"
+    );
+    r.script.lock().unwrap().hang = false;
+
+    // Unknown ids and bad arguments.
+    for args in [
+        &["job", "j-999999"][..],
+        &["result", "j-999999"],
+        &["wait", "j-999999"],
+    ] {
+        assert_eq!(fleet(&r.url, None, args).await.0, 4, "{args:?}");
+    }
+    assert_eq!(fleet(&r.url, Some(TOKEN), &["run", "abc123"]).await.0, 2);
+    assert_eq!(
+        fleet(&r.url, Some(TOKEN), &["run", SHA_A, "--arch", "sparc"])
+            .await
+            .0,
+        2
+    );
+    assert_eq!(fleet(&r.url, None, &["job", "../machines"]).await.0, 2);
+    assert_eq!(
+        fleet(&r.url, None, &["wait", &id, "--timeout", "soon"])
+            .await
+            .0,
+        2
+    );
+    // Later-phase commands are not there.
+    assert_eq!(
+        fleet(
+            &r.url,
+            Some(TOKEN),
+            &["perf", SHA_A, SHA_B, "--host", "desktop"]
+        )
+        .await
+        .0,
+        2
+    );
+    assert_eq!(
+        fleet(&r.url, Some(TOKEN), &["device", "pi1", SHA_A])
+            .await
+            .0,
+        2
+    );
+
+    // Flakes, artifacts and the manifest comparison.
+    assert_eq!(r.ok(&["flakes"]).await, "no flakes recorded\n");
+    assert_eq!(r.ok(&["flakes", "--chronic", "--json"]).await.trim(), "[]");
+    let arts = r.ok(&["artifacts"]).await;
+    assert!(
+        arts.starts_with("KEY  ARCH  BOARD  KIND  SIZE  FILES  BUILT ON  GC  AGE\n"),
+        "{arts}"
+    );
+    let key = detail.legs[0].key.clone().unwrap().to_string();
+    let out = r.ok(&["manifest-compare", &key, "--host", "desktop"]).await;
+    assert_eq!(out, format!("{key}: the same on every host compared\n"));
+    assert_eq!(
+        fleet(&r.url, None, &["manifest-compare", &key, "--host", "ghost"])
+            .await
+            .0,
+        4
+    );
+    assert_eq!(
+        fleet(
+            &r.url,
+            None,
+            &["manifest-compare", "ffffffffffffffff", "--host", "desktop"]
+        )
+        .await
+        .0,
+        4
+    );
+    assert_eq!(fleet(&r.url, None, &["manifest-compare", &key]).await.0, 2);
+
+    let _ = &r.core;
+    r.running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_queue_commands() {
+    let r = rig().await;
+    let out = r.ok(&["queue"]).await;
+    assert!(
+        out.starts_with("queue: off  batch size ") && out.ends_with("the queue is empty\n"),
+        "{out}"
+    );
+
+    let lane = r.repo.commit(Some(&r.base), &[("x.txt", b"x\n")], "add x");
+    r.repo.set_ref("refs/heads/lane/x", &lane);
+    let (code, _, _) = fleet(
+        &r.url,
+        None,
+        &["queue", "add", "x", lane.as_str(), "Merge lane x"],
+    )
+    .await;
+    assert_eq!(code, 2, "no token");
+    let out = r
+        .ok(&[
+            "queue",
+            "add",
+            "x",
+            lane.as_str(),
+            "Merge lane x",
+            "--priority",
+            "3",
+        ])
+        .await;
+    assert!(
+        out.contains("LANE  SHA         STATE    PRIO  STRIKES  BY        DESC / REASON\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "x     {}  waiting  3     0        cli-user  Merge lane x",
+            &lane.as_str()[..10]
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        fleet(
+            &r.url,
+            Some(TOKEN),
+            &["queue", "add", "y", "abc", "short sha"]
+        )
+        .await
+        .0,
+        2
+    );
+    let q: QueueStatus = serde_json::from_str(&r.ok(&["queue", "--json"]).await).unwrap();
+    assert_eq!(q.view.entries.len(), 1);
+    assert_eq!(q.mode, "off");
+
+    let out = r.ok(&["queue", "pause", "--reason", "release day"]).await;
+    assert!(out.contains("PAUSED (release day (by cli-user))"), "{out}");
+    assert!(!r.ok(&["queue", "resume"]).await.contains("PAUSED"));
+    assert!(r
+        .ok(&["queue", "batch-size", "5"])
+        .await
+        .contains("batch size 5"));
+    r.ok(&["queue", "batch-size", "auto"]).await;
+    assert_eq!(
+        fleet(&r.url, Some(TOKEN), &["queue", "batch-size", "0"])
+            .await
+            .0,
+        2
+    );
+    assert_eq!(
+        fleet(&r.url, Some(TOKEN), &["queue", "batch-size", "many"])
+            .await
+            .0,
+        2
+    );
+    let out = r.ok(&["queue", "rm", "x"]).await;
+    assert!(out.contains("removed"), "{out}");
+    assert_eq!(
+        fleet(&r.url, Some(TOKEN), &["queue", "rm", "nope"]).await.0,
+        4
+    );
+    let hist = r.ok(&["queue", "history", "--since", "1d"]).await;
+    assert!(
+        hist.contains("queue.pause")
+            && hist.contains("queue.resume")
+            && hist.contains("queue.batch-size"),
+        "{hist}"
+    );
+    let events: Vec<Event> =
+        serde_json::from_str(&r.ok(&["queue", "history", "--json"]).await).unwrap();
+    assert!(events.iter().all(|e| e.kind.starts_with("queue.")));
+
+    // The push gate: clean is 0, findings are 1, and push-done needs a clean check.
+    let clean = r.repo.commit(Some(&r.base), &[("a.txt", b"a\n")], "add a");
+    let out = r.ok(&["queue", "push-check", clean.as_str()]).await;
+    assert!(
+        out.starts_with(&format!(
+            "push-check {}: CLEAN  (1 commit since {})\n",
+            &clean.as_str()[..10],
+            &r.base.as_str()[..10]
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains("  ok   attribution\n") && out.contains("  ok   fast-forward\n"),
+        "{out}"
+    );
+    let marked = format!(
+        "add b\n\nCo-Authored-By: {}{} <noreply@example.invalid>\n",
+        "Cl", "aude"
+    );
+    let dirty = r.repo.commit(Some(&clean), &[("b.txt", b"b\n")], &marked);
+    let (code, out, _) = fleet(
+        &r.url,
+        Some(TOKEN),
+        &["queue", "push-check", dirty.as_str()],
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("REFUSED") && out.contains("  FAIL attribution\n"),
+        "{out}"
+    );
+    let (code, _, err) = fleet(&r.url, Some(TOKEN), &["queue", "push-done", dirty.as_str()]).await;
+    assert_eq!(code, exit::REFUSED, "{err:?}");
+    r.ok(&["queue", "push-check", clean.as_str()]).await;
+    let out = r.ok(&["queue", "push-done", clean.as_str()]).await;
+    assert_eq!(
+        out,
+        format!("recorded: {} is pushed\n", &clean.as_str()[..10])
+    );
+    assert!(r
+        .ok(&["queue"])
+        .await
+        .contains(&format!("last push: {}\n", &clean.as_str()[..10])));
+    assert_eq!(
+        fleet(&r.url, Some(TOKEN), &["queue", "push-check", SHA_B])
+            .await
+            .0,
+        4
+    );
+
+    r.running.stop().await;
+}

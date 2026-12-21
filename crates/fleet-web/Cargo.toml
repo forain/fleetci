@@ -1,0 +1,12 @@
+[package]
+name = "fleet-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fleet-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+askama = "0.14"

@@ -1,0 +1,72 @@
+#!/bin/sh
+# FleetCI worker hook for pi2 (Batocera): a SNIPPET for
+# /userdata/system/custom.sh.
+#
+# >>> REQUIRES USER APPROVAL <<<
+# Installing this is the one change FleetCI ever makes to Batocera's own
+# files. Do not install it from a script or a job: the user adds it by hand,
+# after reading it. Nothing in this repository installs it.
+#
+# What it does: on boot it mounts the farm stick, enters the farm chroot on it
+# and starts the worker INSIDE the chroot. The worker never runs outside the
+# chroot and never touches /userdata or /boot (both are protected paths in the
+# server config).
+#
+# Replace the placeholders:
+#   FARM_DEV     the farm partition on the stick, by label or UUID
+#   FARM_MNT     where it is mounted (the server config uses /mnt/farm)
+#   FARM_ROOT    the chroot's root directory on that partition
+#   WORKER_USER  the unprivileged user inside the chroot
+#
+# Batocera calls custom.sh with "start" at boot and "stop" at shutdown.
+
+FARM_DEV="LABEL=FARM"
+FARM_MNT="/mnt/farm"
+FARM_ROOT="$FARM_MNT/rootfs"
+WORKER_USER="farm"
+WORKER_BIN="/usr/local/bin/fleet-worker"                  # path inside the chroot
+WORKER_CFG="/home/farm/.config/leandros-fleet/worker.toml"  # path inside the chroot
+PIDFILE="/var/run/fleet-worker-chroot.pid"
+
+fleet_farm_start() {
+    mkdir -p "$FARM_MNT"
+    mountpoint -q "$FARM_MNT" || mount "$FARM_DEV" "$FARM_MNT" || return 1
+    [ -x "$FARM_ROOT$WORKER_BIN" ] || return 1
+
+    # The chroot needs the kernel filesystems and KVM, nothing of Batocera's data.
+    for fs in proc sys dev dev/pts; do
+        mountpoint -q "$FARM_ROOT/$fs" || mount --bind "/$fs" "$FARM_ROOT/$fs"
+    done
+    # Inside the chroot the farm root is visible under the same path as outside.
+    mkdir -p "$FARM_ROOT$FARM_MNT"
+    mountpoint -q "$FARM_ROOT$FARM_MNT" || mount --bind "$FARM_MNT" "$FARM_ROOT$FARM_MNT"
+    cp -f /etc/resolv.conf "$FARM_ROOT/etc/resolv.conf" 2>/dev/null
+
+    # Restart loop: the equivalent of Restart=always. Its pid is recorded; it
+    # is the only process this hook ever signals.
+    (
+        while :; do
+            chroot "$FARM_ROOT" su -s /bin/sh "$WORKER_USER" -c \
+                "RUST_LOG=info exec $WORKER_BIN --config $WORKER_CFG" \
+                >>"$FARM_MNT/logs/fleet-worker.log" 2>&1
+            sleep 5
+        done
+    ) &
+    echo $! >"$PIDFILE"
+}
+
+fleet_farm_stop() {
+    [ -f "$PIDFILE" ] || return 0
+    pid="$(cat "$PIDFILE")"
+    rm -f "$PIDFILE"
+    # End the restart loop, by its recorded pid and nothing else. The worker
+    # it started is not signalled from here: it ends with the system shutdown,
+    # and the server sees the missing heartbeats.
+    [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
+    return 0
+}
+
+case "$1" in
+    start) fleet_farm_start ;;
+    stop)  fleet_farm_stop ;;
+esac

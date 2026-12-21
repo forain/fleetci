@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  FleetCI worker: launchd LaunchAgent for the Mac. Runs as the logged-in
+  user, confined by the worker's own path guard to the farm directories.
+
+  Install (by hand):
+    cp org.leandros.fleet-worker.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.leandros.fleet-worker.plist
+  Remove:
+    launchctl bootout gui/$(id -u)/org.leandros.fleet-worker
+
+  Replace /path/to/... first. launchd does not expand ~ or $HOME here: use
+  absolute paths. The farm never reboots this machine.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.leandros.fleet-worker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/bin/fleet-worker</string>
+    <string>--config</string>
+    <string>/path/to/config/leandros-fleet/worker.toml</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>WorkingDirectory</key>
+  <string>/path/to/leandros-farm</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RUST_LOG</key>
+    <string>info</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/path/to/leandros-farm/logs/fleet-worker.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/leandros-farm/logs/fleet-worker.err.log</string>
+  <!-- Stop only the worker; it accounts for its own process trees. -->
+  <key>AbandonProcessGroup</key>
+  <true/>
+</dict>
+</plist>

@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Events · FleetCI{% endblock %}
+{% block main %}
+<form class="filter" method="get" action="/events">
+  <label>Type contains <input type="search" name="type" value="{{ kind }}" placeholder="machine.offline, alert, flag"></label>
+  <label>Machine <input type="search" name="machine" value="{{ machine }}" placeholder="any" size="10"></label>
+  <label>Since <select name="since">{% for o in since_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+  <button type="submit">Search</button>
+</form>
+<table class="events">
+  <thead><tr><th>#</th><th>Time (UTC)</th><th>Type</th><th>Machine</th><th>Actor</th><th>Detail</th></tr></thead>
+  <tbody id="rows" data-stream="{{ stream_url }}">{{ rows|safe }}</tbody>
+</table>
+{% if count == 0 %}<p class="empty" id="none">No events match.</p>{% endif %}
+<p class="dim">{{ count }} shown, newest first. New events appear at the top while this page is open.</p>
+{% endblock %}
+{% block script %}
+<script>
+(function () {
+  var rows = document.getElementById("rows"), conn = document.getElementById("conn");
+  var es = new EventSource(rows.dataset.stream);
+  es.onopen = function () { conn.textContent = "live"; conn.className = "pill ok"; };
+  es.onmessage = function (e) {
+    rows.insertAdjacentHTML("afterbegin", e.data);
+    var none = document.getElementById("none"); if (none) none.remove();
+  };
+  es.onerror = function () { conn.textContent = "reconnecting"; conn.className = "pill warn"; };
+})();
+</script>
+{% endblock %}

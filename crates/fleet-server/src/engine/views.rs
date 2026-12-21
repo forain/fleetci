@@ -1,0 +1,205 @@
+//! The API views of jobs: detail, ledger and result.
+
+use super::types::{task_order, JobRec, Leg, LegState};
+use super::EngineError;
+use crate::hub::Core;
+use fleet_proto::{
+    JobDetail, JobId, JobResult, LedgerAttempt, LedgerRow, LedgerSummary, LegView, LogInfo,
+    TaskKind, TaskState,
+};
+use fleet_sched::ledger::{CommandVerdict, ShardReport};
+use std::collections::BTreeMap;
+
+fn leg_view(l: &Leg) -> LegView {
+    LegView {
+        leg: l.leg.clone(),
+        arch: l.arch,
+        state: l.state.as_str().to_string(),
+        key: l.key.clone(),
+        build_only: l.build_only,
+        ledger: l.summary,
+        verdict: l.verdict,
+        note: l.note.clone(),
+    }
+}
+
+fn legs_of(rec: &JobRec) -> (Vec<LegView>, LedgerSummary) {
+    let legs: Vec<LegView> = rec.legs.values().map(leg_view).collect();
+    let mut total = LedgerSummary::default();
+    for l in &legs {
+        total.add(&l.ledger);
+    }
+    (legs, total)
+}
+
+impl Core {
+    pub async fn job_detail(&self, id: &JobId) -> Result<JobDetail, EngineError> {
+        let rec = self.job_rec(id).await?;
+        let (legs, ledger) = legs_of(&rec);
+        let mut tasks: Vec<_> = rec.tasks.values().collect();
+        tasks.sort_by_key(|t| task_order(t.id()));
+        Ok(JobDetail {
+            legs,
+            ledger,
+            tasks: tasks.into_iter().map(|t| t.view()).collect(),
+            lanes: rec.meta.lanes.clone(),
+            compare_of: rec.meta.compare_of.clone(),
+            retry_of: rec.meta.retry_of.clone(),
+            only_commands: rec.meta.only.values().flatten().cloned().collect(),
+            age_s: self.now() - rec.job.created,
+            job: rec.job,
+        })
+    }
+
+    /// The per-command table: every planned command of every leg with all
+    /// its reported runs and the ledger's word on it.
+    pub async fn job_ledger(&self, id: &JobId) -> Result<Vec<LedgerRow>, EngineError> {
+        let rec = self.job_rec(id).await?;
+        self.ledger_rows(&rec).await
+    }
+
+    async fn ledger_rows(&self, rec: &JobRec) -> Result<Vec<LedgerRow>, EngineError> {
+        let stored = self.db.commands_of_job(&rec.job.id).await?;
+        let mut out = Vec::new();
+        for leg in rec.legs.values() {
+            let mut shards: Vec<_> = rec
+                .tasks
+                .values()
+                .filter(|t| t.spec.kind == TaskKind::TestShard && t.meta.leg == leg.leg)
+                .collect();
+            shards.sort_by_key(|t| task_order(t.id()));
+            let reports: Vec<ShardReport> = shards
+                .iter()
+                .filter(|t| t.state == TaskState::Done)
+                .filter_map(|t| {
+                    t.result
+                        .as_ref()
+                        .map(|r| ShardReport::from_task(&t.spec, r))
+                })
+                .collect();
+            let verdicts =
+                fleet_sched::ledger::verdict(&leg.planned, &reports, &self.cfg.admission)
+                    .map(|v| v.commands)
+                    .unwrap_or_default();
+            // Stored rows cover running shards too; finished ones are the same rows.
+            let mut by_cmd: BTreeMap<&str, Vec<LedgerAttempt>> = BTreeMap::new();
+            for row in &stored {
+                if !shards.iter().any(|t| t.id() == &row.task) {
+                    continue;
+                }
+                by_cmd
+                    .entry(row.result.name.as_str())
+                    .or_default()
+                    .push(LedgerAttempt {
+                        task: row.task.clone(),
+                        host: (!row.result.ran_host.as_str().is_empty())
+                            .then(|| row.result.ran_host.clone()),
+                        status: row.result.status,
+                        rc: row.result.rc,
+                        seconds: row.result.seconds,
+                        log: format!("/api/v1/jobs/{}/logs/{}", rec.job.id, row.task),
+                    });
+            }
+            for c in &leg.planned {
+                let verdict = match verdicts.get(&c.name) {
+                    Some(CommandVerdict::Ok) => "ok",
+                    Some(CommandVerdict::FlakyOk { .. }) => "flaky-ok",
+                    Some(CommandVerdict::Failed { .. }) => "failed",
+                    Some(CommandVerdict::Unrunnable { .. }) => "unrunnable",
+                    _ => "pending",
+                };
+                out.push(LedgerRow {
+                    leg: leg.leg.clone(),
+                    arch: leg.arch,
+                    command: c.name.clone(),
+                    suite: c.suite.clone(),
+                    verdict: verdict.to_string(),
+                    attempts: by_cmd.remove(c.name.as_str()).unwrap_or_default(),
+                });
+            }
+            // A failed build is shown as one row, so that "bad" is never empty
+            // on a FAIL.
+            for f in leg.failed.iter().filter(|f| f.starts_with("build:")) {
+                out.push(LedgerRow {
+                    leg: leg.leg.clone(),
+                    arch: leg.arch,
+                    command: f.clone(),
+                    suite: String::new(),
+                    verdict: "failed".to_string(),
+                    attempts: rec
+                        .tasks
+                        .values()
+                        .filter(|t| {
+                            t.spec.kind == TaskKind::Build
+                                && t.state == TaskState::Done
+                                && t.result
+                                    .as_ref()
+                                    .is_some_and(|r| r.rc.is_some_and(|rc| rc != 0))
+                        })
+                        .map(|t| LedgerAttempt {
+                            task: t.id().clone(),
+                            host: t.machine.clone(),
+                            status: fleet_proto::CommandStatus::Fail,
+                            rc: t.result.as_ref().and_then(|r| r.rc),
+                            seconds: t
+                                .result
+                                .as_ref()
+                                .map_or(0.0, |r| (r.finished - r.started) as f64),
+                            log: format!("/api/v1/jobs/{}/logs/{}", rec.job.id, t.id()),
+                        })
+                        .collect(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The ledger verdict with the bad and the flaky-ok commands.
+    pub async fn job_result(&self, id: &JobId) -> Result<JobResult, EngineError> {
+        let rec = self.job_rec(id).await?;
+        let commands = self.ledger_rows(&rec).await?;
+        let (legs, ledger) = legs_of(&rec);
+        // While a leg still runs, "failed" is only what the ledger already
+        // calls final.
+        let _ = LegState::Done;
+        Ok(JobResult {
+            verdict: rec.job.verdict,
+            legs,
+            ledger,
+            bad: commands
+                .iter()
+                .filter(|c| c.verdict == "failed" || c.verdict == "unrunnable")
+                .cloned()
+                .collect(),
+            flaky_ok: commands
+                .iter()
+                .filter(|c| c.verdict == "flaky-ok")
+                .cloned()
+                .collect(),
+            commands,
+            job: rec.job,
+        })
+    }
+
+    /// The logs of a job's tasks, in task order.
+    pub async fn job_logs(&self, id: &JobId) -> Result<Vec<LogInfo>, EngineError> {
+        let rec = self.job_rec(id).await?;
+        let mut tasks: Vec<_> = rec.tasks.values().collect();
+        tasks.sort_by_key(|t| task_order(t.id()));
+        let mut out = Vec::new();
+        for t in tasks {
+            let row = self.db.log_row(t.id()).await?;
+            out.push(LogInfo {
+                task: t.id().clone(),
+                kind: t.spec.kind,
+                machine: t.machine.clone(),
+                bytes: row.as_ref().map_or(0, |r| r.bytes),
+                lines: row.as_ref().map_or(0, |r| r.lines),
+                closed: row
+                    .as_ref()
+                    .map_or(!t.is_open(), |r| r.closed || !t.is_open()),
+            });
+        }
+        Ok(out)
+    }
+}

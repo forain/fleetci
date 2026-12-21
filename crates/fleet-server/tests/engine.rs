@@ -1,0 +1,948 @@
+//! The job engine end to end (design section 16): the real server core and
+//! scripted fake workers over the in-process transport.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::fleet::*;
+use common::*;
+use fleet_proto::*;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn has(names: &[String], n: &str) -> bool {
+    names.iter().any(|x| x == n)
+}
+
+#[tokio::test]
+async fn a_lane_run_on_both_arches_passes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    let job = f.lane_run(SHA_A, &[]).await;
+    assert_eq!(job.requested_by, "tester");
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert_eq!(done.state, JobState::Finished);
+
+    // One plan per architecture, each on a builder of that architecture.
+    let plans = f.offers_of(&job.id, TaskKind::Plan);
+    assert_eq!(plans.len(), 2);
+    for (m, s) in &plans {
+        assert_ne!(m, "pi1", "a plan never runs on a host without cargo");
+        assert_eq!(s.env.get("FLEET_SUITES").map(String::as_str), Some("boot"));
+        assert!(s.argv.is_empty(), "the worker derives the command");
+        if s.requirements.arch == Arch::X86_64 {
+            assert_eq!(m, "desktop");
+        }
+    }
+    // Policy 4.3: a shard runs where its image was built, except on a host
+    // that receives images, which fetches and never builds.
+    let offers = f.offers();
+    for (i, (m, s)) in offers.iter().enumerate() {
+        match s.kind {
+            TaskKind::Build => assert_ne!(m, "pi1", "the Pi never builds"),
+            TaskKind::FetchArtifact => assert_eq!(m, "pi1", "only the Pi receives images"),
+            TaskKind::TestShard => {
+                let prepared = offers[..i].iter().any(|(pm, p)| {
+                    pm == m
+                        && p.key == s.key
+                        && matches!(p.kind, TaskKind::Build | TaskKind::FetchArtifact)
+                });
+                assert!(prepared, "{} ran on {m} without its image there", s.id);
+                assert!(!s.commands.is_empty());
+                assert!(s.key.is_some());
+                for c in &s.commands {
+                    assert!(s.command_timeouts.contains_key(&c.name), "{}", c.name);
+                }
+            }
+            _ => {}
+        }
+    }
+    if offers
+        .iter()
+        .any(|(_, s)| s.kind == TaskKind::FetchArtifact)
+    {
+        assert!(
+            offers
+                .iter()
+                .any(|(_, s)| s.kind == TaskKind::Build && s.upload),
+            "a fetch needs an uploading build"
+        );
+    }
+
+    // The verdict comes from the ledger: every planned command, per leg.
+    let res = f.result(&job.id).await;
+    assert_eq!(res.verdict, Some(Verdict::Pass));
+    assert_eq!(res.ledger.planned, 8);
+    assert_eq!(res.ledger.ok, 8);
+    assert_eq!(res.ledger.pending + res.ledger.failed, 0);
+    assert!(res.bad.is_empty());
+    assert_eq!(res.legs.len(), 2);
+    for leg in &res.legs {
+        assert_eq!(leg.verdict, Some(Verdict::Pass));
+        assert!(leg.key.is_some());
+    }
+    let rows: Vec<LedgerRow> = get(&f.core, &format!("/api/v1/jobs/{}/ledger", job.id))
+        .await
+        .parse();
+    assert_eq!(rows.len(), 8);
+    assert!(rows
+        .iter()
+        .all(|r| r.verdict == "ok" && !r.attempts.is_empty()));
+
+    // Detail, list and logs.
+    let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", job.id))
+        .await
+        .parse();
+    assert_eq!(d.job.requested_by, "tester");
+    assert!(d
+        .tasks
+        .iter()
+        .all(|t| !matches!(t.state, TaskState::Running | TaskState::Leased)));
+    let list: Vec<Job> = get(&f.core, "/api/v1/jobs?state=finished&kind=lane-run")
+        .await
+        .parse();
+    assert_eq!(list.len(), 1);
+    let none: Vec<Job> = get(&f.core, "/api/v1/jobs?state=running").await.parse();
+    assert!(none.is_empty());
+    let logs: Vec<LogInfo> = get(&f.core, &format!("/api/v1/jobs/{}/logs", job.id))
+        .await
+        .parse();
+    let shard = f.offers_of(&job.id, TaskKind::TestShard)[0].1.id.clone();
+    assert!(logs
+        .iter()
+        .any(|l| l.task == shard && l.bytes > 0 && l.closed));
+    let text = get(&f.core, &format!("/api/v1/jobs/{}/logs/{shard}", job.id)).await;
+    assert_eq!(text.status, StatusCode::OK);
+    assert!(text.text.contains("runs shard on"), "{}", text.text);
+    let sse = get(
+        &f.core,
+        &format!("/api/v1/jobs/{}/logs/{shard}?follow=1", job.id),
+    )
+    .await;
+    assert!(
+        sse.text.contains("runs shard on") && sse.text.contains("event: end"),
+        "{}",
+        sse.text
+    );
+    let missing = get(
+        &f.core,
+        &format!("/api/v1/jobs/{}/logs/j-999999.t1", job.id),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    // Durations were learned.
+    let (_, history) = f.core.estimates().await;
+    assert!(!history.all_hosts("t1", 7).is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_plan_is_an_error_never_a_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    f.set_plan(&[]);
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError));
+    let note = done.note.unwrap_or_default();
+    assert!(note.contains("empty planned command set"), "{note}");
+    assert!(f.offers_of(&job.id, TaskKind::TestShard).is_empty());
+
+    // A planner that exits non-zero (unknown suite) is the same kind of
+    // error, and the end of its log is in the note.
+    f.set_plan(&["t1"]);
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::Plan {
+            r.rc = Some(2);
+            r.planned.clear();
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_B, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError));
+    let note = done.note.unwrap_or_default();
+    assert!(
+        note.contains("the plan step failed") && note.contains("runs plan on"),
+        "{note}"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_command_is_replanned_elsewhere_and_never_passes_silently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    // The first shard that holds t2 loses its result.
+    let dropped_on: Arc<Mutex<Option<String>>> = Arc::default();
+    let d = dropped_on.clone();
+    f.set_hook(move |m, s, r| {
+        if s.kind == TaskKind::TestShard && d.lock().unwrap().is_none() {
+            if let Some(i) = r.commands.iter().position(|c| c.name == "t2") {
+                r.commands.remove(i);
+                *d.lock().unwrap() = Some(m.to_string());
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let first = dropped_on
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("t2 was dropped once");
+    let with_t2: Vec<String> = f
+        .offers_of(&job.id, TaskKind::TestShard)
+        .into_iter()
+        .filter(|(_, s)| s.commands.iter().any(|c| c.name == "t2"))
+        .map(|(m, _)| m)
+        .collect();
+    assert_eq!(with_t2.len(), 2, "t2 was planned again: {with_t2:?}");
+    assert_eq!(with_t2[0], first);
+    assert_ne!(
+        with_t2[1], first,
+        "the re-plan avoids the host that dropped it"
+    );
+    assert_eq!(events_of(&f.core, "job.replan").await.len(), 1);
+
+    // A command that never reports anywhere: not a PASS, an infra error.
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            r.commands.retain(|c| c.name != "t2");
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_B, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError), "{:?}", done.note);
+    assert!(done.note.unwrap_or_default().contains("t2"));
+    let res = f.result(&job.id).await;
+    assert!(res.ledger.ok < res.ledger.planned);
+}
+
+#[tokio::test]
+async fn a_test_failure_fails_the_job_with_its_bad_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard && s.requirements.arch == Arch::Aarch64 {
+            for c in r.commands.iter_mut().filter(|c| c.name == "t3") {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+            r.rc = Some(1);
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &[]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail), "{:?}", done.note);
+    let res = f.result(&job.id).await;
+    assert_eq!(res.bad.len(), 1);
+    assert_eq!(res.bad[0].command, "t3");
+    assert_eq!(res.bad[0].arch, Arch::Aarch64);
+    assert_eq!(res.bad[0].verdict, "failed");
+    // The first run and the two re-runs of design 8.6, all failed.
+    assert_eq!(res.bad[0].attempts.len(), 3, "{:?}", res.bad[0].attempts);
+    assert!(res.bad[0]
+        .attempts
+        .iter()
+        .all(|a| a.status == CommandStatus::Fail));
+    assert!(res.flaky_ok.is_empty());
+    let x86 = res.legs.iter().find(|l| l.arch == Arch::X86_64).unwrap();
+    assert_eq!(x86.verdict, Some(Verdict::Pass));
+    let a64 = res.legs.iter().find(|l| l.arch == Arch::Aarch64).unwrap();
+    assert_eq!(a64.verdict, Some(Verdict::Fail));
+    assert!(get(&f.core, "/api/v1/flakes")
+        .await
+        .parse::<Vec<FlakeView>>()
+        .is_empty());
+
+    // A timeout is reported as "completed, no exit code": not a pass.
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            for c in r.commands.iter_mut().filter(|c| c.name == "t1") {
+                c.status = CommandStatus::Timeout;
+                c.rc = None;
+            }
+            r.rc = None;
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_B, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_ne!(done.verdict, Some(Verdict::Pass));
+}
+
+#[tokio::test]
+async fn unplanned_rows_never_pass_silently_and_never_break_the_ledger() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    // Harness guard rows that are fine are ignored.
+    f.set_hook(|m, s, r| {
+        if s.kind == TaskKind::TestShard {
+            r.commands
+                .push(command(s, m, "kernel-log", CommandStatus::Ok));
+            r.commands
+                .push(command(s, m, "sig_kick guard", CommandStatus::Ok));
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    // A failed one fails the job under its own name.
+    f.set_hook(|m, s, r| {
+        if s.kind == TaskKind::TestShard {
+            r.commands
+                .push(command(s, m, "fleet:overall[boot]", CommandStatus::Fail));
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_B, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail), "{:?}", done.note);
+    let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", job.id))
+        .await
+        .parse();
+    assert!(d.legs[0]
+        .note
+        .clone()
+        .unwrap_or_default()
+        .contains("fleet:overall[boot]"));
+}
+
+#[tokio::test]
+async fn a_flaky_command_is_flaky_ok_and_chronic_after_six() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    let fails = Arc::new(AtomicU32::new(0));
+    let n = fails.clone();
+    // t3 fails the first time each job runs it and passes on the re-run.
+    let seen_jobs: Arc<Mutex<BTreeSet<JobId>>> = Arc::default();
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard && r.commands.iter().any(|c| c.name == "t3") {
+            if seen_jobs.lock().unwrap().insert(s.job.clone()) {
+                for c in r.commands.iter_mut().filter(|c| c.name == "t3") {
+                    c.status = CommandStatus::Fail;
+                    c.rc = Some(1);
+                }
+                n.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let res = f.result(&job.id).await;
+    assert_eq!(res.flaky_ok.len(), 1);
+    assert_eq!(res.flaky_ok[0].command, "t3");
+    assert_eq!(res.flaky_ok[0].verdict, "flaky-ok");
+    assert_eq!(res.ledger.flaky_ok, 1);
+    assert_eq!(res.ledger.ok, 3);
+    assert_eq!(events_of(&f.core, "job.flaky-rerun").await.len(), 1);
+    let flakes: Vec<FlakeView> = get(&f.core, "/api/v1/flakes").await.parse();
+    assert_eq!(flakes.len(), 1);
+    assert_eq!(
+        (
+            flakes[0].command.as_str(),
+            flakes[0].count_7d,
+            flakes[0].chronic
+        ),
+        ("t3", 1, false)
+    );
+    assert!(get(&f.core, "/api/v1/flakes?chronic=1")
+        .await
+        .parse::<Vec<FlakeView>>()
+        .is_empty());
+
+    for _ in 0..5 {
+        let job = f.lane_run(SHA_A, &["x86_64"]).await;
+        assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    }
+    assert_eq!(fails.load(Ordering::SeqCst), 6);
+    let chronic: Vec<FlakeView> = get(&f.core, "/api/v1/flakes?chronic=1").await.parse();
+    assert_eq!(chronic.len(), 1);
+    assert_eq!(chronic[0].count_7d, 6);
+    assert!(chronic[0].chronic);
+    // Chronic is shown, never skipped: the next job still plans t3.
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.finished(&job.id).await;
+    assert!(f
+        .offers_of(&job.id, TaskKind::TestShard)
+        .iter()
+        .any(|(_, s)| s.commands.iter().any(|c| c.name == "t3")));
+}
+
+#[tokio::test]
+async fn infra_failures_are_replaced_and_end_as_infra_error_after_three() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    f.set_plan(&["t1"]);
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::GuestNeverBooted,
+                detail: "no boot banner".into(),
+            };
+            r.rc = None;
+            r.commands.clear();
+            r.final_lines_seen = false;
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError), "{:?}", done.note);
+    let shards = f.offers_of(&job.id, TaskKind::TestShard);
+    assert_eq!(shards.len(), 3, "three tries in total: {:?}", f.offer_log());
+    let hosts: BTreeSet<&str> = shards.iter().map(|(m, _)| m.as_str()).collect();
+    assert!(hosts.len() >= 2, "re-placed on another host: {hosts:?}");
+    for h in &hosts {
+        assert!(
+            shards.iter().filter(|(m, _)| m == h).count() <= 2,
+            "at most two per host"
+        );
+    }
+    // Each try is a new task id of the same lineage.
+    let ids: BTreeSet<&TaskId> = shards.iter().map(|(_, s)| &s.id).collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(f.result(&job.id).await.verdict, Some(Verdict::InfraError));
+
+    // One infra failure, then fine: the job passes.
+    let once = Arc::new(AtomicU32::new(0));
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard && once.fetch_add(1, Ordering::SeqCst) == 0 {
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::LostSsh,
+                detail: "gone".into(),
+            };
+            r.rc = None;
+            r.commands.clear();
+            r.final_lines_seen = false;
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_B, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+}
+
+#[tokio::test]
+async fn a_killed_worker_loses_its_lease_and_the_task_is_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = Fleet::start(tmp.path()).await;
+    f.set_plan(&["t1"]);
+    // Whoever gets the shard first sits on it.
+    let holder: Arc<Mutex<Option<String>>> = Arc::default();
+    let h = holder.clone();
+    f.set_hook(move |m, s, _| {
+        if s.kind == TaskKind::TestShard {
+            let mut h = h.lock().unwrap();
+            if h.is_none() {
+                *h = Some(m.to_string());
+                return Do::Hold;
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let (victim, first) = f
+        .offer_where("the shard", |_, s| s.kind == TaskKind::TestShard)
+        .await;
+    f.kill(&victim).await;
+    // Silent for 90 s: offline. The lease still holds.
+    f.advance(100).await;
+    assert_eq!(state_of(&f.core, &victim).await, MachineState::Offline);
+    assert_eq!(f.offers_of(&job.id, TaskKind::TestShard).len(), 1);
+    // Offline for the lease grace: the task goes elsewhere.
+    f.advance(LEASE_GRACE_S as i64 + 15).await;
+    let (other, second) = f
+        .offer_where("the re-placed shard", |_, s| {
+            s.kind == TaskKind::TestShard && s.id != first.id
+        })
+        .await;
+    assert_ne!(other, victim);
+    assert_eq!(second.commands, first.commands);
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert!(!events_of(&f.core, "task.reclaimed").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_server_restart_mid_job_still_ends_with_the_right_verdict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let job_id;
+    {
+        let mut f = Fleet::start(tmp.path()).await;
+        // t2 fails for good on aarch64; shards hang until the restart.
+        f.set_hook(|_, s, _| {
+            if s.kind == TaskKind::TestShard {
+                Do::Hold
+            } else {
+                Do::Send
+            }
+        });
+        let job = f.lane_run(SHA_A, &["aarch64"]).await;
+        job_id = job.id.clone();
+        f.offer_where("a shard", |_, s| s.kind == TaskKind::TestShard)
+            .await;
+        // Let every message so far be stored, then the server dies.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for n in ["desktop", "mac", "pi1"] {
+            f.kill(n).await;
+        }
+        let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{job_id}"))
+            .await
+            .parse();
+        assert_eq!(d.job.state, JobState::Running);
+    }
+    // A new process on the same state: the job is still open.
+    let f = Fleet::start_with(
+        tmp.path(),
+        fleet_config(tmp.path()),
+        &["desktop", "mac", "pi1"],
+        T0 + 20,
+    )
+    .await;
+    let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{job_id}"))
+        .await
+        .parse();
+    assert_eq!(d.job.state, JobState::Running);
+    assert!(d.legs[0].key.is_some(), "the plan survived");
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            for c in r.commands.iter_mut().filter(|c| c.name == "t2") {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+        }
+        Do::Send
+    });
+    // The workers came back without the tasks they held: two heartbeats
+    // that do not list a task the server believes is running, and it is
+    // placed again.
+    f.advance(10).await;
+    f.advance(10).await;
+    let done = f.finished(&job_id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail), "{:?}", done.note);
+    let res = f.result(&job_id).await;
+    assert_eq!(res.bad.len(), 1);
+    assert_eq!(res.bad[0].command, "t2");
+    assert_eq!(res.ledger.planned, 4);
+    assert_eq!(res.ledger.ok, 3);
+    // No second plan was needed.
+    assert!(f.offers_of(&job_id, TaskKind::Plan).is_empty());
+}
+
+#[tokio::test]
+async fn a_queued_shard_moves_from_a_busy_host_to_an_idle_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = Fleet::start_with(
+        tmp.path(),
+        fleet_config(tmp.path()),
+        &["desktop", "pi1"],
+        T0,
+    )
+    .await;
+    f.set_plan(&["t1"]);
+    // First the desktop builds the key and the Pi fetches and tests it: the
+    // image is local on both. A build takes minutes.
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::Build {
+            r.started -= 400;
+        }
+        Do::Send
+    });
+    let warm = f.lane_run(SHA_A, &["aarch64"]).await;
+    assert_eq!(f.finished(&warm.id).await.verdict, Some(Verdict::Pass));
+
+    // Now only the Mac can take work, and its build never ends.
+    f.connect("mac").await;
+    for m in ["desktop", "pi1"] {
+        let r = post(&f.core, &format!("/api/v1/machines/{m}/drain"), "").await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    f.set_hook(|m, s, _| {
+        if m == "mac" && s.kind == TaskKind::Build {
+            Do::Hold
+        } else {
+            Do::Send
+        }
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    f.offer_where("the build on the mac", |m, s| {
+        m == "mac" && s.kind == TaskKind::Build && s.job == job.id
+    })
+    .await;
+    assert!(
+        f.offers_of(&job.id, TaskKind::TestShard).is_empty(),
+        "the shard waits for its build"
+    );
+
+    // The Pi becomes available and already has the image: the queued shard
+    // moves there instead of waiting for the Mac's build.
+    let r = post(&f.core, "/api/v1/machines/pi1/undrain", "").await;
+    assert_eq!(r.status, StatusCode::OK);
+    f.beat().await;
+    f.core.schedule().await.unwrap();
+    let (m, _) = f
+        .offer_where("the moved shard", |_, s| {
+            s.kind == TaskKind::TestShard && s.job == job.id
+        })
+        .await;
+    assert_eq!(m, "pi1");
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let moved = events_of(&f.core, "task.moved").await;
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].detail["from"], "mac");
+    assert_eq!(moved[0].machine, Some("pi1".into()));
+    // The Mac's build, which nothing waits for any more, cannot be taken
+    // back (it runs), and is not needed for the verdict.
+    assert!(
+        f.offers_of(&job.id, TaskKind::FetchArtifact).is_empty(),
+        "the image was already there"
+    );
+}
+
+#[tokio::test]
+async fn a_quiet_lease_excludes_a_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    // A task that needs quiet hosts (a timing benchmark of a later phase)
+    // holds the Mac. Its stand-in here is a hanging x86 shard.
+    f.set_hook(|_, s, _| {
+        if s.kind == TaskKind::TestShard && s.requirements.arch == Arch::X86_64 {
+            Do::Hold
+        } else {
+            Do::Send
+        }
+    });
+    let holder_job = f.lane_run(SHA_B, &["x86_64"]).await;
+    let (_, holder) = f
+        .offer_where("the holder", |_, s| s.kind == TaskKind::TestShard)
+        .await;
+    f.core
+        .hold_lease(&"mac".into(), Exclusive::Quiet, &holder.id, T0 + 3600)
+        .await
+        .unwrap();
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert!(
+        f.offers().iter().all(|(m, _)| m != "mac"),
+        "nothing goes to a host held quiet: {:?}",
+        f.offer_log()
+    );
+    // The lease ends with its holder, and the Mac takes work again.
+    f.release("desktop", &holder.id);
+    f.finished(&holder_job.id).await;
+    f.core.schedule().await.unwrap();
+    let job = f.lane_run(SHA_B, &["aarch64"]).await;
+    f.finished(&job.id).await;
+    assert!(f.offers_of(&job.id, TaskKind::Plan).len() == 1);
+    assert_eq!(events_of(&f.core, "lease.released").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_key_mismatch_between_plan_and_build_is_a_job_error_with_the_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::Build {
+            r.key = Some(BuildKey::new("ffffffffffffffff"));
+            r.key_inputs = vec![KeyInput {
+                name: "tree".into(),
+                digest: "something-else".into(),
+            }];
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError));
+    let note = done.note.unwrap_or_default();
+    assert!(
+        note.contains("build key mismatch") && note.contains("tree"),
+        "{note}"
+    );
+    assert!(f.offers_of(&job.id, TaskKind::TestShard).is_empty());
+}
+
+#[tokio::test]
+async fn post_jobs_is_idempotent_and_validated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    let body =
+        serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["x86_64"]}).to_string();
+    let headers = [
+        ("authorization", bearer()),
+        ("idempotency-key", "k-1".to_string()),
+    ];
+    let hs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let a = call(&f.core, "POST", "/api/v1/jobs", &hs, &body).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let b = call(&f.core, "POST", "/api/v1/jobs", &hs, &body).await;
+    assert_eq!(b.status, StatusCode::OK);
+    assert_eq!(b.headers.get("idempotency-replayed").unwrap(), "true");
+    assert_eq!(a.parse::<Job>().id, b.parse::<Job>().id);
+    let jobs: Vec<Job> = get(&f.core, "/api/v1/jobs").await.parse();
+    assert_eq!(jobs.len(), 1, "one job for one key");
+    // The same key on another call is a conflict.
+    let c = call(
+        &f.core,
+        "POST",
+        &format!("/api/v1/jobs/{}/cancel", jobs[0].id),
+        &hs,
+        "",
+    )
+    .await;
+    assert_eq!(c.status, StatusCode::CONFLICT);
+
+    // No token, a short sha, an unknown kind.
+    let r = call(&f.core, "POST", "/api/v1/jobs", &[], &body).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = post(
+        &f.core,
+        "/api/v1/jobs",
+        r#"{"kind":"lane-run","ref":"abc123"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r = post(
+        &f.core,
+        "/api/v1/jobs",
+        r#"{"kind":"nonsense","ref":"abc"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = get(&f.core, "/api/v1/jobs/j-424242").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    f.finished(&jobs[0].id).await;
+}
+
+#[tokio::test]
+async fn cancelling_someone_elses_job_needs_force_and_is_logged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    f.set_hook(|_, s, _| {
+        if s.kind == TaskKind::TestShard {
+            Do::Hold
+        } else {
+            Do::Send
+        }
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.offer_where("a shard", |_, s| s.kind == TaskKind::TestShard)
+        .await;
+    let other = format!("Bearer {OTHER_TOKEN}");
+    let path = format!("/api/v1/jobs/{}/cancel", job.id);
+    let r = call(&f.core, "POST", &path, &[("authorization", &other)], "").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_eq!(r.parse::<ApiError>().code, "refused-by-policy");
+    let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", job.id))
+        .await
+        .parse();
+    assert_eq!(d.job.state, JobState::Running);
+    assert_eq!(events_of(&f.core, "job.cancel-refused").await.len(), 1);
+
+    let r = call(
+        &f.core,
+        "POST",
+        &path,
+        &[("authorization", &other)],
+        r#"{"force":true,"reason":"stuck"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.state, JobState::Cancelled);
+    assert_eq!(done.verdict, Some(Verdict::Cancelled));
+    let ev = events_of(&f.core, "job.cancel").await;
+    let last = ev
+        .iter()
+        .find(|e| e.kind == "job.cancel")
+        .expect("a cancel event");
+    assert_eq!(last.actor, "other");
+    assert_eq!(last.detail["owner"], "tester");
+    assert_eq!(last.detail["forced"], true);
+    // The running shard was told to stop.
+    let seen = f.seen.clone();
+    eventually("the worker was told to stop", || {
+        let seen = seen.clone();
+        async move { !seen.lock().unwrap().cancels.is_empty() }
+    })
+    .await;
+
+    // The owner cancels their own job without force; retry records the actor.
+    let job = f.lane_run(SHA_B, &["x86_64"]).await;
+    let r = post(&f.core, &format!("/api/v1/jobs/{}/cancel", job.id), "").await;
+    assert_eq!(r.status, StatusCode::OK);
+    f.finished(&job.id).await;
+    f.set_hook(|_, _, _| Do::Send);
+    let r = call(
+        &f.core,
+        "POST",
+        &format!("/api/v1/jobs/{}/retry", job.id),
+        &[("authorization", &other)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let again: Job = r.parse();
+    assert_eq!(again.requested_by, "other");
+    assert_eq!(f.finished(&again.id).await.verdict, Some(Verdict::Pass));
+    let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", again.id))
+        .await
+        .parse();
+    assert_eq!(d.retry_of, Some(job.id.clone()));
+}
+
+#[tokio::test]
+async fn retry_only_bad_and_compare_run_just_the_bad_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard && s.sha.as_str() == SHA_A {
+            for c in r.commands.iter_mut().filter(|c| c.name == "t4") {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Fail));
+
+    let r = post(
+        &f.core,
+        &format!("/api/v1/jobs/{}/retry", job.id),
+        r#"{"only_bad":true}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let retry: Job = r.parse();
+    assert_eq!(f.finished(&retry.id).await.verdict, Some(Verdict::Fail));
+    let res = f.result(&retry.id).await;
+    assert_eq!(res.ledger.planned, 1, "only the bad command");
+    assert_eq!(res.bad[0].command, "t4");
+
+    // The same command on another commit passes: the lane broke it.
+    let r = post(
+        &f.core,
+        &format!("/api/v1/jobs/{}/compare", job.id),
+        &format!(r#"{{"against":"{SHA_B}"}}"#),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let cmp: Job = r.parse();
+    assert_eq!(cmp.spec.sha.as_str(), SHA_B);
+    assert_eq!(f.finished(&cmp.id).await.verdict, Some(Verdict::Pass));
+    let res = f.result(&cmp.id).await;
+    assert_eq!(res.ledger.planned, 1);
+    assert_eq!(res.commands[0].command, "t4");
+    let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", cmp.id))
+        .await
+        .parse();
+    assert_eq!(d.compare_of, Some(job.id.clone()));
+    assert_eq!(d.only_commands, ["t4"]);
+
+    // A passing job has nothing to compare.
+    let r = post(
+        &f.core,
+        &format!("/api/v1/jobs/{}/compare", cmp.id),
+        r#"{"against":"main"}"#,
+    )
+    .await;
+    assert_ne!(r.status, StatusCode::OK);
+
+    // The long poll of `fleet wait` answers at once for a finished job.
+    let w: WaitResult = get(&f.core, &format!("/api/v1/jobs/{}/wait?timeout=1", cmp.id))
+        .await
+        .parse();
+    assert!(!w.timed_out);
+    assert_eq!(w.job.verdict, Some(Verdict::Pass));
+}
+
+#[tokio::test]
+async fn a_refused_offer_goes_elsewhere_and_skip_lists_are_honoured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.skip.push(fleet_server::config::SkipConfig {
+        command: "t2".into(),
+        class: Some("pi".into()),
+        machine: None,
+        reason: "needs more memory than a Pi has".into(),
+    });
+    cfg.skip.push(fleet_server::config::SkipConfig {
+        command: "t2".into(),
+        class: None,
+        machine: Some("desktop".into()),
+        reason: "too slow under TCG".into(),
+    });
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop", "mac", "pi1"], T0).await;
+    let refused = Arc::new(AtomicU32::new(0));
+    let n = refused.clone();
+    f.set_hook(move |m, s, _| {
+        if m == "mac" && s.kind == TaskKind::Plan && n.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Do::Refuse("no-room: disk below the floor".into());
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    for (m, s) in f.offers_of(&job.id, TaskKind::TestShard) {
+        if s.commands.iter().any(|c| c.name == "t2") {
+            assert_eq!(m, "mac", "t2 is skipped on the Pi class and on the desktop");
+        }
+    }
+    if refused.load(Ordering::SeqCst) > 0 {
+        let plans = f.offers_of(&job.id, TaskKind::Plan);
+        assert_eq!(plans.len(), 2, "the refused plan was offered again");
+        assert_eq!(plans[1].0, "desktop");
+    }
+    let _ = has;
+}
+
+#[tokio::test]
+async fn a_policy_refusal_of_an_image_is_an_error_event_and_that_host_is_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Without the Mac the Pi is the first choice for the shard.
+    let f = Fleet::start_with(
+        tmp.path(),
+        fleet_config(tmp.path()),
+        &["desktop", "pi1"],
+        T0,
+    )
+    .await;
+    f.set_plan(&["t1"]);
+    f.set_hook(|m, s, r| {
+        if s.kind == TaskKind::FetchArtifact {
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::PathRefused,
+                detail: "image-policy: this host does not receive images".into(),
+            };
+            r.rc = None;
+            r.artifact = None;
+        }
+        let _ = m;
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    let fetches = f.offers_of(&job.id, TaskKind::FetchArtifact);
+    assert_eq!(fetches.len(), 1, "not tried again on the same host");
+    assert_eq!(events_of(&f.core, "scheduler.error").await.len(), 1);
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert!(f
+        .offers_of(&job.id, TaskKind::TestShard)
+        .iter()
+        .all(|(m, _)| m != "pi1"));
+}

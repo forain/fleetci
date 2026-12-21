@@ -1,0 +1,704 @@
+//! The job engine (design sections 6 to 8 and 13): jobs, legs and tasks,
+//! their state machines, and the glue between the database, the pure
+//! scheduler and the workers.
+//!
+//! - [`types`]: the engine's records.
+//! - [`store`]: their database access.
+//! - `flow`: what happens when a worker reports (plan, build, fetch, shard),
+//!   the ledger verdict, retries and re-plans.
+//! - `sched`: the scheduling pass over `fleet_sched::plan`.
+//! - `views`: the API views.
+//!
+//! Open jobs live in memory under one mutex and are written through to the
+//! database before any answer leaves; a restart reloads them.
+
+pub mod flow;
+pub mod sched;
+pub mod store;
+pub mod types;
+pub mod views;
+
+use crate::hub::Core;
+use anyhow::Result;
+use fleet_proto::{
+    Accel, Arch, BuildKey, Exclusive, ImagePolicy, Job, JobId, JobKind, JobSpec, JobState,
+    MachineId, MachineTag, Requirements, ServerMsg, Sha, TaskId, TaskKind, TaskSpec, TaskState, Ts,
+    Verdict, LEASE_GRACE_S,
+};
+use fleet_sched::{DurationHistory, LocalArtifact, SkipLists, SpeedFactors, Waiting};
+use serde_json::json;
+use std::collections::BTreeMap;
+use types::{JobMeta, JobRec, Leg, TaskMeta, TaskRow};
+
+/// How long an offered or renewed lease lasts. A machine that falls silent
+/// is offline after `OFFLINE_AFTER_S`; its leases then run out
+/// `LEASE_GRACE_S` after the last renewal (design 9).
+pub const LEASE_S: i64 = LEASE_GRACE_S as i64 + 10;
+/// A host that refused an offer for a passing reason is left alone this long.
+pub const REFUSAL_BACKOFF_S: i64 = 30;
+/// flaky-ok results in 7 days that make a command chronic (design 8.6).
+pub const CHRONIC_AT: u32 = 6;
+pub const WEEK_S: i64 = 7 * 24 * 3600;
+
+/// The extra legs a queue batch can ask for (design 12.4).
+pub const LEG_KVMGATE: &str = "kvmgate";
+pub const LEG_RPI5_BUILD: &str = "rpi5-build";
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Usage(String),
+    /// Refused by policy (the ownership rule, the push gate).
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+/// The engine's memory: open jobs and what the scheduler learns.
+#[derive(Default)]
+pub struct Engine {
+    pub(crate) jobs: BTreeMap<JobId, JobRec>,
+    /// Which open job holds a task (a build can move to another job).
+    pub(crate) task_job: BTreeMap<TaskId, JobId>,
+    pub(crate) history: DurationHistory,
+    pub(crate) speeds: SpeedFactors,
+    pub(crate) skips: SkipLists,
+    /// Image sets complete on each host.
+    pub(crate) host_arts: Vec<(MachineId, LocalArtifact)>,
+    /// The last tick's balance metric and waiting reasons.
+    pub(crate) idle: Vec<MachineId>,
+    pub(crate) waiting: BTreeMap<TaskId, Waiting>,
+    /// Running tasks their machine's last heartbeat did not list, with the
+    /// number of heartbeats in a row.
+    pub(crate) absent: BTreeMap<TaskId, u32>,
+}
+
+impl Engine {
+    pub(crate) fn task(&self, id: &TaskId) -> Option<&TaskRow> {
+        let job = self.task_job.get(id)?;
+        self.jobs.get(job)?.tasks.get(id)
+    }
+
+    pub(crate) fn task_mut(&mut self, id: &TaskId) -> Option<&mut TaskRow> {
+        let job = self.task_job.get(id)?;
+        self.jobs.get_mut(job)?.tasks.get_mut(id)
+    }
+
+    pub(crate) fn all_tasks(&self) -> impl Iterator<Item = &TaskRow> {
+        self.jobs.values().flat_map(|j| j.tasks.values())
+    }
+
+    pub(crate) fn has_artifact(
+        &self,
+        machine: &MachineId,
+        key: &BuildKey,
+        arch: Arch,
+        board: Option<&str>,
+    ) -> bool {
+        self.host_arts.iter().any(|(m, a)| {
+            m == machine && &a.key == key && a.arch == arch && a.board.as_deref() == board
+        })
+    }
+
+    /// True while anything is waiting or running.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+}
+
+pub(crate) fn builder_tag(arch: Arch) -> MachineTag {
+    match arch {
+        Arch::X86_64 => MachineTag::BuilderX86,
+        Arch::Aarch64 => MachineTag::BuilderA64,
+    }
+}
+
+pub(crate) fn tester_tag(arch: Arch) -> MachineTag {
+    match arch {
+        Arch::X86_64 => MachineTag::TesterX86,
+        Arch::Aarch64 => MachineTag::TesterA64,
+    }
+}
+
+impl Core {
+    /// Loads the open jobs, the duration history and the speed factors.
+    pub(crate) async fn engine_load(&self) -> Result<()> {
+        let mut eng = self.engine.lock().await;
+        eng.skips = self.cfg.skip_lists();
+        for rec in self.db.load_open_jobs().await? {
+            for id in rec.tasks.keys() {
+                eng.task_job.insert(id.clone(), rec.job.id.clone());
+            }
+            eng.jobs.insert(rec.job.id.clone(), rec);
+        }
+        for d in self.db.durations().await? {
+            eng.history.record(
+                &d.name,
+                &fleet_sched::HostClass::new(d.class),
+                d.accel,
+                d.seconds,
+            );
+        }
+        eng.speeds = match self.db.kv_get("speed_factors").await? {
+            Some(s) => serde_json::from_str(&s).unwrap_or_else(|_| SpeedFactors::seeded()),
+            None => SpeedFactors::seeded(),
+        };
+        for (machine, key, arch, board, _, _) in self.db.host_artifacts(None).await? {
+            eng.host_arts
+                .push((machine, LocalArtifact { key, arch, board }));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn save_t(&self, eng: &Engine, id: &TaskId) -> Result<()> {
+        if let Some(t) = eng.task(id) {
+            self.db.save_task(t).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn save_j(&self, eng: &Engine, id: &JobId) -> Result<()> {
+        if let Some(j) = eng.jobs.get(id) {
+            self.db.save_job(&j.job, &j.meta).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn save_l(&self, eng: &Engine, id: &JobId, leg: &str) -> Result<()> {
+        if let Some(l) = eng.jobs.get(id).and_then(|j| j.legs.get(leg)) {
+            self.db.save_leg(id, l).await?;
+        }
+        Ok(())
+    }
+
+    /// Builds a new task of `job` for `leg`. The caller sets what is special
+    /// to the kind, then calls [`Core::add_task`].
+    pub(crate) fn new_task(&self, job: &mut JobRec, kind: TaskKind, leg: &str, now: Ts) -> TaskRow {
+        job.meta.next_task += 1;
+        let id = TaskId::new(format!("{}.t{}", job.job.id, job.meta.next_task));
+        let l = job.legs.get(leg);
+        let arch = l.map_or(Arch::X86_64, |l| l.arch);
+        let spec = &job.job.spec;
+        let td = &self.cfg.tasks;
+        let suites = if spec.suites.is_empty() {
+            match spec.kind {
+                JobKind::QueueBatch if !self.cfg.queue.suites.is_empty() => {
+                    self.cfg.queue.suites.clone()
+                }
+                _ => td.default_suites.clone(),
+            }
+        } else {
+            spec.suites.clone()
+        };
+        let mut env = spec.env.clone();
+        env.insert("FLEET_SUITES".to_string(), suites.join(" "));
+        env.insert("FLEET_LEG".to_string(), leg.to_string());
+        if let Some(k) = l.and_then(|l| l.kcfg.clone()) {
+            // The worker hands this to the build; it is part of the key.
+            env.insert("LEANDROS_KCONFIG".to_string(), k.clone());
+            env.insert("FLEET_KCFG".to_string(), k);
+        }
+        if let Some(c) = &spec.cmdline {
+            env.insert("FLEET_CMDLINE".to_string(), c.clone());
+        }
+        let (cpus, mem_mb, disk_mb, guests, accel, image_policy, needs_cargo, timeout_s) =
+            match kind {
+                TaskKind::Build => (
+                    td.build_cpus,
+                    td.build_mem_mb,
+                    td.build_disk_mb,
+                    0,
+                    vec![],
+                    ImagePolicy::NoImages,
+                    true,
+                    td.build_timeout_s,
+                ),
+                TaskKind::FetchArtifact => (
+                    1,
+                    256,
+                    td.build_disk_mb,
+                    0,
+                    vec![],
+                    ImagePolicy::MayReceive,
+                    false,
+                    td.fetch_timeout_s,
+                ),
+                TaskKind::TestShard => (
+                    td.shard_cpus,
+                    td.shard_mem_mb,
+                    td.shard_disk_mb,
+                    1,
+                    vec![Accel::Kvm, Accel::Hvf, Accel::Tcg],
+                    ImagePolicy::MayReceive,
+                    false,
+                    td.shard_timeout_max_s,
+                ),
+                _ => (
+                    1,
+                    512,
+                    1024,
+                    0,
+                    vec![],
+                    ImagePolicy::NoImages,
+                    true,
+                    td.plan_timeout_s,
+                ),
+            };
+        TaskRow {
+            spec: TaskSpec {
+                id,
+                job: job.job.id.clone(),
+                kind,
+                sha: spec.sha.clone(),
+                requirements: Requirements {
+                    arch,
+                    accel,
+                    cpus,
+                    mem_mb,
+                    disk_mb,
+                    guests,
+                    exclusive: Exclusive::None,
+                    image_policy,
+                    needs_cargo,
+                    pin: None,
+                },
+                depends_on: vec![],
+                commands: vec![],
+                argv: vec![],
+                env,
+                key: l.and_then(|l| l.key.clone()),
+                board: None,
+                timeout_s,
+                command_timeouts: BTreeMap::new(),
+                keep: spec.keep,
+                attempt: 1,
+                upload: false,
+            },
+            state: TaskState::Queued,
+            machine: None,
+            lease_expires: None,
+            result: None,
+            created: now,
+            started: None,
+            finished: None,
+            meta: TaskMeta {
+                leg: leg.to_string(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Stores a new task and indexes it.
+    pub(crate) async fn add_task(&self, eng: &mut Engine, t: TaskRow) -> Result<TaskId> {
+        let id = t.spec.id.clone();
+        let job = t.spec.job.clone();
+        self.db.save_task(&t).await?;
+        eng.task_job.insert(id.clone(), job.clone());
+        if let Some(j) = eng.jobs.get_mut(&job) {
+            j.tasks.insert(id.clone(), t);
+            self.db.save_job(&j.job, &j.meta).await?;
+        }
+        Ok(id)
+    }
+
+    /// Sends a message to a connected worker. False when it is not connected.
+    pub(crate) async fn send_to(&self, machine: &MachineId, msg: ServerMsg) -> bool {
+        let inner = self.inner.lock().await;
+        inner
+            .machines
+            .get(machine)
+            .and_then(|m| m.conn.as_ref())
+            .is_some_and(|c| c.tx.send(msg).is_ok())
+    }
+
+    // ---------------------------------------------------------- client side
+
+    /// Creates a job: one `Plan` task per leg. Returns at once.
+    pub async fn create_job(
+        &self,
+        mut spec: JobSpec,
+        actor: &str,
+        meta: JobMeta,
+    ) -> std::result::Result<Job, EngineError> {
+        if !spec.sha.is_full() {
+            return Err(EngineError::Usage(format!(
+                "ref {:?}: a full 40-hex sha is needed",
+                spec.sha.as_str()
+            )));
+        }
+        match spec.kind {
+            JobKind::LaneRun | JobKind::QueueBatch | JobKind::Soak => {}
+            other => {
+                return Err(EngineError::Usage(format!(
+                    "job kind {} is not available through this call",
+                    types::wire_name(&other)
+                )))
+            }
+        }
+        spec.arches = spec.effective_arches();
+        let now = self.clock.now();
+        let id = self.db.next_job_id().await?;
+        let mut rec = JobRec {
+            job: Job {
+                id: id.clone(),
+                spec: spec.clone(),
+                state: JobState::Queued,
+                verdict: None,
+                requested_by: actor.to_string(),
+                created: now,
+                started: None,
+                finished: None,
+                note: None,
+            },
+            meta,
+            legs: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+        };
+        let mut notes = Vec::new();
+        for arch in &spec.arches {
+            let mut leg = Leg::new(arch.as_str(), *arch);
+            leg.kcfg = spec.kcfg.clone();
+            leg.board = spec.board.clone();
+            // A board image is never booted in QEMU (design 8.2): build only.
+            leg.build_only = spec.board.is_some();
+            rec.legs.insert(leg.leg.clone(), leg);
+        }
+        for extra in rec.meta.extra_legs.clone() {
+            let mut leg = Leg::new(&extra, Arch::Aarch64);
+            match extra.as_str() {
+                LEG_KVMGATE => leg.kcfg = Some("kvm".to_string()),
+                LEG_RPI5_BUILD => {
+                    leg.board = Some("rpi5".to_string());
+                    leg.build_only = true;
+                }
+                _ => {
+                    notes.push(format!("extra leg {extra:?} is not known to the engine"));
+                    continue;
+                }
+            }
+            rec.legs.insert(leg.leg.clone(), leg);
+        }
+        if !notes.is_empty() {
+            rec.job.note = Some(notes.join("; "));
+        }
+        let mut eng = self.engine.lock().await;
+        self.db.save_job(&rec.job, &rec.meta).await?;
+        let legs: Vec<String> = rec.legs.keys().cloned().collect();
+        let mut plans = Vec::new();
+        for leg in &legs {
+            self.db.save_leg(&id, &rec.legs[leg]).await?;
+            let mut t = self.new_task(&mut rec, TaskKind::Plan, leg, now);
+            t.spec.board = rec.legs[leg].board.clone();
+            plans.push(t);
+        }
+        let job = rec.job.clone();
+        eng.jobs.insert(id.clone(), rec);
+        for t in plans {
+            self.add_task(&mut eng, t).await?;
+        }
+        self.emit_full(
+            "job.created",
+            None,
+            Some(&id),
+            None,
+            actor,
+            json!({"kind": spec.kind, "sha": spec.sha, "suites": spec.suites, "arches": spec.arches,
+                   "legs": legs, "card_key": spec.card_key}),
+        )
+        .await?;
+        self.schedule_locked(&mut eng).await?;
+        Ok(job)
+    }
+
+    /// Cancels a job. A job another user asked for needs `force` (the
+    /// ownership rule); either way the actor is recorded.
+    pub async fn cancel_job(
+        &self,
+        id: &JobId,
+        actor: &str,
+        force: bool,
+        reason: &str,
+    ) -> std::result::Result<Job, EngineError> {
+        let mut eng = self.engine.lock().await;
+        let Some(rec) = eng.jobs.get(id) else {
+            return match self.db.load_job(id).await? {
+                Some(rec) => Err(EngineError::Conflict(format!(
+                    "job {id} has already ended ({})",
+                    types::wire_name(&rec.job.state)
+                ))),
+                None => Err(EngineError::NotFound(format!("no job {id}"))),
+            };
+        };
+        let owner = rec.job.requested_by.clone();
+        if owner != actor && !force {
+            self.emit_full(
+                "job.cancel-refused",
+                None,
+                Some(id),
+                None,
+                actor,
+                json!({"owner": owner, "reason": reason}),
+            )
+            .await?;
+            return Err(EngineError::Refused(format!(
+                "job {id} was requested by {owner}; cancelling it needs --force"
+            )));
+        }
+        self.emit_full(
+            "job.cancel",
+            None,
+            Some(id),
+            None,
+            actor,
+            json!({"owner": owner, "forced": owner != actor, "reason": reason}),
+        )
+        .await?;
+        let note = if reason.is_empty() {
+            format!("cancelled by {actor}")
+        } else {
+            format!("cancelled by {actor}: {reason}")
+        };
+        let job = self
+            .finish_job(&mut eng, id, Verdict::Cancelled, Some(note), actor)
+            .await?;
+        self.schedule_locked(&mut eng).await?;
+        job.ok_or_else(|| EngineError::NotFound(format!("no job {id}")))
+    }
+
+    /// Runs a job again: all of it, or only the commands that failed for good.
+    pub async fn retry_job(
+        &self,
+        id: &JobId,
+        actor: &str,
+        only_bad: bool,
+    ) -> std::result::Result<Job, EngineError> {
+        let rec = self.job_rec(id).await?;
+        let mut spec = rec.job.spec.clone();
+        let mut meta = JobMeta {
+            retry_of: Some(id.clone()),
+            lanes: rec.meta.lanes.clone(),
+            base: rec.meta.base.clone(),
+            ..Default::default()
+        };
+        if only_bad {
+            let (only, arches) = bad_by_leg(&rec);
+            if only.is_empty() {
+                return Err(EngineError::Usage(format!(
+                    "job {id} has no bad commands to run again"
+                )));
+            }
+            spec.arches = arches;
+            meta.only = only;
+        }
+        if spec.kind == JobKind::QueueBatch {
+            // A re-run by hand answers no stage of the queue.
+            spec.kind = JobKind::LaneRun;
+        }
+        let job = self.create_job(spec, actor, meta).await?;
+        self.emit_full(
+            "job.retry",
+            None,
+            Some(&job.id),
+            None,
+            actor,
+            json!({"of": id, "only_bad": only_bad}),
+        )
+        .await?;
+        Ok(job)
+    }
+
+    /// Runs the bad commands of `id` at another sha (design 13: "fails on
+    /// main too" as one call).
+    pub async fn compare_job(
+        &self,
+        id: &JobId,
+        actor: &str,
+        against: Sha,
+    ) -> std::result::Result<Job, EngineError> {
+        let rec = self.job_rec(id).await?;
+        let (only, arches) = bad_by_leg(&rec);
+        if only.is_empty() {
+            return Err(EngineError::Usage(format!(
+                "job {id} has no bad commands to compare"
+            )));
+        }
+        let mut spec = rec.job.spec.clone();
+        spec.kind = JobKind::LaneRun;
+        spec.sha = against.clone();
+        spec.arches = arches;
+        spec.card_key = None;
+        let meta = JobMeta {
+            compare_of: Some(id.clone()),
+            only,
+            ..Default::default()
+        };
+        let job = self.create_job(spec, actor, meta).await?;
+        self.emit_full(
+            "job.compare",
+            None,
+            Some(&job.id),
+            None,
+            actor,
+            json!({"of": id, "against": against}),
+        )
+        .await?;
+        Ok(job)
+    }
+
+    /// Marks a job so that its workspaces are kept (design 10.5).
+    pub async fn set_keep(
+        &self,
+        id: &JobId,
+        keep: bool,
+        actor: &str,
+    ) -> std::result::Result<Job, EngineError> {
+        let mut eng = self.engine.lock().await;
+        let job = match eng.jobs.get_mut(id) {
+            Some(rec) => {
+                rec.job.spec.keep = keep;
+                for t in rec
+                    .tasks
+                    .values_mut()
+                    .filter(|t| !t.is_active() && t.is_open())
+                {
+                    t.spec.keep = keep;
+                }
+                let rec = rec.clone();
+                self.db.save_job(&rec.job, &rec.meta).await?;
+                for t in rec.tasks.values().filter(|t| !t.is_active() && t.is_open()) {
+                    self.db.save_task(t).await?;
+                }
+                rec.job
+            }
+            None => {
+                let Some(mut rec) = self.db.load_job(id).await? else {
+                    return Err(EngineError::NotFound(format!("no job {id}")));
+                };
+                rec.job.spec.keep = keep;
+                self.db.save_job(&rec.job, &rec.meta).await?;
+                rec.job
+            }
+        };
+        self.emit_full(
+            "job.keep",
+            None,
+            Some(id),
+            None,
+            actor,
+            json!({"keep": keep}),
+        )
+        .await?;
+        Ok(job)
+    }
+
+    /// A job in any state, from memory or the database.
+    pub async fn job_rec(&self, id: &JobId) -> std::result::Result<JobRec, EngineError> {
+        if let Some(rec) = self.engine.lock().await.jobs.get(id) {
+            return Ok(rec.clone());
+        }
+        self.db
+            .load_job(id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("no job {id}")))
+    }
+
+    /// Waits until the job has ended or `timeout` has passed.
+    pub async fn wait_job(
+        &self,
+        id: &JobId,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<(Job, bool), EngineError> {
+        let mut changes = self.changes();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let rec = self.job_rec(id).await?;
+            if matches!(rec.job.state, JobState::Finished | JobState::Cancelled) {
+                return Ok((rec.job, false));
+            }
+            if tokio::time::timeout_at(deadline, changes.changed())
+                .await
+                .is_err()
+            {
+                return Ok((rec.job, true));
+            }
+        }
+    }
+
+    /// Gives `holder` an exclusive lease on a machine (design 4.5, 7.2.1).
+    /// The scheduler asks for it through `Decision::Lease`; later phases
+    /// (perf, device) also call it directly.
+    pub async fn hold_lease(
+        &self,
+        machine: &MachineId,
+        kind: Exclusive,
+        holder: &TaskId,
+        expires: Ts,
+    ) -> Result<()> {
+        let name = match kind {
+            Exclusive::Quiet => "quiet",
+            Exclusive::Device => "device",
+            Exclusive::None => return Ok(()),
+        };
+        self.db
+            .save_lease(&store::LeaseRow {
+                resource: format!("{name}:{machine}"),
+                kind,
+                holder: holder.clone(),
+                machine: machine.clone(),
+                expires,
+            })
+            .await?;
+        self.emit_full(
+            "lease.held",
+            Some(machine),
+            None,
+            Some(holder),
+            "scheduler",
+            json!({"kind": kind, "expires": expires}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Machines that could start a waiting task right now and got nothing in
+    /// the last tick: the "idle while work waits" metric (design 7.2.6).
+    pub async fn idle_while_work_waits(&self) -> Vec<MachineId> {
+        self.engine.lock().await.idle.clone()
+    }
+
+    /// Why a queued task still waits, per machine, from the last tick.
+    pub async fn waiting_reason(&self, task: &TaskId) -> Option<Waiting> {
+        self.engine.lock().await.waiting.get(task).cloned()
+    }
+
+    /// The current speed factors and duration history (the UI's Durations page).
+    pub async fn estimates(&self) -> (SpeedFactors, DurationHistory) {
+        let eng = self.engine.lock().await;
+        (eng.speeds.clone(), eng.history.clone())
+    }
+}
+
+/// The commands of each leg that failed for good, and the arches they are on.
+fn bad_by_leg(rec: &JobRec) -> (BTreeMap<String, Vec<String>>, Vec<Arch>) {
+    let mut only = BTreeMap::new();
+    let mut arches = Vec::new();
+    for leg in rec.legs.values() {
+        if leg.failed.is_empty() || Arch::ALL.iter().all(|a| a.as_str() != leg.leg) {
+            continue;
+        }
+        // A failed build is not a command: the whole leg runs again.
+        let cmds: Vec<String> = if leg.failed.iter().any(|c| c.starts_with("build:")) {
+            vec!["*".to_string()]
+        } else {
+            leg.failed.clone()
+        };
+        only.insert(leg.leg.clone(), cmds);
+        arches.push(leg.arch);
+    }
+    (only, arches)
+}

@@ -1,0 +1,215 @@
+//! The engine's records: what it keeps per job, leg and task beyond the
+//! wire types.
+
+use fleet_proto::{
+    Arch, BuildKey, Job, JobId, LedgerSummary, MachineId, PlannedCommand, Sha, TaskId, TaskKind,
+    TaskResult, TaskSpec, TaskState, TaskView, Ts, Verdict,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Engine-side facts of a job.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobMeta {
+    /// The number of the next task id of the job.
+    pub next_task: u32,
+    /// Queue batches: the stage of the merge queue this job answers.
+    pub stage: Option<u64>,
+    pub lanes: Vec<String>,
+    pub base: Option<Sha>,
+    pub extra_legs: Vec<String>,
+    /// When not empty: per leg, the only commands of the plan to run
+    /// (`*` for the whole leg). Legs without an entry run everything.
+    pub only: BTreeMap<String, Vec<String>>,
+    pub compare_of: Option<JobId>,
+    pub retry_of: Option<JobId>,
+    /// The merge queue has been told the verdict.
+    pub queue_reported: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LegState {
+    /// The `Plan` task has not reported yet.
+    #[default]
+    Planning,
+    Testing,
+    /// A build-only leg waits for its build.
+    Building,
+    Done,
+}
+
+impl LegState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LegState::Planning => "planning",
+            LegState::Testing => "testing",
+            LegState::Building => "building",
+            LegState::Done => "done",
+        }
+    }
+}
+
+/// One leg of a job: its plan, its key and its verdict.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Leg {
+    pub leg: String,
+    pub arch: Arch,
+    #[serde(default)]
+    pub kcfg: Option<String>,
+    #[serde(default)]
+    pub board: Option<String>,
+    /// The leg builds an image that no QEMU guest may boot (a board image).
+    #[serde(default)]
+    pub build_only: bool,
+    #[serde(default)]
+    pub state: LegState,
+    #[serde(default)]
+    pub key: Option<BuildKey>,
+    /// The planned command set (design 8.4), after the `only` filter.
+    #[serde(default)]
+    pub planned: Vec<PlannedCommand>,
+    #[serde(default)]
+    pub verdict: Option<Verdict>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+    #[serde(default)]
+    pub flaky_ok: Vec<String>,
+    /// Infra failures of builds and fetches for this leg, per host (8.5).
+    #[serde(default)]
+    pub prep_infra: BTreeMap<MachineId, u32>,
+    /// Build-only legs: the build that decides the leg.
+    #[serde(default)]
+    pub build_task: Option<TaskId>,
+    /// The last ledger counts, for the API.
+    #[serde(default)]
+    pub summary: LedgerSummary,
+}
+
+impl Leg {
+    pub fn new(leg: &str, arch: Arch) -> Self {
+        Leg {
+            leg: leg.to_string(),
+            arch,
+            kcfg: None,
+            board: None,
+            build_only: false,
+            state: LegState::Planning,
+            key: None,
+            planned: Vec::new(),
+            verdict: None,
+            note: None,
+            failed: Vec::new(),
+            flaky_ok: Vec::new(),
+            prep_infra: BTreeMap::new(),
+            build_task: None,
+            summary: LedgerSummary::default(),
+        }
+    }
+}
+
+/// Engine-side facts of a task.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskMeta {
+    pub leg: String,
+    /// The first task of this lineage: attempts of one shard share it (8.5).
+    pub origin: Option<TaskId>,
+    /// Hosts this task must not go to (8.5).
+    pub excluded: Vec<MachineId>,
+    /// Hosts to use only when no other can take it.
+    pub avoid: Vec<MachineId>,
+    /// A shard waiting for its images: the host it is bound to and the
+    /// build or fetch task it waits for.
+    pub bound: Option<MachineId>,
+    pub wait_for: Option<TaskId>,
+    /// A soak task asked to stop for a higher class; it is queued again.
+    pub preempted: bool,
+    /// A flaky re-run (8.6).
+    pub rerun: bool,
+    pub cancel_reason: Option<String>,
+    /// Hosts that refused the offer for a passing reason, until the time.
+    pub refused: Vec<(MachineId, Ts)>,
+}
+
+/// A task as the engine keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskRow {
+    pub spec: TaskSpec,
+    pub state: TaskState,
+    pub machine: Option<MachineId>,
+    pub lease_expires: Option<Ts>,
+    pub result: Option<TaskResult>,
+    pub created: Ts,
+    pub started: Option<Ts>,
+    pub finished: Option<Ts>,
+    pub meta: TaskMeta,
+}
+
+impl TaskRow {
+    pub fn id(&self) -> &TaskId {
+        &self.spec.id
+    }
+    pub fn kind(&self) -> TaskKind {
+        self.spec.kind
+    }
+    /// Blocked, queued, leased or running.
+    pub fn is_open(&self) -> bool {
+        !matches!(self.state, TaskState::Done | TaskState::Cancelled)
+    }
+    /// Leased or running: it holds resources on its machine.
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, TaskState::Leased | TaskState::Running)
+    }
+    pub fn lineage(&self) -> &TaskId {
+        self.meta.origin.as_ref().unwrap_or(&self.spec.id)
+    }
+    pub fn view(&self) -> TaskView {
+        TaskView {
+            spec: self.spec.clone(),
+            state: self.state,
+            machine: self.machine.clone(),
+            lease_expires: self.lease_expires,
+            result: self.result.clone(),
+        }
+    }
+}
+
+/// A job with its legs and tasks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobRec {
+    pub job: Job,
+    pub meta: JobMeta,
+    pub legs: BTreeMap<String, Leg>,
+    pub tasks: BTreeMap<TaskId, TaskRow>,
+}
+
+impl JobRec {
+    pub fn id(&self) -> &JobId {
+        &self.job.id
+    }
+}
+
+/// The kebab-case wire name of a serde enum value.
+pub fn wire_name<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Parses a kebab-case wire name back.
+pub fn from_wire<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+}
+
+/// Orders task ids `j-000001.t2` before `j-000001.t10`.
+pub fn task_order(id: &TaskId) -> (String, u32) {
+    match id.as_str().rsplit_once(".t") {
+        Some((job, n)) => (job.to_string(), n.parse().unwrap_or(u32::MAX)),
+        None => (id.to_string(), 0),
+    }
+}

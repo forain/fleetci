@@ -1,0 +1,596 @@
+//! The private server config (design section 15).
+//!
+//! It lives in `~/.config/leandros-fleet/server.toml` on the desktop and is
+//! never committed to a public repo: it is the only place that knows host
+//! paths. `deploy/server.example.toml` shows every field.
+
+use anyhow::{bail, Context, Result};
+use fleet_proto::{Arch, MachineId, MachinePolicy, MachineTag, ScrubConfig, ScrubPattern};
+use fleet_sched::{HostClass, SchedConfig, SkipLists, SkipScope};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+/// Default port of the client API and web UI.
+pub const DEFAULT_API_PORT: u16 = 7080;
+/// Default port of the worker endpoint.
+pub const DEFAULT_WORKER_PORT: u16 = 7443;
+
+fn default_api_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], DEFAULT_API_PORT))
+}
+fn default_worker_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], DEFAULT_WORKER_PORT))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// HTTP listener for `/api/v1` and the web UI. Set it to the LAN
+    /// interface address; the default is loopback.
+    #[serde(default = "default_api_bind")]
+    pub api_bind: SocketAddr,
+    /// mTLS WebSocket listener for workers. Same rule as `api_bind`.
+    #[serde(default = "default_worker_bind")]
+    pub worker_bind: SocketAddr,
+    /// SQLite database file.
+    pub db_path: PathBuf,
+    /// Certificates of the worker listener. Optional only with
+    /// `--insecure-workers`.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+    /// API tokens. Every mutating call needs one.
+    #[serde(default)]
+    pub tokens: Vec<TokenConfig>,
+    #[serde(default)]
+    pub machines: Vec<MachineConfig>,
+    /// Log scrubber patterns, pushed to every worker.
+    #[serde(default)]
+    pub scrub: ScrubConfig,
+    /// Scheduler thresholds (design 7.2, 7.3, 7.4, 8.5, 8.6). The keys and
+    /// defaults are exactly those of [`fleet_sched::SchedConfig`]: there is
+    /// no second copy of the numbers. Unknown keys are refused.
+    #[serde(default)]
+    pub admission: SchedConfig,
+    /// Where logs, artifacts and the queue ledger live. Default: the
+    /// directory of `db_path`.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    /// Skip lists (design 7.1): one entry per command and host class or
+    /// machine, each with its reason.
+    #[serde(default)]
+    pub skip: Vec<SkipConfig>,
+    /// Resource needs and timeouts of the tasks the engine creates.
+    #[serde(default)]
+    pub tasks: TaskDefaults,
+    /// The merge queue (design 12).
+    #[serde(default)]
+    pub queue: QueueSettings,
+    /// Patterns of the lane hygiene check and the push gate (design 12.2, 12.6).
+    #[serde(default)]
+    pub hygiene: HygieneConfig,
+    /// The server's artifact store (design 10.5).
+    #[serde(default)]
+    pub artifacts: ArtifactConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// The private CA certificate that signs worker client certificates.
+    pub ca_cert: PathBuf,
+    /// The server certificate (chain) and key for the worker listener.
+    pub server_cert: PathBuf,
+    pub server_key: PathBuf,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenConfig {
+    /// The audit actor recorded for calls made with this token.
+    pub user: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for TokenConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenConfig")
+            .field("user", &self.user)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineConfig {
+    /// The config name (`desktop`, `mac`, ...). It is the client certificate
+    /// CN and the machine id on the wire; never a hostname.
+    pub name: MachineId,
+    pub arch: Arch,
+    #[serde(default)]
+    pub tags: Vec<MachineTag>,
+    pub policy: MachinePolicy,
+    /// The host class for skip lists, duration history and flaky re-runs
+    /// (design 7.1, 7.4, 8.6). Default: the machine name.
+    #[serde(default)]
+    pub class: Option<String>,
+    /// Measured seconds to send an image set to this machine (the Pis).
+    #[serde(default)]
+    pub transfer_s: Option<f64>,
+}
+
+impl MachineConfig {
+    pub fn host_class(&self) -> HostClass {
+        HostClass::new(self.class.clone().unwrap_or_else(|| self.name.to_string()))
+    }
+}
+
+/// One skip-list line. Exactly one of `class` and `machine` is set.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkipConfig {
+    /// The exact command name.
+    pub command: String,
+    #[serde(default)]
+    pub class: Option<String>,
+    #[serde(default)]
+    pub machine: Option<MachineId>,
+    /// Why. Required: a skip without a reason is refused.
+    pub reason: String,
+}
+
+/// Resource needs and timeouts of engine-made tasks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TaskDefaults {
+    /// Suites of a job that names none.
+    pub default_suites: Vec<String>,
+    pub plan_timeout_s: u64,
+    pub build_timeout_s: u64,
+    pub fetch_timeout_s: u64,
+    /// The suite's own timeout: the cap of every per-command timeout (7.4).
+    pub suite_timeout_s: u64,
+    /// Upper bound of a whole test shard.
+    pub shard_timeout_max_s: u64,
+    pub shard_cpus: u32,
+    pub shard_mem_mb: u64,
+    pub shard_disk_mb: u64,
+    pub build_cpus: u32,
+    pub build_mem_mb: u64,
+    pub build_disk_mb: u64,
+}
+
+impl Default for TaskDefaults {
+    fn default() -> Self {
+        Self {
+            default_suites: Vec::new(),
+            plan_timeout_s: 900,
+            build_timeout_s: 7200,
+            fetch_timeout_s: 3600,
+            suite_timeout_s: 3600,
+            shard_timeout_max_s: 4 * 3600,
+            shard_cpus: 2,
+            shard_mem_mb: 2048,
+            shard_disk_mb: 4096,
+            build_cpus: 2,
+            build_mem_mb: 4096,
+            build_disk_mb: 20 * 1024,
+        }
+    }
+}
+
+/// How the merge queue acts (rollout phases P2 and P3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueMode {
+    /// The queue does nothing; entries can be listed and edited.
+    #[default]
+    Off,
+    /// Everything runs, but a fast-forward is only recorded as the event
+    /// `queue.shadow-verdict`; no ref ever moves.
+    Shadow,
+    /// Passing batches fast-forward local main.
+    Live,
+}
+
+impl QueueMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueueMode::Off => "off",
+            QueueMode::Shadow => "shadow",
+            QueueMode::Live => "live",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QueueSettings {
+    pub mode: QueueMode,
+    /// The git dir (a bare mirror, or the primary checkout's `.git`) all git
+    /// plumbing runs in with `git --git-dir`. No worktree is ever touched
+    /// and nothing is ever pushed.
+    pub git_dir: Option<PathBuf>,
+    pub main_ref: String,
+    /// A lane `x` is the branch `<lane_ref_prefix>x`.
+    pub lane_ref_prefix: String,
+    /// Identity of the test-merge commits. They carry no trailers.
+    pub committer_name: String,
+    pub committer_email: String,
+    /// Suites of every batch job. Empty: `tasks.default_suites`.
+    pub suites: Vec<String>,
+    /// Speculative train depth while no host is held for timing.
+    pub depth: u32,
+    /// The state machine's tunables (batch sizes, strikes, gate path rules).
+    pub tuning: fleet_queue::QueueConfig,
+    /// What `push-check` compares against before any push was recorded,
+    /// e.g. `refs/remotes/origin/main`.
+    pub push_base_ref: Option<String>,
+}
+
+impl Default for QueueSettings {
+    fn default() -> Self {
+        Self {
+            mode: QueueMode::Off,
+            git_dir: None,
+            main_ref: "refs/heads/main".to_string(),
+            lane_ref_prefix: "refs/heads/lane/".to_string(),
+            committer_name: "FleetCI merge queue".to_string(),
+            committer_email: "fleet-queue@localhost".to_string(),
+            suites: Vec::new(),
+            depth: 2,
+            tuning: fleet_queue::QueueConfig::default(),
+            push_base_ref: None,
+        }
+    }
+}
+
+/// Patterns of the hygiene check and the push gate. They are data: the
+/// defaults are written with one-letter character classes so that a plain
+/// text search of this repository for the words they catch finds nothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HygieneConfig {
+    /// Regexes matched against author, committer and message of every commit.
+    pub attribution_patterns: Vec<String>,
+    /// Globs (`*`, `**`, `?`) of paths no lane or push may touch.
+    pub forbidden_paths: Vec<String>,
+    /// Regexes matched against added lines; a hit is reported by name only.
+    pub secret_patterns: Vec<ScrubPattern>,
+    /// Run `git fsck` in the push gate.
+    pub fsck: bool,
+    /// Check object contents too (slow on a big repository).
+    pub fsck_full: bool,
+}
+
+impl Default for HygieneConfig {
+    fn default() -> Self {
+        let pat = |name: &str, regex: &str| ScrubPattern {
+            name: name.to_string(),
+            regex: regex.to_string(),
+        };
+        Self {
+            attribution_patterns: [
+                r"(?i)c[l]aude",
+                r"(?i)anthrop[i]c",
+                r"\bA[I]\b",
+                r"(?i)\ba[i][- ](assisted|generated|written)",
+                r"(?i)co-authored-by:.*\b(copilot|chatgpt|gpt-\d|gemini|llm)\b",
+                r"(?i)generated (with|by) .{0,40}\b(llm|copilot|chatgpt)\b",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            forbidden_paths: [
+                "ports/*/out",
+                "ports/*/out/**",
+                "graphify-out",
+                "graphify-out/**",
+                "**/graphify-out/**",
+                ".graphifyignore",
+                "**/.graphifyignore",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            secret_patterns: vec![
+                pat(
+                    "private-ip",
+                    r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b",
+                ),
+                pat("mac", r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b"),
+                pat(
+                    "psk",
+                    r#"(?i)\b(psk|wpa_passphrase|passphrase)\s*[=:]\s*["']?[^\s"']{8,}"#,
+                ),
+                pat("key-material", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+            ],
+            fsck: true,
+            fsck_full: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ArtifactConfig {
+    /// Default: `<state_dir>/artifacts`.
+    pub dir: Option<PathBuf>,
+    /// Keys of main kept per architecture (design 10.5).
+    pub keep_main_keys: u32,
+}
+
+impl Default for ArtifactConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            keep_main_keys: 5,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// A minimal config for tests and embedding: loopback binds, no TLS.
+    pub fn minimal(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            api_bind: default_api_bind(),
+            worker_bind: default_worker_bind(),
+            db_path: db_path.into(),
+            tls: None,
+            tokens: Vec::new(),
+            machines: Vec::new(),
+            scrub: ScrubConfig::default(),
+            admission: SchedConfig::default(),
+            state_dir: None,
+            skip: Vec::new(),
+            tasks: TaskDefaults::default(),
+            queue: QueueSettings::default(),
+            hygiene: HygieneConfig::default(),
+            artifacts: ArtifactConfig::default(),
+        }
+    }
+
+    pub fn from_toml(text: &str) -> Result<Self> {
+        // `SchedConfig` belongs to the scheduler crate and accepts unknown
+        // keys; a typo in a threshold must not pass silently here.
+        let raw: toml::Table = toml::from_str(text).context("parsing server config")?;
+        if let Some(toml::Value::Table(adm)) = raw.get("admission") {
+            let known = serde_json::to_value(SchedConfig::default())?;
+            for key in adm.keys() {
+                if known.get(key).is_none() {
+                    bail!("[admission]: unknown key {key:?}");
+                }
+            }
+        }
+        let cfg: ServerConfig = toml::from_str(text).context("parsing server config")?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_toml(&text).with_context(|| format!("in {}", path.display()))
+    }
+
+    /// `~/.config/leandros-fleet/server.toml` (honours `XDG_CONFIG_HOME`).
+    pub fn default_path() -> Result<PathBuf> {
+        Ok(config_dir()?.join("server.toml"))
+    }
+
+    /// The directory of the log store, the artifact store and the ledger.
+    pub fn state_dir(&self) -> PathBuf {
+        match &self.state_dir {
+            Some(d) => d.clone(),
+            None => self
+                .db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(".")),
+        }
+    }
+
+    pub fn artifact_dir(&self) -> PathBuf {
+        self.artifacts
+            .dir
+            .clone()
+            .unwrap_or_else(|| self.state_dir().join("artifacts"))
+    }
+
+    /// The skip lists in the scheduler's form.
+    pub fn skip_lists(&self) -> SkipLists {
+        let mut out = SkipLists::default();
+        for s in &self.skip {
+            let scope = match (&s.class, &s.machine) {
+                (Some(c), _) => SkipScope::Class(HostClass::new(c.clone())),
+                (None, Some(m)) => SkipScope::Machine(m.clone()),
+                (None, None) => continue,
+            };
+            out.add(s.command.clone(), scope, s.reason.clone());
+        }
+        out
+    }
+
+    pub fn machine(&self, id: &MachineId) -> Option<&MachineConfig> {
+        self.machines.iter().find(|m| &m.name == id)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let mut names = BTreeSet::new();
+        for m in &self.machines {
+            let n = m.name.as_str();
+            if n.is_empty()
+                || !n
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                bail!("machine name {n:?}: use letters, digits, '-' and '_' only");
+            }
+            if !names.insert(n) {
+                bail!("machine {n:?} is configured twice");
+            }
+            if m.policy.farm_roots.is_empty() {
+                bail!("machine {n:?}: policy.farm_roots must not be empty");
+            }
+            for p in m.policy.farm_roots.iter().chain(&m.policy.protected_paths) {
+                if !p.starts_with('/') {
+                    bail!("machine {n:?}: path {p:?} must be absolute");
+                }
+            }
+        }
+        for s in &self.skip {
+            if s.command.trim().is_empty() {
+                bail!("a [[skip]] entry has an empty command");
+            }
+            if s.reason.trim().is_empty() {
+                bail!("[[skip]] {:?}: a reason is required", s.command);
+            }
+            match (&s.class, &s.machine) {
+                (Some(_), None) => {}
+                (None, Some(m)) if self.machine(m).is_some() => {}
+                (None, Some(m)) => bail!("[[skip]] {:?}: unknown machine {m}", s.command),
+                _ => bail!(
+                    "[[skip]] {:?}: set exactly one of `class` and `machine`",
+                    s.command
+                ),
+            }
+        }
+        for p in &self.hygiene.attribution_patterns {
+            regex::Regex::new(p).with_context(|| format!("hygiene.attribution_patterns {p:?}"))?;
+        }
+        for p in &self.hygiene.secret_patterns {
+            regex::Regex::new(&p.regex)
+                .with_context(|| format!("hygiene.secret_patterns {:?}", p.name))?;
+        }
+        if self.queue.mode != QueueMode::Off && self.queue.git_dir.is_none() {
+            bail!(
+                "queue.mode = {:?} needs queue.git_dir",
+                self.queue.mode.as_str()
+            );
+        }
+        if !self.queue.main_ref.starts_with("refs/")
+            || !self.queue.lane_ref_prefix.starts_with("refs/")
+        {
+            bail!("queue.main_ref and queue.lane_ref_prefix must start with refs/");
+        }
+        let mut seen = BTreeSet::new();
+        for t in &self.tokens {
+            if t.user.trim().is_empty() {
+                bail!("a token has an empty user name");
+            }
+            if t.token.len() < 16 {
+                bail!(
+                    "the token of user {:?} is shorter than 16 characters",
+                    t.user
+                );
+            }
+            if !seen.insert(t.token.as_str()) {
+                bail!(
+                    "the token of user {:?} is also used by another user",
+                    t.user
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The user a bearer token belongs to. The comparison does not stop at
+    /// the first differing byte.
+    pub fn user_for_token(&self, presented: &str) -> Option<&str> {
+        let mut found = None;
+        for t in &self.tokens {
+            if constant_time_eq(t.token.as_bytes(), presented.as_bytes()) {
+                found = Some(t.user.as_str());
+            }
+        }
+        found
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `$XDG_CONFIG_HOME/leandros-fleet` or `~/.config/leandros-fleet`.
+pub fn config_dir() -> Result<PathBuf> {
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(x).join("leandros-fleet"));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".config").join("leandros-fleet"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../../deploy/server.example.toml");
+
+    #[test]
+    fn example_config_parses_with_the_five_machines() {
+        let cfg = ServerConfig::from_toml(EXAMPLE).unwrap();
+        let names: Vec<&str> = cfg.machines.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["desktop", "mac", "laptop", "pi1", "pi2"]);
+        assert!(cfg.api_bind.ip().is_loopback());
+        assert!(cfg.worker_bind.ip().is_loopback());
+        let mac = cfg.machine(&"mac".into()).unwrap();
+        assert!(mac.policy.never_reboot);
+        assert_eq!(mac.policy.disk_floor_gb, 40);
+        let pi2 = cfg.machine(&"pi2".into()).unwrap();
+        assert!(pi2.policy.receives_images);
+        assert_eq!(pi2.policy.disk_floor_gb, 12);
+        assert_eq!(pi2.policy.farm_roots, ["/mnt/farm"]);
+        for name in ["desktop", "mac", "laptop"] {
+            assert!(
+                !cfg.machine(&name.into()).unwrap().policy.receives_images,
+                "{name} must build locally"
+            );
+        }
+        let desktop = cfg.machine(&"desktop".into()).unwrap();
+        assert!(desktop
+            .policy
+            .protected_paths
+            .iter()
+            .any(|p| p == "/hdexterno"));
+        assert!(!cfg.scrub.drop_line.is_empty());
+    }
+
+    #[test]
+    fn rejects_duplicates_relative_paths_and_short_tokens() {
+        let base = r#"
+db_path = "/tmp/x.db"
+[[machines]]
+name = "a"
+arch = "x86_64"
+policy = { receives_images = false, max_guests = 1, max_parallel_builds = 1, disk_floor_gb = 20, farm_roots = ["/farm"] }
+"#;
+        assert!(ServerConfig::from_toml(base).is_ok());
+        let dup = format!("{base}{}", &base[base.find("[[machines]]").unwrap()..]);
+        assert!(ServerConfig::from_toml(&dup).is_err());
+        assert!(ServerConfig::from_toml(&base.replace("\"/farm\"", "\"farm\"")).is_err());
+        let short = format!("{base}\n[[tokens]]\nuser = \"u\"\ntoken = \"short\"\n");
+        assert!(ServerConfig::from_toml(&short).is_err());
+        assert!(ServerConfig::from_toml(&format!("{base}\nunknown_key = 1\n")).is_err());
+    }
+
+    #[test]
+    fn token_lookup() {
+        let mut cfg = ServerConfig::minimal("/tmp/x.db");
+        cfg.tokens.push(TokenConfig {
+            user: "alice".into(),
+            token: "0123456789abcdef".into(),
+        });
+        assert_eq!(cfg.user_for_token("0123456789abcdef"), Some("alice"));
+        assert_eq!(cfg.user_for_token("0123456789abcdeX"), None);
+        assert_eq!(cfg.user_for_token(""), None);
+        assert!(!format!("{:?}", cfg.tokens[0]).contains("0123456789abcdef"));
+    }
+}

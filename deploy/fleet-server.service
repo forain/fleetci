@@ -1,0 +1,29 @@
+# FleetCI server: systemd USER unit for the desktop.
+#
+# Install (by hand, as the user that owns the farm; nothing here is installed
+# automatically):
+#   cp fleet-server.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fleet-server.service
+#   loginctl enable-linger "$USER"     # keeps it running without a login session
+#
+# Replace /path/to/... with real paths first. The config file holds host
+# paths and tokens: it stays in ~/.config/leandros-fleet, never in a repo.
+
+[Unit]
+Description=FleetCI server (worker hub, API, web UI)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/path/to/bin/fleet-server run --config %h/.config/leandros-fleet/server.toml
+Restart=always
+RestartSec=5
+# Workers buffer results and reconnect, so a restart loses nothing.
+TimeoutStopSec=20
+Environment=RUST_LOG=info
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

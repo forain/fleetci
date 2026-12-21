@@ -1,0 +1,51 @@
+[package]
+name = "fleet-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "fleet_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fleet-server"
+path = "src/main.rs"
+
+[dependencies]
+fleet-proto.workspace = true
+fleet-web.workspace = true
+fleet-sched.workspace = true
+fleet-queue.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+toml.workspace = true
+axum = "0.8"
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = "0.28"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pemfile = "2"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+x509-parser = "0.16"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+
+regex = "1.12"
+sha2 = "0.10"
+hex = "0.4"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+tempfile = "3"
+# The real worker-side store client, driven against the real endpoints.
+fleet-worker = { path = "../fleet-worker" }

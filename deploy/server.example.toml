@@ -1,0 +1,275 @@
+# FleetCI server config: copy to ~/.config/leandros-fleet/server.toml on the
+# desktop and edit. This file is an example with placeholder paths; the real
+# one holds host paths and tokens and must never be committed to a public repo.
+#
+# Check it with:  fleet-server check-config --config <file>
+
+# Client API + web UI (HTTP). Set to the desktop's LAN interface address so
+# the other machines and the browser can reach it. Never 0.0.0.0.
+api_bind = "127.0.0.1:7080"
+
+# Worker endpoint (WebSocket over mutual TLS): wss://<server>:7443/worker/v1/connect
+# Same rule: the LAN interface address only.
+worker_bind = "127.0.0.1:7443"
+
+db_path = "/path/to/fleet-state/fleet.db"
+
+# Where the server keeps logs, the artifact store and the queue ledger.
+# Default: the directory of db_path.
+state_dir = "/path/to/fleet-state"
+
+# Created with:
+#   fleet-server ca init
+#   fleet-server ca issue-server <the name or address workers dial>
+#   fleet-server ca issue <machine>        (once per machine; copy .pem + .key to it)
+[tls]
+ca_cert     = "/path/to/config/leandros-fleet/ca/ca.pem"
+server_cert = "/path/to/config/leandros-fleet/ca/issued/server.pem"
+server_key  = "/path/to/config/leandros-fleet/ca/issued/server.key"
+
+# One token per person or tool. `user` is the actor written to the audit log.
+# Generate a token with e.g. `head -c 32 /dev/urandom | base64`.
+[[tokens]]
+user  = "operator"
+token = "REPLACE-WITH-A-LONG-RANDOM-TOKEN"
+
+# Scheduler thresholds (design 7.2, 7.4, 8.5, 8.6 and 9). Every key is
+# optional; the values below are the built-in defaults, which are the
+# design's numbers. Unknown keys are refused.
+[admission]
+mem_reserve_fraction   = 0.15   # memory kept free: the larger of 15 % ...
+mem_reserve_min_mb     = 4096   # ... and 4 GB
+psi_mem_some_avg10_max = 10.0   # percent
+psi_io_full_avg10_max  = 5.0    # percent
+load_per_cpu_max       = 1.5
+snapshot_max_age_s     = 90
+shard_target_s         = 720.0  # 12 minutes
+history_window         = 7      # median of the last N runs
+timeout_factor         = 3.0    # per-command timeout = 3 x estimate + slack
+timeout_slack_s        = 900.0
+infra_max_per_host     = 2
+infra_max_total        = 3
+flaky_max_reruns       = 2
+max_replans            = 3
+flaky_fallback_class_aarch64 = "mac"
+flaky_fallback_class_x86_64  = "desktop"
+
+# Skip lists (design 7.1): a command never placed on a host class (or on one
+# machine). Every line needs its reason.
+[[skip]]
+command = "example-heavy-suite"
+class   = "pi"
+reason  = "example entry: needs more memory than a Pi has"
+
+# Resource needs and timeouts of the tasks the engine creates.
+[tasks]
+default_suites      = ["boot"]
+plan_timeout_s      = 900
+build_timeout_s     = 7200
+fetch_timeout_s     = 3600
+suite_timeout_s     = 3600
+shard_timeout_max_s = 14400
+shard_cpus          = 2
+shard_mem_mb        = 2048
+shard_disk_mb       = 4096
+build_cpus          = 2
+build_mem_mb        = 4096
+build_disk_mb       = 20480
+
+# The merge queue (design 12).
+#   mode = "off"     nothing runs (default)
+#   mode = "shadow"  batches are merged and tested, but the verdict is only
+#                    recorded as the event queue.shadow-verdict; no ref moves
+#   mode = "live"    a passing batch fast-forwards local main
+# All git work is `git --git-dir <git_dir>` plumbing: no worktree is touched
+# and nothing is ever pushed.
+[queue]
+mode            = "off"
+git_dir         = "/path/to/leandros.git"
+main_ref        = "refs/heads/main"
+lane_ref_prefix = "refs/heads/lane/"
+committer_name  = "FleetCI merge queue"
+committer_email = "fleet-queue@localhost"
+suites          = []
+depth           = 2
+# push_base_ref = "refs/remotes/origin/main"
+
+# The server's artifact store (design 10.5). Default dir: <state_dir>/artifacts.
+[artifacts]
+keep_main_keys = 5
+
+# Lane hygiene and the push gate (design 12.2, 12.6). Leave this section out
+# to use the built-in patterns; setting a list replaces the built-in one.
+# The attribution patterns are written with one-letter character classes so
+# that a text search of this file for the words they catch finds nothing.
+[hygiene]
+attribution_patterns = [
+  '(?i)c[l]aude',
+  '(?i)anthrop[i]c',
+  '\bA[I]\b',
+  '(?i)\ba[i][- ](assisted|generated|written)',
+]
+forbidden_paths = [
+  "ports/*/out",
+  "ports/*/out/**",
+  "graphify-out",
+  "graphify-out/**",
+  ".graphifyignore",
+]
+fsck      = true
+fsck_full = false
+
+[[hygiene.secret_patterns]]
+name  = "private-ip"
+regex = '\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b'
+
+[[hygiene.secret_patterns]]
+name  = "mac"
+regex = '\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b'
+
+[[hygiene.secret_patterns]]
+name  = "psk"
+regex = '''(?i)\b(psk|wpa_passphrase|passphrase)\s*[=:]\s*["']?[^\s"']{8,}'''
+
+[[hygiene.secret_patterns]]
+name  = "key-material"
+regex = '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+
+# Log scrubber (design 10.6), pushed to every worker. Regexes use the syntax
+# of the Rust `regex` crate. Extend with site-specific patterns.
+[scrub]
+# Lines dropped entirely: the kernel command line can carry a Wi-Fi PSK.
+drop_line = [
+  '(?i)kernel command line:',
+  '(?i)\bpsk\s*=',
+]
+
+[[scrub.mask]]
+name  = "uuid"
+regex = '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'
+
+[[scrub.mask]]
+name  = "mac"
+regex = '\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b'
+
+[[scrub.mask]]
+name  = "private-ip"
+regex = '\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b'
+
+[[scrub.mask]]
+name  = "serial"
+regex = '(?i)\bserial(?: number)?\s*[:=]\s*\S+'
+
+[[scrub.mask]]
+name  = "password"
+regex = '(?i)\b(?:password|passwd|webpassword)\s*[:=]\s*\S+'
+
+# ---------------------------------------------------------------------------
+# Machines (design section 3). `name` is the machine id: the CN of its client
+# certificate and its name everywhere in FleetCI. It is NOT a hostname.
+#
+# policy.farm_roots       allowlist: the worker only writes under these.
+# policy.protected_paths  denylist, wins over farm_roots (policy 4.8).
+# ---------------------------------------------------------------------------
+
+# The desktop: runs the server, builds both arches, x86 tests, aarch64 TCG fallback.
+[[machines]]
+name = "desktop"
+arch = "x86_64"
+tags = ["builder-x86", "builder-a64", "tester-x86", "tester-a64", "perf-host"]
+
+[machines.policy]
+receives_images     = false
+max_guests          = 16
+max_parallel_builds = 2
+reserved_cpus       = 2
+disk_floor_gb       = 20
+never_reboot        = false
+farm_roots          = ["/path/to/leandros-farm"]
+protected_paths     = [
+  "/data/USER-backup.tar.gz",
+  "/data/pi5-linux",
+  "/data/deskbuild",
+  "/hdexterno",
+  "/path/to/leandros/ports/e2fsprogs",   # ports/e2fsprogs/ of the checkout
+  "/path/to/mame",                       # the read-only sibling ../mame checkout
+]
+
+# The Mac: main aarch64 builder and tester (HVF). The user's own computer:
+# farm dirs only, and the farm never reboots it.
+[[machines]]
+name = "mac"
+arch = "aarch64"
+tags = ["builder-a64", "tester-a64", "perf-host"]
+
+[machines.policy]
+receives_images     = false
+max_guests          = 12
+max_parallel_builds = 1
+reserved_cpus       = 2
+disk_floor_gb       = 40
+never_reboot        = true
+farm_roots          = ["/path/to/mac/leandros-farm"]
+protected_paths     = [
+  "/path/to/mame",
+]
+
+# The laptop: x86 builder and tester, and the laptop device under test.
+# Its Arch user data is off limits; tests only on AC power.
+[[machines]]
+name = "laptop"
+arch = "x86_64"
+tags = ["builder-x86", "tester-x86", "device-laptop"]
+
+[machines.policy]
+receives_images     = false
+max_guests          = 4
+max_parallel_builds = 1
+reserved_cpus       = 0
+disk_floor_gb       = 20
+never_reboot        = false
+farm_roots          = ["/home/USER/leandros-farm"]
+protected_paths     = [
+  "/home/USER/Projects",
+  "/home/USER/code",
+]
+
+# pi1: aarch64 KVM tester (receives images) and the Pi device under test. No cargo.
+[[machines]]
+name = "pi1"
+arch = "aarch64"
+tags = ["tester-a64", "device-pi"]
+class      = "pi"     # host class for skip lists, history and flaky re-runs
+transfer_s = 60.0     # measured seconds to send it an image set
+
+[machines.policy]
+receives_images     = true
+max_guests          = 3
+max_parallel_builds = 0
+reserved_cpus       = 0
+disk_floor_gb       = 20
+never_reboot        = false
+farm_roots          = ["/path/to/pi/leandros-farm"]
+protected_paths     = []
+
+# pi2: aarch64 KVM tester on Batocera. The worker lives only in the farm
+# chroot on the stick; Batocera and game data are strictly protected.
+[[machines]]
+name = "pi2"
+arch = "aarch64"
+tags = ["tester-a64"]
+class      = "pi"
+transfer_s = 60.0
+
+[machines.policy]
+receives_images     = true
+max_guests          = 3
+max_parallel_builds = 0
+reserved_cpus       = 0
+disk_floor_gb       = 12
+never_reboot        = false
+farm_roots          = ["/mnt/farm"]
+protected_paths     = [
+  "/userdata",   # Batocera user and game data
+  "/boot",       # Batocera system
+]

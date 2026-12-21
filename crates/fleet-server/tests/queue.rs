@@ -1,0 +1,549 @@
+//! The merge queue and the push gate against a throwaway bare repository
+//! (design 12). Nothing here touches a worktree, and nothing pushes.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::fleet::*;
+use common::*;
+use fleet_proto::*;
+use fleet_server::config::QueueMode;
+use fleet_server::git::testrepo::{ident, Repo};
+use fleet_server::git::Ident;
+use std::path::Path;
+
+const MAIN: &str = "refs/heads/main";
+
+struct Rig {
+    f: Fleet,
+    repo: Repo,
+    base: Sha,
+}
+
+async fn rig(dir: &Path, mode: QueueMode) -> Rig {
+    let repo = Repo::new(dir);
+    let base = repo.commit(None, &[("README", b"base\n")], "base");
+    repo.set_ref(MAIN, &base);
+    repo.set_ref("refs/remotes/origin/main", &base);
+    let mut cfg = fleet_config(dir);
+    cfg.queue.mode = mode;
+    cfg.queue.git_dir = Some(repo.git.dir().to_path_buf());
+    cfg.queue.committer_name = "Queue Bot".into();
+    cfg.queue.committer_email = "queue@example.invalid".into();
+    cfg.queue.push_base_ref = Some("refs/remotes/origin/main".into());
+    let f = Fleet::start_with(dir, cfg, &["desktop", "mac", "pi1"], T0).await;
+    Rig { f, repo, base }
+}
+
+impl Rig {
+    fn main(&self) -> Sha {
+        self.repo.git.rev_parse(MAIN).unwrap().unwrap()
+    }
+
+    /// A lane branch with one commit on top of the base.
+    fn lane(&self, name: &str, files: &[(&str, &[u8])], msg: &str) -> Sha {
+        let sha = self.repo.commit(Some(&self.base), files, msg);
+        self.repo.set_ref(&format!("refs/heads/lane/{name}"), &sha);
+        sha
+    }
+
+    async fn add(&self, lane: &str, sha: &Sha, desc: &str) -> Reply {
+        let body = serde_json::json!({"lane": lane, "sha": sha, "desc": desc});
+        post(&self.f.core, "/api/v1/queue", &body.to_string()).await
+    }
+
+    async fn status(&self) -> QueueStatus {
+        get(&self.f.core, "/api/v1/queue").await.parse()
+    }
+
+    async fn entry(&self, lane: &str) -> QueueEntry {
+        self.status()
+            .await
+            .view
+            .entries
+            .into_iter()
+            .rev()
+            .find(|e| e.lane == lane)
+            .unwrap_or_else(|| panic!("no entry for {lane}"))
+    }
+
+    /// Turns the queue until nothing is waiting, testing or running.
+    async fn settle(&self) {
+        for _ in 0..60 {
+            self.f.core.mq_pump().await.unwrap();
+            let jobs: Vec<Job> = get(&self.f.core, "/api/v1/jobs?kind=queue-batch")
+                .await
+                .parse();
+            let mut ran = false;
+            for j in jobs {
+                if !matches!(j.state, JobState::Finished | JobState::Cancelled) {
+                    self.f.finished(&j.id).await;
+                    ran = true;
+                }
+            }
+            let st = self.status().await;
+            let busy = st
+                .view
+                .entries
+                .iter()
+                .any(|e| matches!(e.state, EntryState::Waiting | EntryState::Testing));
+            if !ran && !busy && st.view.train.is_none() {
+                return;
+            }
+        }
+        panic!("the queue never settled: {:?}", self.status().await);
+    }
+
+    fn log(&self, rev: &Sha, format: &str) -> String {
+        self.repo
+            .git
+            .run(&["log", "-1", &format!("--format={format}"), rev.as_str()])
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_passing_batch_fast_forwards_local_main() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "add x");
+    let y = r.lane("y", &[("y.txt", b"y\n")], "add y");
+    assert_eq!(
+        r.add("x", &x, "Merge lane x: adds x").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        r.add("y", &y, "Merge lane y: adds y").await.status,
+        StatusCode::OK
+    );
+    let st = r.status().await;
+    assert_eq!(st.mode, "live");
+    assert_eq!(st.view.entries.len(), 2);
+    r.settle().await;
+
+    let main = r.main();
+    assert_ne!(main, r.base, "main moved");
+    assert!(r.repo.git.is_ancestor(&x, &main).unwrap());
+    assert!(r.repo.git.is_ancestor(&y, &main).unwrap());
+    assert!(r.repo.git.is_ancestor(&r.base, &main).unwrap());
+    assert_eq!(r.entry("x").await.state, EntryState::Merged);
+    assert_eq!(r.entry("y").await.state, EntryState::Merged);
+
+    // One batch job tested the merged tip on both architectures.
+    let jobs: Vec<Job> = get(&r.f.core, "/api/v1/jobs?kind=queue-batch")
+        .await
+        .parse();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].spec.sha, main);
+    assert_eq!(jobs[0].verdict, Some(Verdict::Pass));
+    assert_eq!(jobs[0].requested_by, "queue");
+    let d: JobDetail = get(&r.f.core, &format!("/api/v1/jobs/{}", jobs[0].id))
+        .await
+        .parse();
+    assert_eq!(d.lanes, ["x", "y"]);
+    assert_eq!(d.legs.len(), 2);
+
+    // The merge commits: the configured identity, the given text, no trailers.
+    assert_eq!(
+        r.log(&main, "%cn <%ce>").trim(),
+        "Queue Bot <queue@example.invalid>"
+    );
+    assert_eq!(r.log(&main, "%B").trim(), "Merge lane y: adds y");
+    assert_eq!(r.log(&main, "%(trailers)").trim(), "");
+    assert_eq!(
+        r.log(&main, "%P").split_whitespace().count(),
+        2,
+        "a merge commit"
+    );
+
+    // No worktree, no index, and the lane branches were not touched.
+    assert!(!r.repo.git.dir().join("index").exists());
+    assert_eq!(r.repo.git.rev_parse("refs/heads/lane/x").unwrap(), Some(x));
+    assert_eq!(events_of(&r.f.core, "queue.fast-forward").await.len(), 1);
+    let hist: Vec<Event> = get(&r.f.core, "/api/v1/queue/history").await.parse();
+    assert!(hist.iter().any(|e| e.kind == "queue.fast-forward"));
+    assert!(hist.windows(2).all(|w| w[0].id < w[1].id));
+    // Main's keys are remembered for the artifact GC.
+    assert!(!r.f.core.db().main_keys(5).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failing_batch_is_bisected_and_the_culprit_gets_a_strike() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let good = r.lane("good", &[("good.txt", b"g\n")], "good work");
+    let bad = r.lane("bad", &[("bad.txt", b"b\n")], "breaks t2");
+    // Every tree that holds the bad lane fails t2.
+    let git = r.repo.git.clone();
+    let culprit = bad.clone();
+    r.f.set_hook(move |_, s, res| {
+        if s.kind == TaskKind::TestShard && git.is_ancestor(&culprit, &s.sha).unwrap_or(false) {
+            for c in res.commands.iter_mut().filter(|c| c.name == "t2") {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+        }
+        Do::Send
+    });
+    r.add("good", &good, "Merge lane good").await;
+    r.add("bad", &bad, "Merge lane bad").await;
+    r.settle().await;
+
+    let main = r.main();
+    assert!(
+        r.repo.git.is_ancestor(&good, &main).unwrap(),
+        "the good lane merged"
+    );
+    assert!(
+        !r.repo.git.is_ancestor(&bad, &main).unwrap(),
+        "the bad lane never reached main"
+    );
+    assert_eq!(r.entry("good").await.state, EntryState::Merged);
+    let e = r.entry("bad").await;
+    assert_eq!(e.state, EntryState::Removed, "{e:?}");
+    assert!(e.strikes >= 1, "{e:?}");
+    assert!(e.reason.is_some());
+    // The batch of two failed, then the halves were tested alone.
+    let jobs: Vec<Job> = get(&r.f.core, "/api/v1/jobs?kind=queue-batch")
+        .await
+        .parse();
+    assert!(jobs.len() >= 3, "batch + bisect: {}", jobs.len());
+    assert!(jobs.iter().any(|j| j.verdict == Some(Verdict::Fail)));
+    let hist: Vec<Event> = get(&r.f.core, "/api/v1/queue/history").await.parse();
+    assert!(hist
+        .iter()
+        .any(|e| e.kind.contains("strike") || e.detail.to_string().contains("strike")));
+}
+
+#[tokio::test]
+async fn shadow_mode_records_the_verdict_and_moves_no_ref() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Shadow).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "add x");
+    r.add("x", &x, "Merge lane x").await;
+    r.settle().await;
+    assert_eq!(r.main(), r.base, "shadow mode never moves main");
+    let ev = events_of(&r.f.core, "queue.shadow-verdict").await;
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].detail["from"], r.base.as_str());
+    assert_eq!(ev[0].detail["lanes"][0], "x");
+    assert!(events_of(&r.f.core, "queue.fast-forward").await.is_empty());
+    assert_eq!(r.entry("x").await.state, EntryState::Merged);
+    let st = r.status().await;
+    assert_eq!(st.mode, "shadow");
+    let shadow_main = st.main.clone().expect("the queue's own main");
+    assert_ne!(shadow_main, r.base);
+
+    // The next lane is tested on top of what would have merged.
+    let y = r.lane("y", &[("y.txt", b"y\n")], "add y");
+    r.add("y", &y, "Merge lane y").await;
+    r.settle().await;
+    assert_eq!(r.main(), r.base);
+    let ev = events_of(&r.f.core, "queue.shadow-verdict").await;
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[1].detail["from"], shadow_main.as_str());
+}
+
+#[tokio::test]
+async fn off_mode_keeps_entries_and_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Off).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "add x");
+    assert_eq!(r.add("x", &x, "Merge lane x").await.status, StatusCode::OK);
+    r.f.core.tick().await.unwrap();
+    r.f.core.mq_pump().await.unwrap();
+    assert_eq!(r.entry("x").await.state, EntryState::Waiting);
+    assert!(get(&r.f.core, "/api/v1/jobs")
+        .await
+        .parse::<Vec<Job>>()
+        .is_empty());
+    assert_eq!(r.main(), r.base);
+
+    // List edits work in every mode, and need a token.
+    let p = post(&r.f.core, "/api/v1/queue/pause", r#"{"reason":"lunch"}"#).await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.text);
+    let st: QueueStatus = p.parse();
+    assert!(st.view.paused);
+    assert!(st.pause_reason.unwrap_or_default().contains("lunch"));
+    assert!(
+        !post(&r.f.core, "/api/v1/queue/resume", "")
+            .await
+            .parse::<QueueStatus>()
+            .view
+            .paused
+    );
+    let b: QueueStatus = post(&r.f.core, "/api/v1/queue/batch-size", r#"{"k":7}"#)
+        .await
+        .parse();
+    assert_eq!(b.view.batch_size, 7);
+    assert_eq!(
+        post(&r.f.core, "/api/v1/queue/batch-size", r#"{"k":0}"#)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let d = call(&r.f.core, "DELETE", "/api/v1/queue/x", &[], "").await;
+    assert_eq!(d.status, StatusCode::UNAUTHORIZED);
+    let d = call(
+        &r.f.core,
+        "DELETE",
+        "/api/v1/queue/x",
+        &[("authorization", &bearer())],
+        "",
+    )
+    .await;
+    assert_eq!(d.status, StatusCode::OK, "{}", d.text);
+    assert_eq!(r.entry("x").await.state, EntryState::Removed);
+    let d = call(
+        &r.f.core,
+        "DELETE",
+        "/api/v1/queue/nope",
+        &[("authorization", &bearer())],
+        "",
+    )
+    .await;
+    assert_eq!(d.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        r.add("x", &Sha::new("abc"), "short sha").await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+/// Text the gate must catch, put together here so that this file itself
+/// holds neither the name nor an address.
+fn trailer() -> String {
+    format!(
+        "Co-Authored-By: {}{} <noreply@example.invalid>",
+        "Cl", "aude"
+    )
+}
+
+fn private_ip() -> String {
+    ["192", "168", "1", "20"].join(".")
+}
+
+#[tokio::test]
+async fn hygiene_removes_a_lane_with_forbidden_paths_or_attribution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let out = r.lane(
+        "ports",
+        &[("ports/zlib/out/lib.a", b"x\n")],
+        "build output by mistake",
+    );
+    let attributed = r.lane(
+        "attr",
+        &[("a.txt", b"a\n")],
+        &format!("change a\n\n{}\n", trailer()),
+    );
+    let fine = r.lane("fine", &[("f.txt", b"f\n")], "fine");
+    r.add("ports", &out, "Merge lane ports").await;
+    r.add("attr", &attributed, "Merge lane attr").await;
+    r.add("fine", &fine, "Merge lane fine").await;
+    // A description that would become an attributed merge message is refused.
+    let bad_desc = r.add("fine2", &fine, &trailer()).await;
+    assert_eq!(bad_desc.status, StatusCode::FORBIDDEN, "{}", bad_desc.text);
+    r.settle().await;
+
+    for lane in ["ports", "attr"] {
+        let e = r.entry(lane).await;
+        assert_eq!(e.state, EntryState::Removed, "{e:?}");
+    }
+    let reason = r.entry("ports").await.reason.unwrap_or_default();
+    let hist: Vec<Event> = get(&r.f.core, "/api/v1/queue/history").await.parse();
+    let all = format!(
+        "{reason} {}",
+        hist.iter()
+            .map(|e| e.detail.to_string())
+            .collect::<String>()
+    );
+    assert!(all.contains("ports/zlib/out/lib.a"), "{all}");
+    assert!(all.contains("forbidden attribution"), "{all}");
+    let main = r.main();
+    assert!(r.repo.git.is_ancestor(&fine, &main).unwrap());
+    assert!(!r.repo.git.is_ancestor(&out, &main).unwrap());
+    assert!(!r.repo.git.is_ancestor(&attributed, &main).unwrap());
+}
+
+#[tokio::test]
+async fn the_push_gate_catches_attribution_addresses_paths_and_rewinds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Off).await;
+    let check = |sha: &Sha| {
+        let core = r.f.core.clone();
+        let body = serde_json::json!({ "sha": sha }).to_string();
+        async move { post(&core, "/api/v1/queue/push-check", &body).await }
+    };
+    let failed = |rep: &PushCheckReport| -> Vec<String> {
+        rep.checks
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| c.name.clone())
+            .collect()
+    };
+
+    // A clean commit passes every check.
+    let clean = r
+        .repo
+        .commit(Some(&r.base), &[("src/a.rs", b"fn a() {}\n")], "add a");
+    let rep: PushCheckReport = check(&clean).await.parse();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.base, Some(r.base.clone()));
+    assert_eq!(rep.commits, 1);
+    let names: Vec<&str> = rep.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "attribution",
+            "paths",
+            "secrets",
+            "binaries",
+            "fsck",
+            "fast-forward"
+        ]
+    );
+
+    // A trailer.
+    let c1 = r.repo.commit(
+        Some(&clean),
+        &[("b.txt", b"b\n")],
+        &format!("add b\n\n{}\n", trailer()),
+    );
+    let rep: PushCheckReport = check(&c1).await.parse();
+    assert!(!rep.ok);
+    assert_eq!(failed(&rep), ["attribution"]);
+    assert!(
+        rep.checks[0].detail[0].contains("message"),
+        "{:?}",
+        rep.checks[0].detail
+    );
+    // It stays caught when a later commit sits on top of it.
+    let c1b = r.repo.commit(Some(&c1), &[("c.txt", b"c\n")], "add c");
+    assert_eq!(failed(&check(&c1b).await.parse()), ["attribution"]);
+    // An author.
+    let who = Ident {
+        name: format!("{}{} Code", "Cl", "aude"),
+        ..ident()
+    };
+    let c2 = r
+        .repo
+        .commit_as(Some(&clean), &[("d.txt", b"d\n")], "add d", &who);
+    let rep: PushCheckReport = check(&c2).await.parse();
+    assert_eq!(failed(&rep), ["attribution"]);
+    assert!(rep.checks[0].detail.iter().any(|d| d.contains("author")));
+
+    // A private address in an added line; the report names the pattern only.
+    let text = format!("server = \"{}\"\n", private_ip());
+    let c3 = r.repo.commit(
+        Some(&clean),
+        &[("conf/net.toml", text.as_bytes())],
+        "add net config",
+    );
+    let resp = check(&c3).await;
+    let rep: PushCheckReport = resp.parse();
+    assert_eq!(failed(&rep), ["secrets"]);
+    assert!(
+        rep.checks[2].detail[0].contains("private-ip")
+            && rep.checks[2].detail[0].contains("conf/net.toml")
+    );
+    assert!(
+        !resp.text.contains(&private_ip()),
+        "the finding itself is not echoed"
+    );
+    // Removing the line later does not take it out of the history.
+    let c3b = r.repo.commit(
+        Some(&c3),
+        &[("conf/net.toml", b"server = \"\"\n")],
+        "drop the address",
+    );
+    assert_eq!(failed(&check(&c3b).await.parse()), ["secrets"]);
+    // Key material.
+    let pem = format!("-----BEGIN {} KEY-----\nAAAA\n", "PRIVATE");
+    let c4 = r
+        .repo
+        .commit(Some(&clean), &[("id.pem", pem.as_bytes())], "add key");
+    assert_eq!(failed(&check(&c4).await.parse()), ["secrets"]);
+
+    // Forbidden paths and binary files.
+    let c5 = r.repo.commit(
+        Some(&clean),
+        &[
+            ("graphify-out/graph.json", b"{}\n"),
+            (".graphifyignore", b"x\n"),
+        ],
+        "tool output",
+    );
+    assert_eq!(failed(&check(&c5).await.parse()), ["paths"]);
+    let c6 = r.repo.commit(
+        Some(&clean),
+        &[("blob.bin", &[0u8, 159, 146, 150, 0, 1, 2][..])],
+        "a binary",
+    );
+    assert_eq!(failed(&check(&c6).await.parse()), ["binaries"]);
+
+    // push-done needs a passing check of that very sha.
+    let done = |sha: &Sha| {
+        let core = r.f.core.clone();
+        let body = serde_json::json!({ "sha": sha }).to_string();
+        async move { post(&core, "/api/v1/queue/push-done", &body).await }
+    };
+    assert_eq!(done(&c1).await.status, StatusCode::FORBIDDEN);
+    assert!(check(&clean).await.parse::<PushCheckReport>().ok);
+    let d = done(&clean).await;
+    assert_eq!(d.status, StatusCode::OK, "{}", d.text);
+    assert_eq!(d.parse::<PushDone>().previous, None);
+    assert_eq!(r.status().await.last_push, Some(clean.clone()));
+
+    // From now on the range starts at the recorded push, and only a
+    // fast-forward of it passes.
+    let next = r.repo.commit(Some(&clean), &[("e.txt", b"e\n")], "add e");
+    let rep: PushCheckReport = check(&next).await.parse();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.base, Some(clean.clone()));
+    let sideways = r.repo.commit(
+        Some(&r.base),
+        &[("s.txt", b"s\n")],
+        "not on top of the push",
+    );
+    assert_eq!(failed(&check(&sideways).await.parse()), ["fast-forward"]);
+
+    // Unknown and short shas.
+    assert_eq!(
+        check(&Sha::new("abc")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(check(&Sha::new(SHA_B)).await.status, StatusCode::NOT_FOUND);
+    // The gate looked; it moved nothing.
+    assert_eq!(r.main(), r.base);
+    assert_eq!(events_of(&r.f.core, "queue.push-done").await.len(), 1);
+}
+
+#[tokio::test]
+async fn compare_against_main_runs_the_bad_commands_at_local_main() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Off).await;
+    r.f.set_hook(|_, s, res| {
+        if s.kind == TaskKind::TestShard && s.sha.as_str() == SHA_A {
+            for c in res.commands.iter_mut().filter(|c| c.name == "t1") {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+        }
+        Do::Send
+    });
+    let job = r.f.lane_run(SHA_A, &["x86_64"]).await;
+    assert_eq!(r.f.finished(&job.id).await.verdict, Some(Verdict::Fail));
+    let resp = post(
+        &r.f.core,
+        &format!("/api/v1/jobs/{}/compare", job.id),
+        r#"{"against":"main"}"#,
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+    let cmp: Job = resp.parse();
+    assert_eq!(cmp.spec.sha, r.base, "main was resolved in the git dir");
+    assert_eq!(r.f.finished(&cmp.id).await.verdict, Some(Verdict::Pass));
+    let res = r.f.result(&cmp.id).await;
+    assert_eq!(res.ledger.planned, 1);
+    assert_eq!(res.commands[0].command, "t1");
+}

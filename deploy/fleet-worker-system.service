@@ -1,0 +1,30 @@
+# FleetCI worker: systemd SYSTEM unit (pi1, where no user session exists).
+#
+# Install (by hand, as root):
+#   cp fleet-worker-system.service /etc/systemd/system/fleet-worker.service
+#   systemctl daemon-reload
+#   systemctl enable --now fleet-worker.service
+#
+# Replace FARMUSER and /path/to/... first. The worker runs as an ordinary
+# user, never as root.
+
+[Unit]
+Description=FleetCI worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=FARMUSER
+Group=FARMUSER
+ExecStart=/path/to/bin/fleet-worker --config /path/to/config/leandros-fleet/worker.toml
+Restart=always
+RestartSec=5
+# See fleet-worker.service: the worker alone decides what to kill.
+KillMode=process
+TimeoutStopSec=30
+Environment=RUST_LOG=info
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,2 @@
+{% for e in events %}<tr{% if e.alert %} class="alert"{% endif %}><td class="num dim">{{ e.id }}</td><td class="when" title="{{ e.age }}">{{ e.when }}</td><td class="mono">{{ e.kind }}</td><td>{{ e.machine }}</td><td>{{ e.actor }}</td><td class="detail mono">{{ e.detail }}</td></tr>
+{% endfor %}

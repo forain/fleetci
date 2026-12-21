@@ -1,0 +1,899 @@
+//! The scheduling pass (design 7.2): builds the scheduler's snapshot from
+//! the engine and the hub, runs `fleet_sched::plan`, and carries out what it
+//! decides: offers under a lease, lease renewals and expiry, soak
+//! preemption, exclusive leases, and the builds and fetches a placement
+//! needs (policy 4.3).
+//!
+//! A test shard needs its host's own build, so a shard the scheduler places
+//! on a host without the image is *bound* to that host while a `Build` (or,
+//! on a Pi, a `FetchArtifact`) runs there. Bound shards are looked at again
+//! in a second pass each tick and move to another host when that gives an
+//! earlier estimated finish (7.2.5).
+
+use super::types::TaskRow;
+use super::{builder_tag, Engine, LEASE_S, REFUSAL_BACKOFF_S};
+use crate::hub::Core;
+use anyhow::Result;
+use fleet_proto::{
+    Accel, JobId, MachineId, MachineState, ServerMsg, TaskId, TaskKind, TaskOutcome, TaskState, Ts,
+    Verdict,
+};
+use fleet_sched::{
+    command_timeout_s, ActiveTask, Decision, Estimator, HeldLease, HostState, ImageSource,
+    LocalArtifact, QueuedTask, SchedState, SpeedClass,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+impl Core {
+    /// One scheduling pass. Runs on every relevant event and from the tick.
+    pub async fn schedule(&self) -> Result<()> {
+        let mut eng = self.engine.lock().await;
+        self.schedule_locked(&mut eng).await
+    }
+
+    pub(crate) async fn schedule_locked(&self, eng: &mut Engine) -> Result<()> {
+        let now = self.clock.now();
+        self.lease_upkeep(eng, now).await?;
+        if !eng.has_work() {
+            eng.idle.clear();
+            eng.waiting.clear();
+            return Ok(());
+        }
+        // A placement can create a build, and a build wants placing too.
+        for _ in 0..4 {
+            self.refresh(eng, now).await?;
+            let before = eng.task_job.len();
+            let state = self.sched_state(eng, now, false).await?;
+            let plan = fleet_sched::plan(&state);
+            for d in &plan.decisions {
+                self.apply(eng, &state, d, now).await?;
+            }
+            let idle = plan.idle_while_work_waits.clone();
+            if idle != eng.idle && !idle.is_empty() {
+                self.emit_full(
+                    "sched.idle-while-work-waits",
+                    None,
+                    None,
+                    None,
+                    "scheduler",
+                    json!({"machines": idle}),
+                )
+                .await?;
+            }
+            eng.idle = idle;
+            eng.waiting = plan
+                .waiting
+                .into_iter()
+                .map(|w| (w.task.clone(), w))
+                .collect();
+            if eng.task_job.len() == before {
+                break;
+            }
+        }
+        // Second pass: shards bound to a host that still builds or fetches.
+        if eng.all_tasks().any(is_bound) {
+            let state = self.sched_state(eng, now, true).await?;
+            let plan = fleet_sched::plan(&state);
+            for d in &plan.decisions {
+                if let Decision::Place {
+                    task,
+                    machine,
+                    accel,
+                    image,
+                    est_finish_s,
+                    ..
+                } = d
+                {
+                    self.consider_move(
+                        eng,
+                        &state,
+                        task,
+                        machine,
+                        *accel,
+                        *image,
+                        *est_finish_s,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        }
+        self.drop_orphans(eng, now).await?;
+        self.bump();
+        Ok(())
+    }
+
+    /// Unblocks tasks whose dependencies are done and drops bindings to
+    /// tasks that are gone.
+    async fn refresh(&self, eng: &mut Engine, now: Ts) -> Result<()> {
+        enum Act {
+            Ready(TaskId),
+            Dead(TaskId),
+            Unbind(TaskId),
+            Unpin(TaskId),
+        }
+        // Machines nothing can be sent to now: work that only waits to be
+        // sent there is let go, so it can be placed elsewhere.
+        let gone: Vec<MachineId> = self
+            .machine_states()
+            .await
+            .into_iter()
+            .filter(|(v, connected)| {
+                !connected
+                    || matches!(
+                        v.state,
+                        MachineState::Offline | MachineState::Away | MachineState::Quarantined
+                    )
+            })
+            .map(|(v, _)| v.id)
+            .collect();
+        let mut acts = Vec::new();
+        for t in eng.all_tasks() {
+            if t.state == TaskState::Queued
+                && t.spec.kind == TaskKind::Build
+                && t.spec.upload
+                && t.spec
+                    .requirements
+                    .pin
+                    .as_ref()
+                    .is_some_and(|m| gone.contains(m))
+            {
+                acts.push(Act::Unpin(t.id().clone()));
+            }
+            if t.state == TaskState::Blocked {
+                let mut ready = true;
+                let mut dead = false;
+                for d in &t.spec.depends_on {
+                    match eng.task(d) {
+                        Some(dep) if dep.is_open() => ready = false,
+                        Some(dep)
+                            if dep.state == TaskState::Done
+                                && dep.result.as_ref().is_some_and(|r| {
+                                    r.outcome == TaskOutcome::Completed && r.rc == Some(0)
+                                }) => {}
+                        _ => dead = true,
+                    }
+                }
+                if dead {
+                    acts.push(Act::Dead(t.id().clone()));
+                } else if ready {
+                    acts.push(Act::Ready(t.id().clone()));
+                }
+            } else if is_bound(t) {
+                let alive = t
+                    .meta
+                    .wait_for
+                    .as_ref()
+                    .and_then(|w| eng.task(w))
+                    .is_some_and(|w| w.is_open());
+                let host_gone = t.meta.bound.as_ref().is_some_and(|m| gone.contains(m))
+                    && t.meta
+                        .wait_for
+                        .as_ref()
+                        .and_then(|w| eng.task(w))
+                        .is_some_and(|w| !w.is_active());
+                if !alive || host_gone {
+                    acts.push(Act::Unbind(t.id().clone()));
+                }
+            }
+        }
+        for a in acts {
+            match a {
+                Act::Ready(id) => {
+                    if let Some(t) = eng.task_mut(&id) {
+                        t.state = TaskState::Queued;
+                    }
+                    self.save_t(eng, &id).await?;
+                }
+                Act::Dead(id) => {
+                    self.cancel_task(eng, &id, "a task it depends on did not succeed", now)
+                        .await?;
+                }
+                Act::Unpin(id) => {
+                    if let Some(t) = eng.task_mut(&id) {
+                        t.spec.requirements.pin = None;
+                    }
+                    self.save_t(eng, &id).await?;
+                }
+                Act::Unbind(id) => {
+                    if let Some(t) = eng.task_mut(&id) {
+                        t.meta.bound = None;
+                        t.meta.wait_for = None;
+                        t.spec.depends_on.clear();
+                    }
+                    self.save_t(eng, &id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Renews the leases of running tasks on machines that are heard from,
+    /// and the exclusive leases of tasks that still need them.
+    async fn lease_upkeep(&self, eng: &mut Engine, now: Ts) -> Result<()> {
+        let states = self.machine_states().await;
+        let heard: Vec<&MachineId> = states
+            .iter()
+            .filter(|(v, connected)| {
+                *connected && !matches!(v.state, MachineState::Offline | MachineState::Away)
+            })
+            .map(|(v, _)| &v.id)
+            .collect();
+        let mut renew: BTreeMap<MachineId, Vec<TaskId>> = BTreeMap::new();
+        for t in eng.all_tasks() {
+            if t.state != TaskState::Running {
+                continue;
+            }
+            let Some(m) = &t.machine else { continue };
+            if heard.contains(&m) && t.lease_expires.is_none_or(|e| e - now < LEASE_S - 20) {
+                renew.entry(m.clone()).or_default().push(t.id().clone());
+            }
+        }
+        for (machine, tasks) in renew {
+            for id in &tasks {
+                if let Some(t) = eng.task_mut(id) {
+                    t.lease_expires = Some(now + LEASE_S);
+                }
+                self.save_t(eng, id).await?;
+            }
+            self.send_to(
+                &machine,
+                ServerMsg::Renew {
+                    tasks,
+                    lease_expires: now + LEASE_S,
+                },
+            )
+            .await;
+        }
+        for l in self.db.leases().await? {
+            let open = eng.task(&l.holder).is_some_and(|t| t.is_open());
+            if open {
+                if l.expires - now < LEASE_S - 20 {
+                    let mut l = l.clone();
+                    l.expires = now + LEASE_S;
+                    self.db.save_lease(&l).await?;
+                }
+            } else {
+                // The holder ended (or its job did): the lease ends with it.
+                self.db.drop_lease(&l.resource).await?;
+                self.emit_full(
+                    "lease.released",
+                    Some(&l.machine),
+                    None,
+                    Some(&l.holder),
+                    "scheduler",
+                    json!({"kind": l.kind}),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The scheduler's snapshot. `bound` selects which queued tasks are in
+    /// it: the shards bound to a host (second pass) or everything else.
+    pub(crate) async fn sched_state(
+        &self,
+        eng: &Engine,
+        now: Ts,
+        bound: bool,
+    ) -> Result<SchedState> {
+        let leases = self.db.leases().await?;
+        let mut hosts = Vec::new();
+        for (mut view, connected) in self.machine_states().await {
+            let Some(mc) = self.cfg.machine(&view.id) else {
+                continue;
+            };
+            if !connected && view.state == MachineState::Online {
+                // Disconnected but not silent for 90 s yet: nothing can be
+                // offered to it right now.
+                view.state = MachineState::Offline;
+            }
+            // Snapshot age is judged by when the server received it, not by
+            // the worker's clock.
+            if let (Some(s), Some(seen)) = (view.snapshot.as_mut(), view.last_seen) {
+                s.ts = seen;
+            }
+            let mut active = Vec::new();
+            for j in eng.jobs.values() {
+                for t in j.tasks.values() {
+                    if t.is_active() && t.machine.as_ref() == Some(&view.id) {
+                        active.push(ActiveTask {
+                            spec: t.spec.clone(),
+                            state: t.state,
+                            class: j.job.spec.kind.priority_class(),
+                            started: t.started,
+                            lease_expires: t.lease_expires,
+                        });
+                    }
+                }
+            }
+            hosts.push(HostState {
+                class: mc.host_class(),
+                active,
+                leases: leases
+                    .iter()
+                    .filter(|l| l.machine == view.id)
+                    .map(|l| HeldLease {
+                        kind: l.kind,
+                        holder: l.holder.clone(),
+                        expires: l.expires,
+                    })
+                    .collect(),
+                local_artifacts: eng
+                    .host_arts
+                    .iter()
+                    .filter(|(m, _)| m == &view.id)
+                    .map(|(_, a)| LocalArtifact {
+                        key: a.key.clone(),
+                        arch: a.arch,
+                        board: a.board.clone(),
+                    })
+                    .collect(),
+                transfer_s: mc.transfer_s,
+                view,
+            });
+        }
+        let mut queued = Vec::new();
+        for j in eng.jobs.values() {
+            for t in j.tasks.values() {
+                if t.state != TaskState::Queued || is_bound(t) != bound {
+                    continue;
+                }
+                let mut excluded = t.meta.excluded.clone();
+                for (m, until) in &t.meta.refused {
+                    if *until > now && !excluded.contains(m) {
+                        excluded.push(m.clone());
+                    }
+                }
+                if t.spec.kind == TaskKind::Plan {
+                    // The plan runs on a host with the source mirror: a builder.
+                    let tag = builder_tag(t.spec.requirements.arch);
+                    for m in &self.cfg.machines {
+                        if !m.tags.contains(&tag) && !excluded.contains(&m.name) {
+                            excluded.push(m.name.clone());
+                        }
+                    }
+                }
+                queued.push(QueuedTask {
+                    spec: t.spec.clone(),
+                    class: j.job.spec.kind.priority_class(),
+                    priority: j.job.spec.priority,
+                    created: j.job.created,
+                    excluded_hosts: excluded,
+                    avoid_hosts: t.meta.avoid.clone(),
+                });
+            }
+        }
+        Ok(SchedState {
+            now,
+            hosts,
+            queued,
+            history: eng.history.clone(),
+            speeds: eng.speeds.clone(),
+            skips: eng.skips.clone(),
+            config: self.cfg.admission.clone(),
+        })
+    }
+
+    async fn apply(
+        &self,
+        eng: &mut Engine,
+        state: &SchedState,
+        d: &Decision,
+        now: Ts,
+    ) -> Result<()> {
+        match d {
+            Decision::Reclaim {
+                task,
+                machine,
+                reason,
+            } => self.reclaim(eng, task, machine, *reason, now).await,
+            Decision::Place {
+                task,
+                machine,
+                accel,
+                image,
+                ..
+            } => {
+                self.place(eng, state, task, machine, *accel, *image, now)
+                    .await
+            }
+            Decision::Preempt {
+                task,
+                machine,
+                for_task,
+            } => {
+                let Some(t) = eng.task_mut(task) else {
+                    return Ok(());
+                };
+                if t.meta.preempted || !t.is_active() {
+                    return Ok(());
+                }
+                t.meta.preempted = true;
+                let job = t.spec.job.clone();
+                self.save_t(eng, task).await?;
+                self.send_to(
+                    machine,
+                    ServerMsg::Cancel {
+                        task: task.clone(),
+                        reason: format!("preempted for {for_task}"),
+                    },
+                )
+                .await;
+                self.emit_full(
+                    "task.preempted",
+                    Some(machine),
+                    Some(&job),
+                    Some(task),
+                    "scheduler",
+                    json!({"for": for_task}),
+                )
+                .await?;
+                Ok(())
+            }
+            Decision::Lease {
+                task,
+                machine,
+                kind,
+            } => self.hold_lease(machine, *kind, task, now + LEASE_S).await,
+            Decision::Error { task, error } => {
+                let Some(job) = eng.task(task).map(|t| t.spec.job.clone()) else {
+                    return Ok(());
+                };
+                self.emit_full(
+                    "sched.error",
+                    None,
+                    Some(&job),
+                    Some(task),
+                    "scheduler",
+                    json!({"error": error}),
+                )
+                .await?;
+                self.finish_job(
+                    eng,
+                    &job,
+                    Verdict::InfraError,
+                    Some(format!("scheduler error: {error}")),
+                    "scheduler",
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn place(
+        &self,
+        eng: &mut Engine,
+        state: &SchedState,
+        task: &TaskId,
+        machine: &MachineId,
+        accel: Option<Accel>,
+        image: ImageSource,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(t) = eng.task(task) else {
+            return Ok(());
+        };
+        if t.state != TaskState::Queued {
+            return Ok(());
+        }
+        match (t.spec.kind, image) {
+            (TaskKind::TestShard, ImageSource::BuildHere) => {
+                let prep = self.ensure_build(eng, task, machine, now).await?;
+                self.bind(eng, task, machine, prep).await
+            }
+            (TaskKind::TestShard, ImageSource::Transfer) => {
+                // Only a host that receives images ever gets here (policy
+                // 4.3): the scheduler names `Transfer` for no other host.
+                let receives = state
+                    .host(machine)
+                    .is_some_and(|h| h.view.policy.receives_images);
+                if !receives {
+                    let job = t.spec.job.clone();
+                    self.finish_job(
+                        eng,
+                        &job,
+                        Verdict::InfraError,
+                        Some(format!(
+                            "scheduler error: image transfer to {machine}, which does not receive images"
+                        )),
+                        "scheduler",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let prep = self.ensure_fetch(eng, state, task, machine, now).await?;
+                self.bind(eng, task, machine, prep).await
+            }
+            _ => self.offer(eng, state, task, machine, accel, now).await,
+        }
+    }
+
+    async fn bind(
+        &self,
+        eng: &mut Engine,
+        task: &TaskId,
+        machine: &MachineId,
+        prep: TaskId,
+    ) -> Result<()> {
+        let Some(t) = eng.task_mut(task) else {
+            return Ok(());
+        };
+        t.meta.bound = Some(machine.clone());
+        t.meta.wait_for = Some(prep.clone());
+        t.spec.depends_on = vec![prep.clone()];
+        let job = t.spec.job.clone();
+        self.save_t(eng, task).await?;
+        self.emit_full(
+            "task.bound",
+            Some(machine),
+            Some(&job),
+            Some(task),
+            "scheduler",
+            json!({"waits_for": prep}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Leases a queued task to a machine and sends the offer.
+    async fn offer(
+        &self,
+        eng: &mut Engine,
+        state: &SchedState,
+        task: &TaskId,
+        machine: &MachineId,
+        accel: Option<Accel>,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(host) = state.host(machine) else {
+            return Ok(());
+        };
+        let Some(t) = eng.task(task) else {
+            return Ok(());
+        };
+        let mut timeouts = BTreeMap::new();
+        let mut total = None;
+        if t.spec.kind == TaskKind::TestShard {
+            // Timeouts for the host the shard really runs on (7.4): a slow
+            // host gets the time it needs, and never more than the cap.
+            let cfg = &self.cfg.admission;
+            let est = Estimator::new(&eng.history, &eng.speeds, cfg);
+            let speed = SpeedClass::of(&t.spec, accel);
+            let mut sum = 0u64;
+            for c in &t.spec.commands {
+                let e = est
+                    .command(&c.name, machine, &host.class, accel, speed)
+                    .seconds;
+                let limit = command_timeout_s(e, self.cfg.tasks.suite_timeout_s, cfg);
+                sum = sum.saturating_add(limit);
+                timeouts.insert(c.name.clone(), limit);
+            }
+            total = Some(
+                sum.saturating_add(cfg.timeout_slack_s as u64)
+                    .min(self.cfg.tasks.shard_timeout_max_s)
+                    .max(1),
+            );
+        }
+        let t = eng.task_mut(task).expect("checked above");
+        if let Some(total) = total {
+            t.spec.command_timeouts = timeouts;
+            t.spec.timeout_s = total;
+        }
+        t.state = TaskState::Leased;
+        t.machine = Some(machine.clone());
+        t.lease_expires = Some(now + LEASE_S);
+        let spec = t.spec.clone();
+        let job = spec.job.clone();
+        self.save_t(eng, task).await?;
+        let sent = self
+            .send_to(
+                machine,
+                ServerMsg::Offer {
+                    task: Box::new(spec.clone()),
+                    lease_expires: now + LEASE_S,
+                },
+            )
+            .await;
+        if !sent {
+            let t = eng.task_mut(task).expect("checked above");
+            t.state = TaskState::Queued;
+            t.machine = None;
+            t.lease_expires = None;
+            t.meta
+                .refused
+                .push((machine.clone(), now + REFUSAL_BACKOFF_S));
+            return self.save_t(eng, task).await;
+        }
+        self.emit_full(
+            "task.placed",
+            Some(machine),
+            Some(&job),
+            Some(task),
+            "scheduler",
+            json!({"kind": spec.kind, "leg": eng.task(task).map(|t| t.meta.leg.clone()),
+                   "accel": accel, "commands": spec.commands.len(), "attempt": spec.attempt}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The build of the shard's key on `machine`: one per (host, key) across
+    /// all jobs (design 7.5).
+    async fn ensure_build(
+        &self,
+        eng: &mut Engine,
+        shard: &TaskId,
+        machine: &MachineId,
+        now: Ts,
+    ) -> Result<TaskId> {
+        let s = eng.task(shard).expect("the caller checked").clone();
+        let arch = s.spec.requirements.arch;
+        let found = eng.all_tasks().find(|b| {
+            b.is_open()
+                && b.spec.kind == TaskKind::Build
+                && b.spec.key == s.spec.key
+                && b.spec.requirements.arch == arch
+                && b.spec.board.is_none()
+                && (b.spec.requirements.pin.as_ref() == Some(machine)
+                    || (b.is_active() && b.machine.as_ref() == Some(machine)))
+        });
+        if let Some(b) = found {
+            return Ok(b.id().clone());
+        }
+        let job = eng
+            .jobs
+            .get_mut(&s.spec.job)
+            .expect("the shard's job is open");
+        let mut b = self.new_task(job, TaskKind::Build, &s.meta.leg, now);
+        b.spec.key = s.spec.key.clone();
+        b.spec.requirements.pin = Some(machine.clone());
+        self.add_task(eng, b).await
+    }
+
+    /// The fetch of the shard's key onto a Pi, and the uploading build it
+    /// needs when the store does not hold the artifact yet.
+    async fn ensure_fetch(
+        &self,
+        eng: &mut Engine,
+        state: &SchedState,
+        shard: &TaskId,
+        machine: &MachineId,
+        now: Ts,
+    ) -> Result<TaskId> {
+        let s = eng.task(shard).expect("the caller checked").clone();
+        let arch = s.spec.requirements.arch;
+        let same = |t: &TaskRow| {
+            t.is_open()
+                && t.spec.key == s.spec.key
+                && t.spec.requirements.arch == arch
+                && t.spec.board.is_none()
+        };
+        if let Some(f) = eng.all_tasks().find(|f| {
+            same(f)
+                && f.spec.kind == TaskKind::FetchArtifact
+                && f.spec.requirements.pin.as_ref() == Some(machine)
+        }) {
+            return Ok(f.id().clone());
+        }
+        let key = s.spec.key.clone().expect("a shard has a key");
+        let in_store = self
+            .db
+            .artifacts(Some(key.as_str()), Some(arch.as_str()))
+            .await?
+            .iter()
+            .any(|a| {
+                a.view.key == key
+                    && a.view.board.is_none()
+                    && a.record.is_some()
+                    && a.view.gc_state != "evicted"
+            });
+        let mut dep = None;
+        if !in_store {
+            let uploading = eng
+                .all_tasks()
+                .find(|b| same(b) && b.spec.kind == TaskKind::Build && b.spec.upload)
+                .map(|b| b.id().clone());
+            let waiting_build = eng
+                .all_tasks()
+                .find(|b| same(b) && b.spec.kind == TaskKind::Build && !b.is_active())
+                .map(|b| b.id().clone());
+            dep = Some(match (uploading, waiting_build) {
+                (Some(id), _) => id,
+                (None, Some(id)) => {
+                    // Not offered yet: the same build can upload as well.
+                    if let Some(b) = eng.task_mut(&id) {
+                        b.spec.upload = true;
+                    }
+                    self.save_t(eng, &id).await?;
+                    id
+                }
+                (None, None) => {
+                    // Prefer a builder that has or is making the key.
+                    let builder = |m: &MachineId| {
+                        self.cfg
+                            .machine(m)
+                            .is_some_and(|c| c.tags.contains(&builder_tag(arch)))
+                    };
+                    let pin = eng
+                        .host_arts
+                        .iter()
+                        .find(|(m, a)| {
+                            a.key == key
+                                && a.arch == arch
+                                && a.board.is_none()
+                                && builder(m)
+                                && state
+                                    .host(m)
+                                    .is_some_and(|h| h.view.state == MachineState::Online)
+                        })
+                        .map(|(m, _)| m.clone())
+                        .or_else(|| {
+                            eng.all_tasks()
+                                .find(|b| {
+                                    same(b) && b.spec.kind == TaskKind::Build && b.is_active()
+                                })
+                                .and_then(|b| b.machine.clone())
+                        });
+                    let job = eng
+                        .jobs
+                        .get_mut(&s.spec.job)
+                        .expect("the shard's job is open");
+                    let mut b = self.new_task(job, TaskKind::Build, &s.meta.leg, now);
+                    b.spec.key = Some(key.clone());
+                    b.spec.upload = true;
+                    b.spec.requirements.pin = pin;
+                    self.add_task(eng, b).await?
+                }
+            });
+        }
+        let job = eng
+            .jobs
+            .get_mut(&s.spec.job)
+            .expect("the shard's job is open");
+        let mut f = self.new_task(job, TaskKind::FetchArtifact, &s.meta.leg, now);
+        f.spec.key = Some(key);
+        f.spec.requirements.pin = Some(machine.clone());
+        if let Some(dep) = dep {
+            f.spec.depends_on = vec![dep];
+            f.state = TaskState::Blocked;
+        }
+        self.add_task(eng, f).await
+    }
+
+    /// A bound shard could start (or prepare) on another host: move it when
+    /// that ends clearly earlier than waiting where it is.
+    #[allow(clippy::too_many_arguments)]
+    async fn consider_move(
+        &self,
+        eng: &mut Engine,
+        state: &SchedState,
+        task: &TaskId,
+        to: &MachineId,
+        accel: Option<Accel>,
+        image: ImageSource,
+        est_finish_s: f64,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(t) = eng.task(task) else {
+            return Ok(());
+        };
+        let (Some(from), Some(wait_for)) = (t.meta.bound.clone(), t.meta.wait_for.clone()) else {
+            return Ok(());
+        };
+        if &from == to || t.state != TaskState::Queued {
+            return Ok(());
+        }
+        let cfg = &self.cfg.admission;
+        let est = Estimator::new(&eng.history, &eng.speeds, cfg);
+        let Some(host) = state.host(&from) else {
+            return Ok(());
+        };
+        let run_s = est
+            .task(
+                &t.spec,
+                &from,
+                &host.class,
+                host.accel_for(&t.spec.requirements),
+            )
+            .seconds;
+        let mut wait_s = 0.0;
+        let mut cur = eng.task(&wait_for);
+        // The task waited for, and the build a blocked fetch waits for.
+        for _ in 0..2 {
+            let Some(w) = cur else { break };
+            let wm = w.machine.clone().unwrap_or_else(|| from.clone());
+            let class = state.host(&wm).map_or(&host.class, |h| &h.class);
+            let full = est.task(&w.spec, &wm, class, None).seconds;
+            wait_s += match (w.state, w.started) {
+                (TaskState::Running, Some(s)) => (full - (now - s) as f64).max(cfg.min_remaining_s),
+                _ => full,
+            };
+            cur = if w.state == TaskState::Blocked {
+                w.spec.depends_on.first().and_then(|d| eng.task(d))
+            } else {
+                None
+            };
+        }
+        let here = wait_s + run_s;
+        let margin = (here * 0.1).max(30.0);
+        if est_finish_s + margin >= here {
+            return Ok(());
+        }
+        let job = t.spec.job.clone();
+        if let Some(t) = eng.task_mut(task) {
+            t.meta.bound = None;
+            t.meta.wait_for = None;
+            t.spec.depends_on.clear();
+        }
+        self.save_t(eng, task).await?;
+        self.emit_full(
+            "task.moved",
+            Some(to),
+            Some(&job),
+            Some(task),
+            "scheduler",
+            json!({"from": from, "to": to, "est_finish_here_s": here, "est_finish_there_s": est_finish_s}),
+        )
+        .await?;
+        self.place(eng, state, task, to, accel, image, now).await
+    }
+
+    /// Cancels builds and fetches nobody waits for any more, as long as
+    /// they have not been offered.
+    async fn drop_orphans(&self, eng: &mut Engine, now: Ts) -> Result<()> {
+        let mut orphans: Vec<TaskId> = Vec::new();
+        for j in eng.jobs.values() {
+            for t in j.tasks.values() {
+                if !matches!(t.spec.kind, TaskKind::Build | TaskKind::FetchArtifact)
+                    || !matches!(t.state, TaskState::Queued | TaskState::Blocked)
+                {
+                    continue;
+                }
+                if j.legs
+                    .values()
+                    .any(|l| l.build_task.as_ref() == Some(t.id()))
+                {
+                    continue;
+                }
+                let needed = eng.all_tasks().any(|o| {
+                    o.is_open()
+                        && (o.meta.wait_for.as_ref() == Some(t.id())
+                            || (o.spec.kind == TaskKind::FetchArtifact
+                                && o.spec.depends_on.contains(t.id())))
+                });
+                if !needed {
+                    orphans.push(t.id().clone());
+                }
+            }
+        }
+        for id in orphans {
+            self.cancel_task(eng, &id, "nothing waits for it any more", now)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Jobs that reference a key: their artifacts are pinned in the store.
+    pub(crate) async fn keys_in_use(&self) -> Vec<(JobId, fleet_proto::BuildKey)> {
+        let eng = self.engine.lock().await;
+        eng.jobs
+            .values()
+            .flat_map(|j| {
+                j.legs
+                    .values()
+                    .filter_map(|l| l.key.clone())
+                    .map(|k| (j.job.id.clone(), k))
+            })
+            .collect()
+    }
+}
+
+/// A shard that waits for a build or fetch on the host it is bound to.
+fn is_bound(t: &TaskRow) -> bool {
+    t.state == TaskState::Queued && t.meta.wait_for.is_some()
+}

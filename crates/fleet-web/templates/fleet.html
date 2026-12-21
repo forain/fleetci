@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Fleet · FleetCI{% endblock %}
+{% block main %}
+<div id="live">{{ body|safe }}</div>
+{% endblock %}
+{% block script %}
+<script>
+(function () {
+  var live = document.getElementById("live"), conn = document.getElementById("conn");
+  var es = new EventSource("{{ stream_path }}");
+  es.onmessage = function (e) { live.innerHTML = e.data; conn.textContent = "live"; conn.className = "pill ok"; };
+  es.onerror = function () { conn.textContent = "reconnecting"; conn.className = "pill warn"; };
+})();
+</script>
+{% endblock %}

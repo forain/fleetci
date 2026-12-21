@@ -1,0 +1,32 @@
+# FleetCI worker: systemd USER unit (desktop, laptop).
+#
+# Install (by hand):
+#   cp fleet-worker.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fleet-worker.service
+#   loginctl enable-linger "$USER"     # start at boot, without a login session
+#
+# Replace /path/to/... first. The worker dials out to the server; it opens no
+# port. It only ever writes under the farm roots the server pushes to it.
+
+[Unit]
+Description=FleetCI worker
+Wants=network-online.target
+After=network-online.target
+# On the desktop the server runs on the same machine; start after it when present.
+After=fleet-server.service
+
+[Service]
+Type=exec
+ExecStart=/path/to/bin/fleet-worker --config %h/.config/leandros-fleet/worker.toml
+Restart=always
+RestartSec=5
+# Stop only the worker process. Tasks it started are its own business: it
+# kills exactly the process trees it spawned (policy 4.7), and a restarted
+# worker re-adopts and reports what is still running.
+KillMode=process
+TimeoutStopSec=30
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

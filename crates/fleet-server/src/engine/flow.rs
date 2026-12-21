@@ -1,0 +1,1705 @@
+//! What happens when a worker reports: task state changes, the plan, builds
+//! and fetches, the command ledger, retries, re-plans and the job verdict.
+//!
+//! The verdict of a test leg comes from `fleet_sched::ledger::verdict` and
+//! from nothing else (design 8.4): no log line is ever read here.
+
+use super::types::{task_order, wire_name, LegState, TaskRow};
+use super::{builder_tag, tester_tag, Engine, CHRONIC_AT, LEASE_S, REFUSAL_BACKOFF_S, WEEK_S};
+use crate::hub::Core;
+use anyhow::Result;
+use fleet_proto::LedgerSummary;
+use fleet_proto::{
+    Arch, CommandResult, CommandStatus, InfraCause, Job, JobId, JobState, KeyInput, MachineId,
+    MachineState, PlannedCommand, ServerMsg, TaskId, TaskKind, TaskOutcome, TaskResult, TaskState,
+    Ts, Verdict, WorkerMsg,
+};
+use fleet_sched::estimate::task_history_name;
+use fleet_sched::ledger::{CommandVerdict, LedgerOutcome, ShardReport};
+use fleet_sched::{
+    flaky_rerun_host, infra_retry, median, plan_shards, plan_shards_for_classes, Attempt,
+    Estimator, FlakyHost, HostClass, RetryDecision, ShardClass, SpeedClass,
+};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn infra_result(
+    t: &TaskRow,
+    machine: &MachineId,
+    cause: InfraCause,
+    detail: String,
+    now: Ts,
+) -> TaskResult {
+    TaskResult {
+        task: t.spec.id.clone(),
+        machine: machine.clone(),
+        outcome: TaskOutcome::Infra { cause, detail },
+        rc: None,
+        started: t.started.unwrap_or(now),
+        finished: now,
+        commands: vec![],
+        final_lines_seen: false,
+        boots_seen: None,
+        planned: vec![],
+        key: None,
+        key_inputs: vec![],
+        artifact: None,
+    }
+}
+
+fn outcome_text(r: &TaskResult) -> String {
+    match &r.outcome {
+        TaskOutcome::Completed => match r.rc {
+            Some(rc) => format!("rc={rc}"),
+            None => "timed out".to_string(),
+        },
+        TaskOutcome::Infra { cause, detail } => format!("{}: {detail}", wire_name(cause)),
+        TaskOutcome::Cancelled => "cancelled on the worker".to_string(),
+    }
+}
+
+/// The inputs that differ between two key input lists, one line each.
+pub fn key_input_diff(plan: &[KeyInput], build: &[KeyInput]) -> Vec<String> {
+    let a: BTreeMap<&str, &str> = plan
+        .iter()
+        .map(|i| (i.name.as_str(), i.digest.as_str()))
+        .collect();
+    let b: BTreeMap<&str, &str> = build
+        .iter()
+        .map(|i| (i.name.as_str(), i.digest.as_str()))
+        .collect();
+    let names: BTreeSet<&str> = a.keys().chain(b.keys()).copied().collect();
+    names
+        .into_iter()
+        .filter(|n| a.get(n) != b.get(n))
+        .map(|n| {
+            format!(
+                "{n}: plan {} build {}",
+                a.get(n).copied().unwrap_or("(absent)"),
+                b.get(n).copied().unwrap_or("(absent)")
+            )
+        })
+        .collect()
+}
+
+impl Core {
+    /// One seq-carrying worker message. Everything it changes is stored
+    /// before this returns; the caller acks afterwards. A resend of the same
+    /// message changes nothing.
+    pub(crate) async fn on_worker_msg(&self, machine: &MachineId, msg: WorkerMsg) -> Result<()> {
+        let now = self.clock.now();
+        if let WorkerMsg::Log {
+            task, offset, data, ..
+        } = &msg
+        {
+            return self.log_append(task, *offset, data).await;
+        }
+        let mut eng = self.engine.lock().await;
+        let actor = format!("worker:{machine}");
+        match msg {
+            WorkerMsg::TaskRefused { task, reason, .. } => {
+                self.on_refused(&mut eng, machine, &task, &reason, now)
+                    .await?;
+                self.schedule_locked(&mut eng).await?;
+            }
+            WorkerMsg::TaskStarted { task, .. } => {
+                let Some(t) = eng.task_mut(&task) else {
+                    return Ok(());
+                };
+                if !t.is_active() || t.machine.as_ref() != Some(machine) {
+                    return Ok(());
+                }
+                if t.state != TaskState::Running {
+                    t.state = TaskState::Running;
+                    t.started = Some(now);
+                    t.lease_expires = Some(now + LEASE_S);
+                    let job_id = t.spec.job.clone();
+                    self.save_t(&eng, &task).await?;
+                    if let Some(j) = eng.jobs.get_mut(&job_id) {
+                        if j.job.state == JobState::Queued {
+                            j.job.state = JobState::Running;
+                            j.job.started = Some(now);
+                            self.save_j(&eng, &job_id).await?;
+                        }
+                    }
+                    self.emit_full(
+                        "task.started",
+                        Some(machine),
+                        Some(&job_id),
+                        Some(&task),
+                        &actor,
+                        json!({}),
+                    )
+                    .await?;
+                }
+            }
+            WorkerMsg::Command { result, .. } => {
+                let Some(t) = eng.task(&result.task) else {
+                    return Ok(());
+                };
+                if t.machine.as_ref() != Some(machine) {
+                    return Ok(());
+                }
+                self.store_command(t, &result).await?;
+                self.bump();
+            }
+            WorkerMsg::TaskDone { result, .. } => {
+                let ours = eng
+                    .task(&result.task)
+                    .is_some_and(|t| t.is_active() && t.machine.as_ref() == Some(machine));
+                if !ours {
+                    // Cancelled or re-placed meanwhile, or the job has ended.
+                    self.db.close_log(&result.task, now).await?;
+                    return Ok(());
+                }
+                self.complete_task(&mut eng, result, now).await?;
+                self.schedule_locked(&mut eng).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A heartbeat lists what the worker runs. A task the server believes
+    /// is running there and that two heartbeats in a row do not list is
+    /// gone (the worker restarted, or the server did and the worker dropped
+    /// the task meanwhile): an infra failure, placed again elsewhere. One
+    /// miss is tolerated: a heartbeat can be composed just before a start.
+    pub(crate) async fn note_running(&self, machine: &MachineId, running: &[TaskId]) -> Result<()> {
+        let mut eng = self.engine.lock().await;
+        let now = self.clock.now();
+        let mine: Vec<TaskId> = eng
+            .all_tasks()
+            .filter(|t| t.state == TaskState::Running && t.machine.as_ref() == Some(machine))
+            .map(|t| t.id().clone())
+            .collect();
+        for id in mine {
+            if running.contains(&id) {
+                eng.absent.remove(&id);
+                continue;
+            }
+            let n = eng.absent.entry(id.clone()).or_insert(0);
+            *n += 1;
+            if *n < 2 {
+                continue;
+            }
+            eng.absent.remove(&id);
+            let Some(t) = eng.task(&id) else { continue };
+            let job = t.spec.job.clone();
+            let result = infra_result(
+                t,
+                machine,
+                InfraCause::WorkerLost,
+                format!("{machine} no longer runs it"),
+                now,
+            );
+            self.emit_full(
+                "task.lost",
+                Some(machine),
+                Some(&job),
+                Some(&id),
+                "scheduler",
+                json!({}),
+            )
+            .await?;
+            self.complete_task(&mut eng, result, now).await?;
+        }
+        Ok(())
+    }
+
+    async fn store_command(&self, t: &TaskRow, r: &CommandResult) -> Result<()> {
+        let pos = t.spec.commands.iter().position(|c| c.name == r.name);
+        let idx = match pos {
+            Some(i) => i as u32,
+            None => {
+                100_000
+                    + r.name
+                        .bytes()
+                        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+                        % 100_000
+            }
+        };
+        let suite = pos.map(|i| t.spec.commands[i].suite.as_str());
+        self.db
+            .save_command(idx, suite, t.machine.as_ref(), r)
+            .await
+    }
+
+    async fn on_refused(
+        &self,
+        eng: &mut Engine,
+        machine: &MachineId,
+        task: &TaskId,
+        reason: &str,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(t) = eng.task_mut(task) else {
+            return Ok(());
+        };
+        if t.state != TaskState::Leased || t.machine.as_ref() != Some(machine) {
+            return Ok(());
+        }
+        let job = t.spec.job.clone();
+        let word = reason
+            .split(|c: char| c == ':' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        self.emit_full(
+            "task.refused",
+            Some(machine),
+            Some(&job),
+            Some(task),
+            &format!("worker:{machine}"),
+            json!({"reason": reason}),
+        )
+        .await?;
+        match word {
+            "already-running" => Ok(()),
+            "lease-expired" | "draining" | "shutting-down" | "no-room" => {
+                // A passing state of the host: queue again, try it later.
+                let t = eng.task_mut(task).expect("checked above");
+                t.state = TaskState::Queued;
+                t.machine = None;
+                t.lease_expires = None;
+                t.meta.refused.retain(|(m, _)| m != machine);
+                t.meta
+                    .refused
+                    .push((machine.clone(), now + REFUSAL_BACKOFF_S));
+                self.save_t(eng, task).await
+            }
+            other => {
+                let cause = if other == "path-guard" {
+                    InfraCause::PathRefused
+                } else {
+                    InfraCause::Other
+                };
+                let t = eng.task(task).expect("checked above");
+                let result = infra_result(t, machine, cause, format!("refused: {reason}"), now);
+                self.complete_task(eng, result, now).await
+            }
+        }
+    }
+
+    /// Takes an active task back because its lease ran out (section 9).
+    pub(crate) async fn reclaim(
+        &self,
+        eng: &mut Engine,
+        task: &TaskId,
+        machine: &MachineId,
+        reason: fleet_sched::ReclaimReason,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(t) = eng.task_mut(task) else {
+            return Ok(());
+        };
+        if !t.is_active() || t.machine.as_ref() != Some(machine) {
+            return Ok(());
+        }
+        let job = t.spec.job.clone();
+        let was = t.state;
+        self.send_to(
+            machine,
+            ServerMsg::Cancel {
+                task: task.clone(),
+                reason: "lease expired; the task was taken back".to_string(),
+            },
+        )
+        .await;
+        self.emit_full(
+            "task.reclaimed",
+            Some(machine),
+            Some(&job),
+            Some(task),
+            "scheduler",
+            json!({"reason": reason, "state": was}),
+        )
+        .await?;
+        if was == TaskState::Leased {
+            // Never started: nothing ran, so this is not an attempt.
+            let t = eng.task_mut(task).expect("checked above");
+            t.state = TaskState::Queued;
+            t.machine = None;
+            t.lease_expires = None;
+            t.meta.refused.retain(|(m, _)| m != machine);
+            t.meta
+                .refused
+                .push((machine.clone(), now + REFUSAL_BACKOFF_S));
+            return self.save_t(eng, task).await;
+        }
+        let cause = match reason {
+            fleet_sched::ReclaimReason::HostOffline => InfraCause::WorkerLost,
+            _ => InfraCause::LeaseExpired,
+        };
+        let t = eng.task(task).expect("checked above");
+        let result = infra_result(
+            t,
+            machine,
+            cause,
+            format!("the lease ran out on {machine} ({})", wire_name(&reason)),
+            now,
+        );
+        self.complete_task(eng, result, now).await
+    }
+
+    /// Records the end of a task and acts on it.
+    pub(crate) async fn complete_task(
+        &self,
+        eng: &mut Engine,
+        result: TaskResult,
+        now: Ts,
+    ) -> Result<()> {
+        let id = result.task.clone();
+        let Some(t) = eng.task_mut(&id) else {
+            return Ok(());
+        };
+        t.state = TaskState::Done;
+        t.finished = Some(now);
+        t.started.get_or_insert(now);
+        t.lease_expires = None;
+        t.result = Some(result.clone());
+        let t = t.clone();
+        let job_id = t.spec.job.clone();
+        self.db.save_task(&t).await?;
+        for c in &result.commands {
+            self.store_command(&t, c).await?;
+        }
+        self.db.close_log(&id, now).await?;
+        self.emit_full(
+            "task.done",
+            t.machine.as_ref(),
+            Some(&job_id),
+            Some(&id),
+            &format!("worker:{}", result.machine),
+            json!({"kind": t.spec.kind, "leg": t.meta.leg, "outcome": outcome_text(&result)}),
+        )
+        .await?;
+
+        if t.meta.preempted && result.outcome == TaskOutcome::Cancelled {
+            // A preempted soak task: queue it again, it is nobody's failure.
+            self.respawn(eng, &id, t.meta.excluded.clone(), t.meta.avoid.clone(), now)
+                .await?;
+            return Ok(());
+        }
+        self.record_durations(eng, &t, &result, now).await?;
+        match t.spec.kind {
+            TaskKind::Plan => self.on_plan_done(eng, &t, &result, now).await,
+            TaskKind::Build | TaskKind::FetchArtifact => {
+                self.on_prep_done(eng, &t, &result, now).await
+            }
+            TaskKind::TestShard => self.on_shard_done(eng, &t, &result, now).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// A new attempt of a task under a new id (workers refuse an id they
+    /// have already run). Returns the new id.
+    pub(crate) async fn respawn(
+        &self,
+        eng: &mut Engine,
+        old: &TaskId,
+        exclude: Vec<MachineId>,
+        avoid: Vec<MachineId>,
+        now: Ts,
+    ) -> Result<Option<TaskId>> {
+        let Some(t) = eng.task(old).cloned() else {
+            return Ok(None);
+        };
+        let Some(job) = eng.jobs.get_mut(&t.spec.job) else {
+            return Ok(None);
+        };
+        job.meta.next_task += 1;
+        let id = TaskId::new(format!("{}.t{}", job.job.id, job.meta.next_task));
+        let mut n = t.clone();
+        n.spec.id = id.clone();
+        n.spec.attempt = t.spec.attempt + 1;
+        n.state = TaskState::Queued;
+        n.machine = None;
+        n.lease_expires = None;
+        n.result = None;
+        n.created = now;
+        n.started = None;
+        n.finished = None;
+        n.meta.origin = Some(t.lineage().clone());
+        n.meta.bound = None;
+        n.meta.wait_for = None;
+        n.meta.preempted = false;
+        n.meta.cancel_reason = None;
+        n.meta.refused.clear();
+        if n.spec.kind == TaskKind::TestShard {
+            n.spec.depends_on.clear();
+        }
+        if n.spec
+            .requirements
+            .pin
+            .as_ref()
+            .is_some_and(|p| exclude.contains(p))
+        {
+            n.spec.requirements.pin = None;
+        }
+        n.meta.excluded = exclude;
+        n.meta.avoid = avoid;
+        Ok(Some(self.add_task(eng, n).await?))
+    }
+
+    /// Duration history and speed factors (design 7.4).
+    async fn record_durations(
+        &self,
+        eng: &mut Engine,
+        t: &TaskRow,
+        r: &TaskResult,
+        now: Ts,
+    ) -> Result<()> {
+        let cfg = &self.cfg.admission;
+        let class_of = |m: &MachineId| {
+            self.cfg
+                .machine(m)
+                .map(|c| c.host_class())
+                .unwrap_or_else(|| HostClass::new(m.to_string()))
+        };
+        let mut changed = false;
+        let arch = t.spec.requirements.arch;
+        for c in r.commands.iter().filter(|c| c.status == CommandStatus::Ok) {
+            if !(c.seconds.is_finite() && c.seconds > 0.0) {
+                continue;
+            }
+            let class = class_of(&c.ran_host);
+            let speed = match c.accel {
+                Some(a) => SpeedClass::Guest(arch, a),
+                None => SpeedClass::Host,
+            };
+            let Engine {
+                history, speeds, ..
+            } = &mut *eng;
+            speeds.observe_command(history, cfg, &c.ran_host, speed, &c.name, c.seconds);
+            history.record(&c.name, &class, c.accel, c.seconds);
+            self.db
+                .add_duration(
+                    &super::store::DurationRow {
+                        name: c.name.clone(),
+                        class: class.as_str().to_string(),
+                        accel: c.accel,
+                        seconds: c.seconds,
+                    },
+                    now,
+                )
+                .await?;
+            changed = true;
+        }
+        if t.spec.commands.is_empty() && r.outcome == TaskOutcome::Completed && r.rc == Some(0) {
+            let seconds = (r.finished - r.started).max(1) as f64;
+            let name = task_history_name(&t.spec);
+            let class = class_of(&r.machine);
+            let speed = SpeedClass::of(&t.spec, None);
+            if let Some(reference) = median(&eng.history.all_hosts(&name, cfg.history_window)) {
+                eng.speeds
+                    .observe(&r.machine, speed, reference, seconds, cfg.speed_ewma_alpha);
+            }
+            eng.history.record(&name, &class, None, seconds);
+            self.db
+                .add_duration(
+                    &super::store::DurationRow {
+                        name,
+                        class: class.as_str().to_string(),
+                        accel: None,
+                        seconds,
+                    },
+                    now,
+                )
+                .await?;
+            changed = true;
+        }
+        if changed {
+            self.db
+                .kv_set("speed_factors", &serde_json::to_string(&eng.speeds)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The attempts of one lineage, oldest first.
+    fn attempts(eng: &Engine, job: &JobId, lineage: &TaskId) -> Vec<Attempt> {
+        let Some(j) = eng.jobs.get(job) else {
+            return vec![];
+        };
+        let mut done: Vec<&TaskRow> = j
+            .tasks
+            .values()
+            .filter(|t| t.lineage() == lineage && t.state == TaskState::Done && t.result.is_some())
+            .collect();
+        done.sort_by_key(|t| task_order(t.id()));
+        done.iter()
+            .filter_map(|t| t.result.as_ref().map(Attempt::from))
+            .collect()
+    }
+
+    fn tagged_machines(&self, tag: fleet_proto::MachineTag) -> Vec<MachineId> {
+        self.cfg
+            .machines
+            .iter()
+            .filter(|m| m.tags.contains(&tag))
+            .map(|m| m.name.clone())
+            .collect()
+    }
+
+    /// The retry rule of 8.5 for a task that ended without a result that
+    /// counts. Returns the new attempt, or `None` after giving up.
+    async fn retry_infra(
+        &self,
+        eng: &mut Engine,
+        t: &TaskRow,
+        eligible: &[MachineId],
+        now: Ts,
+    ) -> Result<std::result::Result<TaskId, String>> {
+        let mut attempts = Self::attempts(eng, &t.spec.job, t.lineage());
+        // A worker-side cancel or a timeout nobody asked for counts as infra.
+        for a in attempts.iter_mut() {
+            if !matches!(a.outcome, fleet_sched::AttemptOutcome::Infra(_)) {
+                a.outcome = fleet_sched::AttemptOutcome::Infra(InfraCause::Other);
+            }
+        }
+        match infra_retry(&attempts, eligible, &self.cfg.admission) {
+            RetryDecision::Replace { exclude, avoid } => {
+                match self.respawn(eng, t.id(), exclude, avoid, now).await? {
+                    Some(id) => {
+                        self.emit_full(
+                            "task.retry",
+                            t.machine.as_ref(),
+                            Some(&t.spec.job),
+                            Some(&id),
+                            "scheduler",
+                            json!({"of": t.id(), "attempts": attempts.len()}),
+                        )
+                        .await?;
+                        Ok(Ok(id))
+                    }
+                    None => Ok(Err("the job is gone".to_string())),
+                }
+            }
+            RetryDecision::InfraError {
+                infra_attempts,
+                no_host_left,
+            } => Ok(Err(if no_host_left {
+                format!("{infra_attempts} infrastructure failures and no host left to try")
+            } else {
+                format!("{infra_attempts} infrastructure failures")
+            })),
+            RetryDecision::NotInfra => Ok(Err("not an infrastructure failure".to_string())),
+        }
+    }
+
+    // ---------------------------------------------------------------- plan
+
+    async fn on_plan_done(
+        &self,
+        eng: &mut Engine,
+        t: &TaskRow,
+        r: &TaskResult,
+        now: Ts,
+    ) -> Result<()> {
+        let job_id = t.spec.job.clone();
+        let leg_name = t.meta.leg.clone();
+        let ok = r.outcome == TaskOutcome::Completed && r.rc == Some(0);
+        if !ok {
+            if r.outcome == TaskOutcome::Completed && r.rc.is_some() {
+                // The planner says why only in its log (an unknown or empty
+                // suite, a scan that failed): show the end of it.
+                let tail = self.log_tail(t.id(), 6).await;
+                return self
+                    .finish_leg(
+                        eng,
+                        &job_id,
+                        &leg_name,
+                        Verdict::InfraError,
+                        Some(format!("the plan step failed ({}){tail}", outcome_text(r))),
+                        now,
+                    )
+                    .await;
+            }
+            let eligible = self.tagged_machines(builder_tag(t.spec.requirements.arch));
+            if let Err(why) = self.retry_infra(eng, t, &eligible, now).await? {
+                return self
+                    .finish_leg(
+                        eng,
+                        &job_id,
+                        &leg_name,
+                        Verdict::InfraError,
+                        Some(format!("the plan step: {why}; last: {}", outcome_text(r))),
+                        now,
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
+        let Some(key) = r.key.clone() else {
+            // Design 8.1: the scan fails closed. Without a key nothing can
+            // be addressed, so nothing is tested.
+            return self
+                .finish_leg(
+                    eng,
+                    &job_id,
+                    &leg_name,
+                    Verdict::InfraError,
+                    Some("the plan step reported no build key".to_string()),
+                    now,
+                )
+                .await;
+        };
+        self.db.save_build_key(&key, &r.key_inputs, now).await?;
+        let Some(job) = eng.jobs.get_mut(&job_id) else {
+            return Ok(());
+        };
+        let only = job.meta.only.get(&leg_name).cloned();
+        let Some(leg) = job.legs.get_mut(&leg_name) else {
+            return Ok(());
+        };
+        if leg.state != LegState::Planning {
+            return Ok(());
+        }
+        leg.key = Some(key.clone());
+        if leg.build_only {
+            leg.state = LegState::Building;
+            let board = leg.board.clone();
+            let mut b = self.new_task(job, TaskKind::Build, &leg_name, now);
+            b.spec.board = board;
+            b.spec.key = Some(key);
+            let id = b.spec.id.clone();
+            job.legs.get_mut(&leg_name).expect("leg exists").build_task = Some(id);
+            self.add_task(eng, b).await?;
+            return self.save_l(eng, &job_id, &leg_name).await;
+        }
+        let mut planned = r.planned.clone();
+        let mut note = None;
+        if let Some(only) = only.filter(|o| !o.iter().any(|c| c == "*")) {
+            let missing: Vec<&String> = only
+                .iter()
+                .filter(|c| !planned.iter().any(|p| &p.name == *c))
+                .collect();
+            if !missing.is_empty() {
+                note = Some(format!(
+                    "not planned at {}: {}",
+                    t.spec.sha.short(),
+                    missing
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            planned.retain(|p| only.contains(&p.name));
+        }
+        if planned.is_empty() {
+            // The earlier "empty argument list, test nothing, PASS" bug.
+            let tail = self.log_tail(t.id(), 6).await;
+            let why = match note {
+                Some(n) => format!("empty planned command set ({n}): an error, never a PASS{tail}"),
+                None => format!("empty planned command set: an error, never a PASS{tail}"),
+            };
+            return self
+                .finish_leg(eng, &job_id, &leg_name, Verdict::InfraError, Some(why), now)
+                .await;
+        }
+        leg.planned = planned.clone();
+        leg.state = LegState::Testing;
+        leg.note = note;
+        leg.summary = LedgerSummary {
+            planned: planned.len() as u32,
+            pending: planned.len() as u32,
+            ..Default::default()
+        };
+        self.save_l(eng, &job_id, &leg_name).await?;
+        self.emit_full(
+            "job.planned",
+            None,
+            Some(&job_id),
+            Some(t.id()),
+            "scheduler",
+            json!({"leg": leg_name, "key": key, "commands": planned.len()}),
+        )
+        .await?;
+        self.make_shards(eng, &job_id, &leg_name, planned, vec![], None, false, now)
+            .await
+    }
+
+    /// The host classes that test `arch`, best first: classes with an online
+    /// machine, then the faster ones.
+    async fn shard_classes(
+        &self,
+        eng: &Engine,
+        arch: Arch,
+        only: Option<&MachineId>,
+    ) -> Vec<ShardClass> {
+        let views = self.machines().await;
+        let mut cands: Vec<(bool, f64, ShardClass)> = Vec::new();
+        for v in &views {
+            if only.is_some_and(|m| m != &v.id) {
+                continue;
+            }
+            if !v.tags.contains(&tester_tag(arch)) {
+                continue;
+            }
+            let (Some(info), Some(mc)) = (&v.info, self.cfg.machine(&v.id)) else {
+                continue;
+            };
+            let accel = [
+                fleet_proto::Accel::Kvm,
+                fleet_proto::Accel::Hvf,
+                fleet_proto::Accel::Tcg,
+            ]
+            .into_iter()
+            .find(|a| {
+                info.guest_caps
+                    .iter()
+                    .any(|c| c.arch == arch && c.accel == *a)
+            });
+            let Some(accel) = accel else { continue };
+            let speed = eng.speeds.get(&v.id, SpeedClass::Guest(arch, accel));
+            cands.push((
+                v.state == MachineState::Online,
+                speed,
+                ShardClass {
+                    class: mc.host_class(),
+                    machine: v.id.clone(),
+                    arch,
+                    accel: Some(accel),
+                    has_cargo: info.has_cargo,
+                },
+            ));
+        }
+        cands.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(b.1.total_cmp(&a.1))
+                .then(a.2.machine.cmp(&b.2.machine))
+        });
+        let mut out: Vec<ShardClass> = Vec::new();
+        for (_, _, c) in cands {
+            if !out.iter().any(|o| o.class == c.class) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Cuts `commands` into test shards of a leg and queues them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn make_shards(
+        &self,
+        eng: &mut Engine,
+        job_id: &JobId,
+        leg_name: &str,
+        commands: Vec<PlannedCommand>,
+        avoid: Vec<MachineId>,
+        pin: Option<MachineId>,
+        rerun: bool,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(arch) = eng
+            .jobs
+            .get(job_id)
+            .and_then(|j| j.legs.get(leg_name))
+            .map(|l| l.arch)
+        else {
+            return Ok(());
+        };
+        let classes = self.shard_classes(eng, arch, pin.as_ref()).await;
+        let cut: std::result::Result<Vec<fleet_sched::Shard>, String> = if classes.is_empty() {
+            Err(format!("no registered tester host for {}", arch.as_str()))
+        } else {
+            let est = Estimator::new(&eng.history, &eng.speeds, &self.cfg.admission);
+            if pin.is_some() {
+                // A re-run on a named host: its class only; what the class
+                // may not run falls back to the normal cut.
+                match plan_shards(&commands, &classes[0], &eng.skips, &est) {
+                    Ok(p) if p.excluded.is_empty() => Ok(p.shards),
+                    Ok(_) => Err("pinned-host-excluded".to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                plan_shards_for_classes(&commands, &classes, &eng.skips, &est)
+                    .map(|cs| cs.into_iter().flat_map(|c| c.shards).collect())
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let shards = match cut {
+            Ok(s) => s,
+            Err(e) if e == "pinned-host-excluded" => {
+                return Box::pin(
+                    self.make_shards(eng, job_id, leg_name, commands, avoid, None, rerun, now),
+                )
+                .await;
+            }
+            Err(e) => {
+                return self
+                    .finish_leg(eng, job_id, leg_name, Verdict::InfraError, Some(e), now)
+                    .await;
+            }
+        };
+        for s in shards {
+            let Some(job) = eng.jobs.get_mut(job_id) else {
+                return Ok(());
+            };
+            let mut t = self.new_task(job, TaskKind::TestShard, leg_name, now);
+            t.spec.commands = s.commands;
+            t.spec.requirements.pin = pin.clone();
+            t.meta.avoid = avoid.clone();
+            t.meta.rerun = rerun;
+            self.add_task(eng, t).await?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------ build and fetch
+
+    /// Open shards (of any job) that wait for `prep`, directly or through a
+    /// fetch that depends on it.
+    fn waiters(eng: &Engine, prep: &TaskId) -> Vec<TaskId> {
+        let fetches: Vec<&TaskId> = eng
+            .all_tasks()
+            .filter(|t| {
+                t.is_open()
+                    && t.spec.kind == TaskKind::FetchArtifact
+                    && t.spec.depends_on.contains(prep)
+            })
+            .map(|t| t.id())
+            .collect();
+        eng.all_tasks()
+            .filter(|t| {
+                t.is_open()
+                    && t.meta
+                        .wait_for
+                        .as_ref()
+                        .is_some_and(|w| w == prep || fetches.contains(&w))
+            })
+            .map(|t| t.id().clone())
+            .collect()
+    }
+
+    async fn unbind(&self, eng: &mut Engine, shard: &TaskId) -> Result<()> {
+        if let Some(t) = eng.task_mut(shard) {
+            t.meta.bound = None;
+            t.meta.wait_for = None;
+            t.spec.depends_on.clear();
+        }
+        self.save_t(eng, shard).await
+    }
+
+    async fn on_prep_done(
+        &self,
+        eng: &mut Engine,
+        t: &TaskRow,
+        r: &TaskResult,
+        now: Ts,
+    ) -> Result<()> {
+        let id = t.id().clone();
+        let arch = t.spec.requirements.arch;
+        let what = if t.spec.kind == TaskKind::Build {
+            "build"
+        } else {
+            "fetch"
+        };
+        let waiters = Self::waiters(eng, &id);
+        // (job, leg) pairs this task matters to.
+        let mut legs: BTreeSet<(JobId, String)> = waiters
+            .iter()
+            .filter_map(|w| eng.task(w))
+            .map(|w| (w.spec.job.clone(), w.meta.leg.clone()))
+            .collect();
+        let own_leg_build_only = eng
+            .jobs
+            .get(&t.spec.job)
+            .and_then(|j| j.legs.get(&t.meta.leg))
+            .is_some_and(|l| l.build_task.as_ref() == Some(&id));
+        if own_leg_build_only {
+            legs.insert((t.spec.job.clone(), t.meta.leg.clone()));
+        }
+
+        let completed = r.outcome == TaskOutcome::Completed;
+        if completed && r.rc == Some(0) {
+            if let (Some(want), Some(got)) = (&t.spec.key, &r.key) {
+                if want != got {
+                    // Two keys of one sha must match (design 8.1).
+                    let plan_inputs = self.db.build_key_inputs(want).await?.unwrap_or_default();
+                    let diff = key_input_diff(&plan_inputs, &r.key_inputs);
+                    let note = format!(
+                        "build key mismatch on {}: plan {} build {}; moved inputs: {}",
+                        r.machine,
+                        want.as_str().get(..12).unwrap_or(want.as_str()),
+                        got.as_str().get(..12).unwrap_or(got.as_str()),
+                        if diff.is_empty() {
+                            "(no input list)".to_string()
+                        } else {
+                            diff.join("; ")
+                        }
+                    );
+                    self.emit_full(
+                        "build.key-mismatch",
+                        Some(&r.machine),
+                        Some(&t.spec.job),
+                        Some(&id),
+                        "scheduler",
+                        json!({"plan": want, "build": got, "diff": diff}),
+                    )
+                    .await?;
+                    let jobs: BTreeSet<JobId> = legs.iter().map(|(j, _)| j.clone()).collect();
+                    for j in jobs {
+                        self.finish_job(
+                            eng,
+                            &j,
+                            Verdict::InfraError,
+                            Some(note.clone()),
+                            "scheduler",
+                        )
+                        .await?;
+                    }
+                    return Ok(());
+                }
+            }
+            if let Some(key) = &t.spec.key {
+                let board = t.spec.board.as_deref();
+                self.db
+                    .save_host_artifact(&r.machine, key, arch, board, r.artifact.as_ref(), now)
+                    .await?;
+                if !eng.has_artifact(&r.machine, key, arch, board) {
+                    eng.host_arts.push((
+                        r.machine.clone(),
+                        fleet_sched::LocalArtifact {
+                            key: key.clone(),
+                            arch,
+                            board: t.spec.board.clone(),
+                        },
+                    ));
+                }
+            }
+            // Shards bound to this very task become plain queued tasks: the
+            // image is local now. Shards behind a fetch keep waiting for it.
+            for w in &waiters {
+                if eng
+                    .task(w)
+                    .is_some_and(|s| s.meta.wait_for.as_ref() == Some(&id))
+                {
+                    self.unbind(eng, w).await?;
+                }
+            }
+            if own_leg_build_only {
+                self.finish_leg(eng, &t.spec.job, &t.meta.leg, Verdict::Pass, None, now)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        // Fetches that depended on a failed build go with it.
+        let dependents: Vec<TaskId> = eng
+            .all_tasks()
+            .filter(|f| {
+                f.is_open()
+                    && f.spec.kind == TaskKind::FetchArtifact
+                    && f.spec.depends_on.contains(&id)
+            })
+            .map(|f| f.id().clone())
+            .collect();
+        for f in &dependents {
+            self.cancel_task(eng, f, &format!("its build {id} failed"), now)
+                .await?;
+        }
+        for w in &waiters {
+            self.unbind(eng, w).await?;
+        }
+
+        if completed && r.rc.is_some() && t.spec.kind == TaskKind::Build {
+            // The build ran and failed: the commit does not build.
+            let note = format!(
+                "{what} failed on {} ({}), task {id}",
+                r.machine,
+                outcome_text(r)
+            );
+            for (j, l) in &legs {
+                if let Some(leg) = eng.jobs.get_mut(j).and_then(|j| j.legs.get_mut(l)) {
+                    leg.failed = vec![format!("build:{}", arch.as_str())];
+                }
+                self.finish_leg(eng, j, l, Verdict::Fail, Some(note.clone()), now)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        // Infrastructure: count per leg and host, steer the shards away.
+        if matches!(
+            &r.outcome,
+            TaskOutcome::Infra {
+                cause: InfraCause::ImageMismatch,
+                ..
+            }
+        ) {
+            self.forget_artifact(eng, t, &r.machine).await?;
+        }
+        let cfg = &self.cfg.admission;
+        // A worker that refuses an image by policy 4.3 was asked for
+        // something the scheduler must never ask: an error to see, and that
+        // host is not tried again.
+        let policy_refusal = matches!(
+            &r.outcome,
+            TaskOutcome::Infra { cause: InfraCause::PathRefused, detail } if detail.starts_with("image-policy")
+        );
+        if policy_refusal {
+            tracing::error!(machine = %r.machine, task = %id, "image transfer refused by the worker's policy: scheduler bug");
+            self.emit_full(
+                "scheduler.error",
+                Some(&r.machine),
+                Some(&t.spec.job),
+                Some(&id),
+                "scheduler",
+                json!({"what": "image offered to a host that does not receive images",
+                       "detail": outcome_text(r)}),
+            )
+            .await?;
+        }
+        for (j, l) in &legs {
+            let Some(leg) = eng.jobs.get_mut(j).and_then(|j| j.legs.get_mut(l)) else {
+                continue;
+            };
+            let n = leg.prep_infra.entry(r.machine.clone()).or_insert(0);
+            *n += 1;
+            if policy_refusal {
+                *n = (*n).max(cfg.infra_max_per_host);
+            }
+            let per_host = *n;
+            let total: u32 = leg.prep_infra.values().sum();
+            self.save_l(eng, j, l).await?;
+            if total >= cfg.infra_max_total {
+                self.finish_leg(
+                    eng,
+                    j,
+                    l,
+                    Verdict::InfraError,
+                    Some(format!(
+                        "{what} failed {total} times for infrastructure reasons; last on {}: {}",
+                        r.machine,
+                        outcome_text(r)
+                    )),
+                    now,
+                )
+                .await?;
+                continue;
+            }
+            let shards: Vec<TaskId> = eng
+                .jobs
+                .get(j)
+                .map(|j| {
+                    j.tasks
+                        .values()
+                        .filter(|s| {
+                            s.is_open() && s.spec.kind == TaskKind::TestShard && &s.meta.leg == l
+                        })
+                        .map(|s| s.id().clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for s in shards {
+                if let Some(st) = eng.task_mut(&s) {
+                    if st.state != TaskState::Queued {
+                        continue;
+                    }
+                    if per_host >= cfg.infra_max_per_host {
+                        if !st.meta.excluded.contains(&r.machine) {
+                            st.meta.excluded.push(r.machine.clone());
+                        }
+                    } else if !st.meta.avoid.contains(&r.machine) {
+                        st.meta.avoid.push(r.machine.clone());
+                    }
+                }
+                self.save_t(eng, &s).await?;
+            }
+            // A build-only leg has no shard to pull the build along: retry it.
+            if own_leg_build_only && j == &t.spec.job && l == &t.meta.leg {
+                let exclude: Vec<MachineId> = eng.jobs[j].legs[l]
+                    .prep_infra
+                    .iter()
+                    .filter(|(_, n)| **n >= cfg.infra_max_per_host)
+                    .map(|(m, _)| m.clone())
+                    .collect();
+                if let Some(new) = self
+                    .respawn(eng, &id, exclude, vec![r.machine.clone()], now)
+                    .await?
+                {
+                    if let Some(leg) = eng.jobs.get_mut(j).and_then(|j| j.legs.get_mut(l)) {
+                        leg.build_task = Some(new);
+                    }
+                    self.save_l(eng, j, l).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn forget_artifact(
+        &self,
+        eng: &mut Engine,
+        t: &TaskRow,
+        machine: &MachineId,
+    ) -> Result<()> {
+        let Some(key) = &t.spec.key else {
+            return Ok(());
+        };
+        let arch = t.spec.requirements.arch;
+        // A test shard never carries a board; its image set is the plain one.
+        let board = t.spec.board.as_deref();
+        eng.host_arts.retain(|(m, a)| {
+            !(m == machine && &a.key == key && a.arch == arch && a.board.as_deref() == board)
+        });
+        self.db.drop_host_artifact(machine, key, arch, board).await
+    }
+
+    // -------------------------------------------------------------- shards
+
+    async fn on_shard_done(
+        &self,
+        eng: &mut Engine,
+        t: &TaskRow,
+        r: &TaskResult,
+        now: Ts,
+    ) -> Result<()> {
+        let job_id = t.spec.job.clone();
+        let leg_name = t.meta.leg.clone();
+        if r.outcome != TaskOutcome::Completed {
+            if matches!(
+                &r.outcome,
+                TaskOutcome::Infra {
+                    cause: InfraCause::ImageMismatch,
+                    ..
+                }
+            ) {
+                self.forget_artifact(eng, t, &r.machine).await?;
+            }
+            // Design 8.5: re-place elsewhere, 2 per host and 3 in total.
+            let eligible = self.tagged_machines(tester_tag(t.spec.requirements.arch));
+            if let Err(why) = self.retry_infra(eng, t, &eligible, now).await? {
+                return self
+                    .finish_leg(
+                        eng,
+                        &job_id,
+                        &leg_name,
+                        Verdict::InfraError,
+                        Some(format!(
+                            "shard {}: {why}; last: {}",
+                            t.lineage(),
+                            outcome_text(r)
+                        )),
+                        now,
+                    )
+                    .await;
+            }
+        }
+        self.eval_leg(eng, &job_id, &leg_name, now).await
+    }
+
+    /// Asks the ledger where a test leg stands and acts on the answer:
+    /// re-plan what has no final status, re-run what failed within the
+    /// flaky rule, or close the leg with the ledger's verdict.
+    pub(crate) async fn eval_leg(
+        &self,
+        eng: &mut Engine,
+        job_id: &JobId,
+        leg_name: &str,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(job) = eng.jobs.get(job_id) else {
+            return Ok(());
+        };
+        let Some(leg) = job.legs.get(leg_name) else {
+            return Ok(());
+        };
+        if leg.state != LegState::Testing {
+            return Ok(());
+        }
+        let arch = leg.arch;
+        let shards: Vec<&TaskRow> = job
+            .tasks
+            .values()
+            .filter(|t| t.spec.kind == TaskKind::TestShard && t.meta.leg == leg_name)
+            .collect();
+        let mut reports: Vec<ShardReport> = shards
+            .iter()
+            .filter(|t| t.state == TaskState::Done)
+            .filter_map(|t| {
+                t.result
+                    .as_ref()
+                    .map(|r| ShardReport::from_task(&t.spec, r))
+            })
+            .collect();
+        // A real shard also reports rows nobody planned: the harness's guard
+        // lines, its refaudit step, and `fleet:overall[...]` when the
+        // harness's own overall line says fail. The ledger compares planned
+        // with reported, so they are taken out first: an ok one says
+        // nothing, a failed one fails the leg under the name it came with.
+        let planned_names: BTreeSet<&str> = leg.planned.iter().map(|c| c.name.as_str()).collect();
+        let mut extra_failed: BTreeSet<String> = BTreeSet::new();
+        for rep in &mut reports {
+            rep.results.retain(|c| {
+                if planned_names.contains(c.name.as_str()) {
+                    return true;
+                }
+                if c.status == CommandStatus::Fail {
+                    extra_failed.insert(c.name.clone());
+                }
+                false
+            });
+        }
+        let in_flight: BTreeSet<&str> = shards
+            .iter()
+            .filter(|t| t.is_open())
+            .flat_map(|t| t.spec.commands.iter().map(|c| c.name.as_str()))
+            .collect();
+        let v = match fleet_sched::ledger::verdict(&leg.planned, &reports, &self.cfg.admission) {
+            Ok(v) => v,
+            Err(e) => {
+                return self
+                    .finish_leg(
+                        eng,
+                        job_id,
+                        leg_name,
+                        Verdict::InfraError,
+                        Some(format!("ledger: {e}")),
+                        now,
+                    )
+                    .await;
+            }
+        };
+        let mut summary = LedgerSummary {
+            planned: leg.planned.len() as u32,
+            ..Default::default()
+        };
+        for cv in v.commands.values() {
+            match cv {
+                CommandVerdict::Ok => summary.ok += 1,
+                CommandVerdict::FlakyOk { .. } => summary.flaky_ok += 1,
+                CommandVerdict::Failed { .. } => summary.failed += 1,
+                _ => summary.pending += 1,
+            }
+        }
+        let by_name: BTreeMap<&str, &PlannedCommand> =
+            leg.planned.iter().map(|c| (c.name.as_str(), c)).collect();
+        let replan: Vec<PlannedCommand> = v
+            .replan
+            .iter()
+            .filter(|n| !in_flight.contains(n.as_str()))
+            .filter_map(|n| by_name.get(n.as_str()).map(|c| (*c).clone()))
+            .collect();
+        // Hosts that were given these commands and gave no final status.
+        let mut avoid: Vec<MachineId> = Vec::new();
+        for r in &reports {
+            if r.planned
+                .iter()
+                .any(|p| replan.iter().any(|c| &c.name == p))
+                && !avoid.contains(&r.machine)
+            {
+                avoid.push(r.machine.clone());
+            }
+        }
+        let mut reruns: BTreeMap<MachineId, Vec<PlannedCommand>> = BTreeMap::new();
+        for n in v.rerun.iter().filter(|n| !in_flight.contains(n.as_str())) {
+            if let (Some(CommandVerdict::NeedsRerun { failed_on, .. }), Some(c)) =
+                (v.commands.get(n), by_name.get(n.as_str()))
+            {
+                reruns
+                    .entry(failed_on.clone())
+                    .or_default()
+                    .push((*c).clone());
+            }
+        }
+        let idle = in_flight.is_empty() && replan.is_empty() && reruns.is_empty();
+        let outcome = v.outcome;
+        let mut failed = v.failed.clone();
+        failed.extend(extra_failed.iter().cloned());
+        summary.failed += extra_failed.len() as u32;
+        let flaky_ok = v.flaky_ok.clone();
+        let unrunnable = v.unrunnable.clone();
+        let defects = v.incomplete_shards.clone();
+
+        let leg = eng
+            .jobs
+            .get_mut(job_id)
+            .and_then(|j| j.legs.get_mut(leg_name))
+            .expect("checked above");
+        leg.summary = summary;
+        leg.failed = failed;
+        leg.flaky_ok = flaky_ok;
+        self.save_l(eng, job_id, leg_name).await?;
+
+        if !replan.is_empty() {
+            self.emit_full(
+                "job.replan",
+                None,
+                Some(job_id),
+                None,
+                "scheduler",
+                json!({"leg": leg_name, "commands": replan.iter().map(|c| &c.name).collect::<Vec<_>>(),
+                       "avoid": avoid, "incomplete_shards": defects}),
+            )
+            .await?;
+            self.make_shards(eng, job_id, leg_name, replan, avoid, None, false, now)
+                .await?;
+        }
+        if !reruns.is_empty() {
+            let hosts = self.flaky_hosts(eng, arch).await;
+            for (failed_on, cmds) in reruns {
+                let choice = flaky_rerun_host(arch, &failed_on, &hosts, &self.cfg.admission);
+                self.emit_full(
+                    "job.flaky-rerun",
+                    Some(choice.machine()),
+                    Some(job_id),
+                    None,
+                    "scheduler",
+                    json!({"leg": leg_name, "failed_on": failed_on, "choice": choice,
+                           "commands": cmds.iter().map(|c| &c.name).collect::<Vec<_>>()}),
+                )
+                .await?;
+                self.make_shards(
+                    eng,
+                    job_id,
+                    leg_name,
+                    cmds,
+                    vec![],
+                    Some(choice.machine().clone()),
+                    true,
+                    now,
+                )
+                .await?;
+            }
+        }
+        if !idle {
+            return Ok(());
+        }
+        let (verdict, note) = match outcome {
+            LedgerOutcome::Pass if !extra_failed.is_empty() => (
+                Verdict::Fail,
+                Some(format!(
+                    "failed outside the plan: {}",
+                    extra_failed.iter().cloned().collect::<Vec<_>>().join(", ")
+                )),
+            ),
+            LedgerOutcome::Pass => (Verdict::Pass, None),
+            LedgerOutcome::Fail => (Verdict::Fail, None),
+            LedgerOutcome::InfraError => (
+                Verdict::InfraError,
+                Some(format!(
+                    "no final status after {} tries: {}",
+                    self.cfg.admission.max_replans,
+                    unrunnable.join(", ")
+                )),
+            ),
+            LedgerOutcome::Incomplete => (
+                Verdict::InfraError,
+                Some("the ledger is incomplete and nothing is left to run".to_string()),
+            ),
+        };
+        self.finish_leg(eng, job_id, leg_name, verdict, note, now)
+            .await
+    }
+
+    /// The last lines of a task's log as a note suffix ("" without a log).
+    async fn log_tail(&self, task: &TaskId, lines: usize) -> String {
+        let text = match self.log_text(task).await {
+            Ok(Some(t)) => t,
+            _ => return String::new(),
+        };
+        let tail: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        if tail.is_empty() {
+            return String::new();
+        }
+        let from = tail.len().saturating_sub(lines);
+        let joined: String = tail[from..].join(" | ");
+        let short: String = joined
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("; log: {short}")
+    }
+
+    /// The machines a flaky re-run could go to, with whether they are free.
+    async fn flaky_hosts(&self, eng: &Engine, arch: Arch) -> Vec<FlakyHost> {
+        let mut out = Vec::new();
+        for v in self.machines().await {
+            if !v.tags.contains(&tester_tag(arch)) || v.state != MachineState::Online {
+                continue;
+            }
+            let Some(mc) = self.cfg.machine(&v.id) else {
+                continue;
+            };
+            let guests: u32 = eng
+                .all_tasks()
+                .filter(|t| t.is_active() && t.machine.as_ref() == Some(&v.id))
+                .map(|t| t.spec.requirements.guests)
+                .sum();
+            out.push(FlakyHost {
+                id: v.id.clone(),
+                class: mc.host_class(),
+                free: guests < v.policy.max_guests,
+            });
+        }
+        out
+    }
+
+    // ---------------------------------------------------- legs and the job
+
+    pub(crate) async fn cancel_task(
+        &self,
+        eng: &mut Engine,
+        id: &TaskId,
+        reason: &str,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(t) = eng.task_mut(id) else {
+            return Ok(());
+        };
+        if !t.is_open() {
+            return Ok(());
+        }
+        let active = t.is_active();
+        let machine = t.machine.clone();
+        t.state = TaskState::Cancelled;
+        t.finished = Some(now);
+        t.lease_expires = None;
+        t.meta.cancel_reason = Some(reason.to_string());
+        self.save_t(eng, id).await?;
+        self.db.close_log(id, now).await?;
+        if let (true, Some(m)) = (active, machine) {
+            self.send_to(
+                &m,
+                ServerMsg::Cancel {
+                    task: id.clone(),
+                    reason: reason.to_string(),
+                },
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Closes a leg with its verdict and stops what it no longer needs.
+    pub(crate) async fn finish_leg(
+        &self,
+        eng: &mut Engine,
+        job_id: &JobId,
+        leg_name: &str,
+        verdict: Verdict,
+        note: Option<String>,
+        now: Ts,
+    ) -> Result<()> {
+        let Some(job) = eng.jobs.get_mut(job_id) else {
+            return Ok(());
+        };
+        let Some(leg) = job.legs.get_mut(leg_name) else {
+            return Ok(());
+        };
+        if leg.state == LegState::Done {
+            return Ok(());
+        }
+        leg.state = LegState::Done;
+        leg.verdict = Some(verdict);
+        if let Some(n) = note {
+            leg.note = Some(match leg.note.take() {
+                Some(old) => format!("{old}; {n}"),
+                None => n,
+            });
+        }
+        let build_task = leg.build_task.clone();
+        let note = leg.note.clone();
+        let stop: Vec<TaskId> = job
+            .tasks
+            .values()
+            .filter(|t| {
+                t.is_open()
+                    && t.meta.leg == leg_name
+                    && (matches!(t.spec.kind, TaskKind::Plan | TaskKind::TestShard)
+                        || build_task.as_ref() == Some(t.id()))
+            })
+            .map(|t| t.id().clone())
+            .collect();
+        self.save_l(eng, job_id, leg_name).await?;
+        for id in stop {
+            self.cancel_task(eng, &id, "its leg has ended", now).await?;
+        }
+        self.emit_full(
+            "job.leg-done",
+            None,
+            Some(job_id),
+            None,
+            "scheduler",
+            json!({"leg": leg_name, "verdict": verdict, "note": note}),
+        )
+        .await?;
+        let all_done = eng
+            .jobs
+            .get(job_id)
+            .is_some_and(|j| j.legs.values().all(|l| l.state == LegState::Done));
+        if all_done {
+            let legs = &eng.jobs[job_id].legs;
+            let any = |v: Verdict| legs.values().any(|l| l.verdict == Some(v));
+            let verdict = if any(Verdict::Fail) {
+                Verdict::Fail
+            } else if any(Verdict::InfraError) || legs.is_empty() {
+                Verdict::InfraError
+            } else {
+                Verdict::Pass
+            };
+            self.finish_job(eng, job_id, verdict, None, "scheduler")
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Ends a job: stops its tasks, writes the verdict and the flake
+    /// ledger, and drops it from memory.
+    pub(crate) async fn finish_job(
+        &self,
+        eng: &mut Engine,
+        id: &JobId,
+        verdict: Verdict,
+        note: Option<String>,
+        actor: &str,
+    ) -> Result<Option<Job>> {
+        let now = self.clock.now();
+        let Some(job) = eng.jobs.get(id) else {
+            return Ok(None);
+        };
+        let open: Vec<TaskId> = job
+            .tasks
+            .values()
+            .filter(|t| t.is_open())
+            .map(|t| t.id().clone())
+            .collect();
+        for tid in open {
+            let kind = eng.task(&tid).map(|t| t.spec.kind);
+            let heir = if matches!(kind, Some(TaskKind::Build | TaskKind::FetchArtifact)) {
+                Self::waiters(eng, &tid)
+                    .iter()
+                    .filter_map(|w| eng.task(w))
+                    .map(|w| w.spec.job.clone())
+                    .find(|j| j != id)
+            } else {
+                None
+            };
+            match heir {
+                Some(heir) => {
+                    // Another job waits for this build: it moves there.
+                    let mut t = eng
+                        .jobs
+                        .get_mut(id)
+                        .and_then(|j| j.tasks.remove(&tid))
+                        .expect("listed above");
+                    t.spec.job = heir.clone();
+                    self.db.save_task(&t).await?;
+                    eng.task_job.insert(tid.clone(), heir.clone());
+                    if let Some(h) = eng.jobs.get_mut(&heir) {
+                        h.tasks.insert(tid, t);
+                    }
+                }
+                None => {
+                    self.cancel_task(eng, &tid, "its job has ended", now)
+                        .await?;
+                }
+            }
+        }
+        let rec = eng.jobs.get_mut(id).expect("checked above");
+        rec.job.state = if verdict == Verdict::Cancelled {
+            JobState::Cancelled
+        } else {
+            JobState::Finished
+        };
+        rec.job.verdict = Some(verdict);
+        rec.job.finished = Some(now);
+        let mut notes: Vec<String> = rec.job.note.take().into_iter().collect();
+        notes.extend(note);
+        for l in rec.legs.values() {
+            if let Some(n) = &l.note {
+                notes.push(format!("{}: {n}", l.leg));
+            }
+        }
+        rec.job.note = (!notes.is_empty()).then(|| notes.join("; "));
+        let rec = rec.clone();
+        self.db.save_job(&rec.job, &rec.meta).await?;
+
+        if matches!(verdict, Verdict::Pass | Verdict::Fail) {
+            for leg in rec.legs.values() {
+                for cmd in &leg.flaky_ok {
+                    let host = rec
+                        .tasks
+                        .values()
+                        .filter(|t| t.meta.leg == leg.leg)
+                        .filter_map(|t| t.result.as_ref())
+                        .flat_map(|r| r.commands.iter())
+                        .find(|c| {
+                            &c.name == cmd
+                                && matches!(c.status, CommandStatus::Fail | CommandStatus::Timeout)
+                        })
+                        .map(|c| c.ran_host.clone());
+                    self.db
+                        .add_flake(now, id, cmd, leg.arch, host.as_ref())
+                        .await?;
+                    self.emit_full(
+                        "job.flaky-ok",
+                        host.as_ref(),
+                        Some(id),
+                        None,
+                        "scheduler",
+                        json!({"leg": leg.leg, "command": cmd}),
+                    )
+                    .await?;
+                }
+            }
+            if rec.legs.values().any(|l| !l.flaky_ok.is_empty()) {
+                for f in self.db.flakes(now - WEEK_S, CHRONIC_AT).await? {
+                    let mine = rec
+                        .legs
+                        .values()
+                        .any(|l| l.arch == f.arch && l.flaky_ok.contains(&f.command));
+                    // Raised once, when the count reaches the line.
+                    if mine && f.count_7d == CHRONIC_AT {
+                        self.emit_full(
+                            "flake.chronic",
+                            None,
+                            Some(id),
+                            None,
+                            "scheduler",
+                            json!({"command": f.command, "arch": f.arch, "count_7d": f.count_7d}),
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        for l in self.db.leases().await? {
+            if rec.tasks.contains_key(&l.holder) {
+                self.db.drop_lease(&l.resource).await?;
+                self.emit_full(
+                    "lease.released",
+                    Some(&l.machine),
+                    None,
+                    Some(&l.holder),
+                    "scheduler",
+                    json!({"kind": l.kind}),
+                )
+                .await?;
+            }
+        }
+        for tid in rec.tasks.keys() {
+            eng.task_job.remove(tid);
+            eng.waiting.remove(tid);
+        }
+        eng.jobs.remove(id);
+        self.emit_full(
+            "job.finished",
+            None,
+            Some(id),
+            None,
+            actor,
+            json!({"verdict": verdict, "note": rec.job.note, "kind": rec.job.spec.kind,
+                   "seconds": now - rec.job.created}),
+        )
+        .await?;
+        Ok(Some(rec.job))
+    }
+}
