@@ -559,6 +559,34 @@ mod tests {
     const EXAMPLE: &str = include_str!("../../../deploy/server.example.toml");
 
     #[test]
+    fn the_overflow_role_and_build_seeds_parse() {
+        // The example with what its comments describe switched on.
+        let text = EXAMPLE
+            .replace(
+                "# [[admission.build_seeds]]\n# machine = \"pi1\"\n# kind    = \"warm\"\n# seconds = 400.0",
+                "[[admission.build_seeds]]\nmachine = \"pi1\"\nkind    = \"warm\"\nseconds = 400.0",
+            )
+            .replace(
+                "tags = [\"tester-a64\", \"device-pi\"]",
+                "tags = [\"tester-a64\", \"device-pi\", \"overflow-builder-a64\"]",
+            );
+        assert_ne!(text, EXAMPLE);
+        let cfg = ServerConfig::from_toml(&text).unwrap();
+        let pi1 = cfg.machine(&"pi1".into()).unwrap();
+        assert!(pi1
+            .tags
+            .contains(&fleet_proto::MachineTag::OverflowBuilderA64));
+        assert!(pi1.policy.receives_images, "it stays an image receiver");
+        let seeds = &cfg.admission.build_seeds;
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(
+            (seeds[0].machine.as_str(), seeds[0].kind, seeds[0].seconds),
+            ("pi1", fleet_sched::BuildKind::Warm, 400.0)
+        );
+        assert_eq!(cfg.admission.overflow_limit_factor, 3.0);
+    }
+
+    #[test]
     fn example_config_parses_with_the_five_machines() {
         let cfg = ServerConfig::from_toml(EXAMPLE).unwrap();
         let names: Vec<&str> = cfg.machines.iter().map(|m| m.name.as_str()).collect();

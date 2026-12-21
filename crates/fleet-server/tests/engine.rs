@@ -946,3 +946,124 @@ async fn a_policy_refusal_of_an_image_is_an_error_event_and_that_host_is_left_al
         .iter()
         .all(|(m, _)| m != "pi1"));
 }
+
+/// The Mac is the regular aarch64 builder and it is busy; pi1 has the
+/// overflow role and a seed for the kind of build this is.
+#[tokio::test]
+async fn a_busy_mac_lets_an_overflow_pi_build_and_a_failed_one_goes_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    for m in cfg.machines.iter_mut().filter(|m| m.name.as_str() == "pi1") {
+        m.tags.push(fleet_proto::MachineTag::OverflowBuilderA64);
+        m.policy.max_parallel_builds = 1;
+    }
+    // No kept tree yet: every build on pi1 is cold. 100 s is far sooner
+    // than waiting for the Mac's build slot and then its build.
+    cfg.admission.build_seeds = vec![fleet_sched::BuildSeed {
+        machine: "pi1".into(),
+        kind: fleet_sched::BuildKind::Cold,
+        seconds: 100.0,
+    }];
+    let f = Fleet::start_with(tmp.path(), cfg, &["mac", "pi1"], T0).await;
+    f.set_plan(&["t1"]);
+    // The Mac builds a commit and does not finish; pi1's first build of
+    // the next commit breaks.
+    let pi_builds = Arc::new(AtomicU32::new(0));
+    let n = pi_builds.clone();
+    f.set_hook(move |m, s, r| {
+        if s.kind != TaskKind::Build {
+            return Do::Send;
+        }
+        if m == "mac" {
+            return Do::Hold;
+        }
+        if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::Other,
+                detail: "the build tree is broken".into(),
+            };
+            r.rc = None;
+        } else {
+            r.started -= 300;
+        }
+        Do::Send
+    });
+    let hold = f.lane_run(SHA_B, &["aarch64"]).await;
+    let (_, held) = f
+        .offer_where("the mac's build", |m, s| {
+            m == "mac" && s.kind == TaskKind::Build && s.job == hold.id
+        })
+        .await;
+    assert!(
+        f.offers()
+            .iter()
+            .all(|(m, s)| !(m == "pi1" && s.kind == TaskKind::Build)),
+        "the Mac was free: the Pi was not asked: {:?}",
+        f.offer_log()
+    );
+
+    // The next commit: the Mac cannot start its build, pi1 would be done sooner.
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let (m, b) = f
+        .offer_where("the overflow build", |_, s| {
+            s.kind == TaskKind::Build && s.job == job.id
+        })
+        .await;
+    assert_eq!(m, "pi1", "{:?}", f.offer_log());
+    assert!(
+        b.upload,
+        "what a Pi builds goes to the store for the receivers"
+    );
+    assert!(b.board.is_none());
+    assert!(
+        b.timeout_s <= 300,
+        "limited to three times its estimate: {}",
+        b.timeout_s
+    );
+    let ev = events_of(&f.core, "build.overflow").await;
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].machine, Some("pi1".into()));
+    assert_eq!(ev[0].detail["regular"], "mac");
+    assert_eq!(ev[0].detail["kind"], "cold");
+    assert_eq!(ev[0].detail["est_build_s"], 100.0);
+    assert!(ev[0].detail["regular_finish_s"].as_u64().unwrap() > 100);
+
+    // It failed for infrastructure reasons: pi1 gets no build of this key
+    // again, and nothing is held against it as a tester.
+    eventually("the failed overflow build is noted", || async {
+        events_of(&f.core, "build.overflow-failed").await.len() == 1
+    })
+    .await;
+    f.beat().await;
+    f.core.schedule().await.unwrap();
+    f.advance(30).await;
+    f.core.schedule().await.unwrap();
+    assert_eq!(
+        f.offers_of(&job.id, TaskKind::Build)
+            .iter()
+            .filter(|(m, _)| m == "pi1")
+            .count(),
+        1,
+        "{:?}",
+        f.offer_log()
+    );
+    assert_eq!(pi_builds.load(Ordering::SeqCst), 1);
+
+    // The Mac's build ends: the Mac builds the key, the job passes, and no
+    // image ever went to the Mac.
+    f.set_hook(|_, _, _| Do::Send);
+    f.release("mac", &held.id);
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert!(
+        f.offers()
+            .iter()
+            .all(|(m, s)| !(m == "mac" && s.kind == TaskKind::FetchArtifact)),
+        "{:?}",
+        f.offer_log()
+    );
+    assert!(f
+        .offers_of(&job.id, TaskKind::Build)
+        .iter()
+        .any(|(m, _)| m == "mac"));
+}

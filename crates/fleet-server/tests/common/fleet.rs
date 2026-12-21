@@ -244,9 +244,16 @@ impl Worker {
         mut ctl: mpsc::UnboundedReceiver<Ctl>,
         ready: tokio::sync::oneshot::Sender<()>,
     ) {
+        // A machine with the overflow role has cargo and a kept build tree.
+        let mut info = fake_info(&self.id);
+        info.has_cargo |= self.core.config().machines.iter().any(|m| {
+            m.name.as_str() == self.id
+                && m.tags
+                    .contains(&fleet_proto::MachineTag::OverflowBuilderA64)
+        });
         let hello = WorkerMsg::Hello {
             proto: PROTO_VERSION,
-            info: fake_info(&self.id),
+            info,
             running: vec![],
             last_seq: 0,
         };

@@ -224,6 +224,15 @@ pub struct RunnerConfig {
     /// shard with a `cargo_commands` command never runs without them.
     #[serde(default)]
     pub built_tree_files: Vec<String>,
+    /// One build tree that this host keeps between builds, instead of a
+    /// fresh worktree per build task: the next build of a nearby commit is
+    /// incremental. It is reset to the task's commit (tracked files forced,
+    /// untracked files that are not ignored removed) and holds one build at
+    /// a time. For hosts where a from-scratch build is too slow to be of
+    /// use; must be under a farm root, with room for the sibling links
+    /// beside it.
+    #[serde(default)]
+    pub build_tree: Option<String>,
     /// Commands (substring match) that need a Rust toolchain on the host.
     #[serde(default)]
     pub cargo_commands: Vec<String>,
@@ -290,6 +299,7 @@ impl RunnerConfig {
             boards: BTreeMap::new(),
             default_suites: d_suites(),
             built_tree_files: Vec::new(),
+            build_tree: None,
             cargo_commands: Vec::new(),
             lock3: true,
             lock3_dir: None,
@@ -583,6 +593,8 @@ struct Runner {
     cache: Cache,
     report: RunnerReport,
     store_override: Option<Box<dyn ArtifactStore>>,
+    /// Held while this task uses the host's kept build tree.
+    tree_lock: Option<nix::fcntl::Flock<std::fs::File>>,
 }
 
 /// One child with its output forwarded line by line.
@@ -813,6 +825,12 @@ impl Runner {
     /// shared objects. Nothing is written outside the workspace: the
     /// mirror is only read, there is no stash and no checkout elsewhere.
     fn checkout(&mut self) -> Result<PathBuf, Fail> {
+        self.checkout_into(None)
+    }
+
+    /// The worktree of the task's commit: a fresh one in the workspace, or
+    /// (`kept`) the host's one kept build tree, reset to the commit.
+    fn checkout_into(&mut self, kept: Option<PathBuf>) -> Result<PathBuf, Fail> {
         let sha = self.spec().sha.clone();
         if !sha.is_full() {
             return Err(other(format!("{:?} is not a full sha", sha.as_str())));
@@ -890,8 +908,27 @@ impl Runner {
         }
         let tree = self
             .guard
-            .check_write(&self.tree())
+            .check_write(kept.as_deref().unwrap_or(&self.tree()))
             .map_err(|e| (InfraCause::PathRefused, format!("worktree: {e}")))?;
+        if kept.is_some() && self.tree_lock.is_none() {
+            // One build at a time in the kept tree, for as long as this
+            // task runs.
+            if let Some(parent) = tree.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io_fail("build tree", e))?;
+            }
+            let mut name = tree.file_name().unwrap_or_default().to_os_string();
+            name.push(".lock");
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(tree.with_file_name(name))
+                .map_err(|e| io_fail("build tree lock", e))?;
+            self.tree_lock = Some(
+                nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
+                    .map_err(|(_, e)| other(format!("build tree lock: {e}")))?,
+            );
+        }
+        let reuse = kept.is_some() && tree.join(".git").exists();
         let git = |dir: Option<&Path>, args: &[&std::ffi::OsStr]| -> Result<(), Fail> {
             let mut c = Command::new("git");
             if let Some(d) = dir {
@@ -913,26 +950,32 @@ impl Runner {
                 Err(other(format!("worktree: git failed: {short}")))
             }
         };
-        git(
-            None,
-            &[
-                "clone".as_ref(),
-                "--quiet".as_ref(),
-                "--shared".as_ref(),
-                "--no-checkout".as_ref(),
-                mirror.as_os_str(),
-                tree.as_os_str(),
-            ],
-        )?;
-        git(
-            Some(&tree),
-            &[
-                "checkout".as_ref(),
-                "--quiet".as_ref(),
-                "--detach".as_ref(),
-                sha.as_str().as_ref(),
-            ],
-        )?;
+        if !reuse {
+            git(
+                None,
+                &[
+                    "clone".as_ref(),
+                    "--quiet".as_ref(),
+                    "--shared".as_ref(),
+                    "--no-checkout".as_ref(),
+                    mirror.as_os_str(),
+                    tree.as_os_str(),
+                ],
+            )?;
+        }
+        let mut co: Vec<&std::ffi::OsStr> = vec!["checkout".as_ref(), "--quiet".as_ref()];
+        if reuse {
+            // Exactly the commit: changes to tracked files go, and so do
+            // untracked files that are not ignored (ignored ones are the
+            // build outputs that make the next build incremental).
+            co.push("--force".as_ref());
+        }
+        co.push("--detach".as_ref());
+        co.push(sha.as_str().as_ref());
+        git(Some(&tree), &co)?;
+        if reuse {
+            git(Some(&tree), &["clean".as_ref(), "-fdq".as_ref()])?;
+        }
         // The build reads `../<name>`: link the sibling checkouts next to
         // the worktree. Links only; the checkouts themselves are not touched.
         let sib = self.siblings_dir();
@@ -943,7 +986,11 @@ impl Runner {
                 if Some(&name) == mirror_name.as_ref() || !e.path().is_dir() {
                     continue;
                 }
-                let link = self.tf.workspace.join(&name);
+                let beside = match &kept {
+                    Some(_) => tree.parent().unwrap_or(&self.tf.workspace).to_path_buf(),
+                    None => self.tf.workspace.clone(),
+                };
+                let link = beside.join(&name);
                 if link.symlink_metadata().is_err() {
                     let _ = std::os::unix::fs::symlink(e.path(), &link);
                 }
@@ -952,6 +999,14 @@ impl Runner {
         for d in ["logs", "tmp"] {
             std::fs::create_dir_all(self.tf.workspace.join(d))
                 .map_err(|e| io_fail("workspace", e))?;
+        }
+        if kept.is_some() {
+            say(format!(
+                "kept build tree {} at {}",
+                if reuse { "reset" } else { "created" },
+                sha.short()
+            ));
+            return Ok(tree);
         }
         say(format!("worktree at {} from the mirror", sha.short()));
         Ok(tree)
@@ -1263,7 +1318,11 @@ impl Runner {
     fn build(&mut self) -> Result<i32, Fail> {
         let arch = self.arch();
         let (board_args, files, strict, kernel) = self.board_cfg()?;
-        let tree = self.checkout()?;
+        let kept = match (&self.tf.cfg.build_tree, &self.tf.spec.board) {
+            (Some(t), None) => Some(expand_home(t)),
+            _ => None,
+        };
+        let tree = self.checkout_into(kept)?;
         // Before anything is mutated.
         let (key, inputs) = self.key(&tree)?;
         if let Some(want) = self.tf.spec.key.clone() {
@@ -2095,6 +2154,7 @@ pub fn run_with_store(task_file: &Path, store: Option<Box<dyn ArtifactStore>>) -
         guard,
         report: RunnerReport::default(),
         store_override: store,
+        tree_lock: None,
     };
     say(format!(
         "{kind:?} task {} attempt {} at {} for {}",

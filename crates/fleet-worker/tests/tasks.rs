@@ -174,6 +174,12 @@ fn fake_repo(base: &Path) -> String {
     write(&m.join("harness/shared.sh"), "#!/bin/sh\n", true);
     write(&m.join("kernel/main.rs"), "fn main() {}\n", false);
     write(&m.join("README.md"), "# fake\n", false);
+    // Build outputs are ignored files, as in the real repository.
+    write(
+        &m.join(".gitignore"),
+        "/target/\n/userland/target/\n/disk-*\n",
+        false,
+    );
     let sha = commit(&m, "first");
     let b = base.join("siblings/brush");
     std::fs::create_dir_all(&b).unwrap();
@@ -1203,6 +1209,68 @@ async fn a_build_that_leaves_no_built_tree_file_stores_nothing() {
         d.log
     );
     assert!(d.result.artifact.is_none());
+}
+
+/// A host where a from-scratch build is too slow keeps one build tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_build_tree_is_reset_to_the_commit_and_stays_warm() {
+    let mut h = Host::new("desk", false, None, |c, base| {
+        c.build_tree = Some(base.join("farm/keep/tree").to_str().unwrap().into());
+    })
+    .await;
+    let kept = h.base.join("farm/keep/tree");
+    let first = h.build().await;
+    assert_eq!(git(&kept, &["rev-parse", "HEAD"]).trim(), h.sha);
+    assert!(kept.join("target/final-x86_64/kernel").is_file());
+    assert!(
+        h.base.join("farm/keep/brush").exists(),
+        "the siblings are linked beside the kept tree"
+    );
+    // What a build leaves behind: outputs (ignored files) stay for the
+    // next build; a stray file and an edited source do not survive.
+    write(&kept.join("target/warm-marker"), "objects\n", false);
+    write(&kept.join("stray.txt"), "left over\n", false);
+    write(
+        &kept.join("kernel/main.rs"),
+        "fn main() { edited }\n",
+        false,
+    );
+
+    // The next commit.
+    let mirror = h.mirror();
+    write(
+        &mirror.join("kernel/main.rs"),
+        "fn main() { second }\n",
+        false,
+    );
+    let second_sha = commit(&mirror, "second");
+    h.sha = second_sha.clone();
+    let second = h.build().await;
+    assert_ne!(first, second);
+    assert_eq!(git(&kept, &["rev-parse", "HEAD"]).trim(), second_sha);
+    assert_eq!(
+        std::fs::read_to_string(kept.join("kernel/main.rs")).unwrap(),
+        "fn main() { second }\n"
+    );
+    assert!(!kept.join("stray.txt").exists());
+    assert!(
+        kept.join("target/warm-marker").is_file(),
+        "the tree stays warm"
+    );
+    assert_eq!(git(&kept, &["status", "--porcelain"]).trim(), "");
+    // The artifact is the second commit's: its image and its kernel tag.
+    let rec = h.cache().lookup(&h.id(&second, None)).unwrap();
+    assert_eq!(rec.kernel_tag.as_deref(), Some(&second_sha[..10]));
+    let img = h
+        .cache()
+        .files_dir(&h.id(&second, None))
+        .join("disk-x86_64.img");
+    assert!(std::fs::read_to_string(img).unwrap().contains("second"));
+    assert_eq!(h.builds(), 2);
+    // Tests still run in a tree of their own, from the artifact.
+    let planned = h.plan().await.result.planned;
+    let s = h.shard(&second, &planned);
+    h.run(s).await.completed();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

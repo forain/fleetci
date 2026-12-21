@@ -49,6 +49,7 @@ mem_reserve_min_mb     = 4096   # ... and 4 GB
 psi_mem_some_avg10_max = 10.0   # percent
 psi_io_full_avg10_max  = 5.0    # percent
 load_per_cpu_max       = 1.5
+overflow_limit_factor  = 3.0    # an overflow build is taken back after this many times its estimate
 snapshot_max_age_s     = 90
 shard_target_s         = 720.0  # 12 minutes
 history_window         = 7      # median of the last N runs
@@ -255,7 +256,28 @@ protected_paths     = [
   "/home/USER/code",
 ]
 
-# pi1: aarch64 KVM tester (receives images) and the Pi device under test. No cargo.
+# Known build durations per machine and kind of build. The fleet learns
+# its own; until then these count. An overflow builder (below) gets a build
+# of a kind only if it has history or a seed for that kind: never on a
+# default. Kinds: warm (the host kept its build tree and little moved),
+# large (ports, siblings or many parts moved), cold (no kept tree, or the
+# toolchain lock, the Rust toolchain, a lock file or the base image moved).
+# [[admission.build_seeds]]
+# machine = "pi1"
+# kind    = "warm"
+# seconds = 400.0
+#
+# [[admission.build_seeds]]
+# machine = "pi1"
+# kind    = "cold"
+# seconds = 6000.0
+
+# pi1: aarch64 KVM tester (receives images) and the Pi device under test.
+# Add the tag "overflow-builder-a64" to let it build aarch64 image sets when
+# every regular builder is busy and it would be done sooner than all of
+# them (their wait included). It needs cargo, a [runner] with build_tree (one
+# kept build tree) on the host, and seeds or history as above. It stays an
+# image receiver; what it builds goes to the image receivers only.
 [[machines]]
 name = "pi1"
 arch = "aarch64"
