@@ -35,6 +35,10 @@
   <string>/path/to/leandros-farm</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <!-- launchd starts agents with a minimal PATH. The worker reports `cargo`
+         only if it is on this PATH; without it the machine gets no builds. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>RUST_LOG</key>
     <string>info</string>
   </dict>
