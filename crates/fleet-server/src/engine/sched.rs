@@ -335,6 +335,14 @@ impl Core {
                 view,
             });
         }
+        // Machines the farm scripts hold right now get nothing new.
+        let legacy: Vec<MachineId> = self
+            .cfg
+            .legacy_locks
+            .held()
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect();
         let mut queued = Vec::new();
         for j in eng.jobs.values() {
             for t in j.tasks.values() {
@@ -342,6 +350,11 @@ impl Core {
                     continue;
                 }
                 let mut excluded = t.meta.excluded.clone();
+                for m in &legacy {
+                    if !excluded.contains(m) {
+                        excluded.push(m.clone());
+                    }
+                }
                 for (m, until) in &t.meta.refused {
                     if *until > now && !excluded.contains(m) {
                         excluded.push(m.clone());

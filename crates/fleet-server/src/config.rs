@@ -79,6 +79,14 @@ pub struct ServerConfig {
     /// The server's artifact store (design 10.5).
     #[serde(default)]
     pub artifacts: ArtifactConfig,
+    /// The git dir workers get commits from (`/worker/v1/source`), read
+    /// only. Default: `queue.git_dir`.
+    #[serde(default)]
+    pub source_git_dir: Option<PathBuf>,
+    /// The farm scripts' locks, honoured until the scripts are retired
+    /// (design 20).
+    #[serde(default)]
+    pub legacy_locks: crate::legacy::LegacyLocks,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -356,6 +364,8 @@ impl ServerConfig {
             queue: QueueSettings::default(),
             hygiene: HygieneConfig::default(),
             artifacts: ArtifactConfig::default(),
+            source_git_dir: None,
+            legacy_locks: Default::default(),
         }
     }
 
@@ -385,6 +395,13 @@ impl ServerConfig {
     /// `~/.config/leandros-fleet/server.toml` (honours `XDG_CONFIG_HOME`).
     pub fn default_path() -> Result<PathBuf> {
         Ok(config_dir()?.join("server.toml"))
+    }
+
+    /// Where workers' source packs are made from, if anywhere.
+    pub fn source_git_dir(&self) -> Option<PathBuf> {
+        self.source_git_dir
+            .clone()
+            .or_else(|| self.queue.git_dir.clone())
     }
 
     /// The directory of the log store, the artifact store and the ledger.

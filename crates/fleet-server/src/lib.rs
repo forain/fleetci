@@ -26,10 +26,12 @@ pub mod db;
 pub mod engine;
 pub mod git;
 pub mod hub;
+pub mod legacy;
 pub mod logs;
 pub mod mq;
 pub mod net;
 pub mod server;
+pub mod source;
 pub mod transport;
 pub mod ui;
 

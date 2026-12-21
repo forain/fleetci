@@ -270,6 +270,7 @@ pub fn worker_router(core: Arc<Core>) -> Router {
             "/worker/v1/artifacts/{key}/{arch}/{board}/record",
             get(get_record).put(put_record),
         )
+        .route("/worker/v1/source/{sha}/pack", get(crate::source::get_pack))
         .fallback(|| async { ApiFail::not_found("no such worker endpoint") })
         .layer(DefaultBodyLimit::disable())
         .with_state(core)

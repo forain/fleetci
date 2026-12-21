@@ -18,6 +18,13 @@ db_path = "/path/to/fleet-state/fleet.db"
 # Default: the directory of db_path.
 state_dir = "/path/to/fleet-state"
 
+# The git dir workers get commits from (GET /worker/v1/source/<sha>/pack on the
+# worker listener), read only: a bare mirror or a checkout's .git. A worker
+# without `mirror_remote` asks here when its mirror lacks a commit, so source
+# reaches every machine over the one connection it already has.
+# Default: queue.git_dir.
+source_git_dir = "/path/to/leandros.git"
+
 # Created with:
 #   fleet-server ca init
 #   fleet-server ca issue-server <the name or address workers dial>
@@ -60,6 +67,20 @@ flaky_fallback_class_x86_64  = "desktop"
 command = "example-heavy-suite"
 class   = "pi"
 reason  = "example entry: needs more memory than a Pi has"
+
+# The farm scripts' lock directory (design 20), while scripts and FleetCI
+# share machines. A machine whose kinds are held (`<kind>.<n>/pid` of a live
+# process, or a `<kind>.want` file younger than 45 minutes) gets no new task.
+# Read only. The server's own host is better served by `lock3_dir` in its
+# worker.toml, which also counts slots. Remove the section when the scripts
+# are retired.
+[legacy_locks]
+dir = "/path/to/farm-scripts/locks"
+[legacy_locks.kinds]
+laptop = ["laptop"]
+mac    = ["mac", "maclane"]
+pi1    = ["pi"]
+pi2    = ["pi2"]
 
 # Resource needs and timeouts of the tasks the engine creates.
 [tasks]
