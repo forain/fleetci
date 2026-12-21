@@ -1,0 +1,138 @@
+//! The snapshot the scheduler works on. The server builds one per tick from
+//! its database and the latest worker heartbeats; the scheduler never
+//! changes it.
+
+use crate::config::SchedConfig;
+use crate::estimate::{DurationHistory, Estimator, SpeedFactors};
+use crate::skip::{HostClass, SkipLists};
+use fleet_proto::{
+    Accel, Arch, BuildKey, Exclusive, MachineId, MachineTag, MachineView, PriorityClass,
+    Requirements, TaskId, TaskSpec, TaskState, Ts,
+};
+use serde::{Deserialize, Serialize};
+
+/// A task that holds resources on a machine: leased to it or running there.
+/// Such a task is never moved (7.2.5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActiveTask {
+    pub spec: TaskSpec,
+    /// `Leased` or `Running`.
+    pub state: TaskState,
+    pub class: PriorityClass,
+    /// When it started running; `None` while only leased.
+    pub started: Option<Ts>,
+    pub lease_expires: Option<Ts>,
+}
+
+/// An exclusive lease on a machine (quiet or device).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldLease {
+    pub kind: Exclusive,
+    pub holder: TaskId,
+    pub expires: Ts,
+}
+
+/// An image set that is complete on a machine's own disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalArtifact {
+    pub key: BuildKey,
+    pub arch: Arch,
+    #[serde(default)]
+    pub board: Option<String>,
+}
+
+/// One machine as the scheduler sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostState {
+    pub view: MachineView,
+    pub class: HostClass,
+    /// Tasks leased to or running on the machine.
+    #[serde(default)]
+    pub active: Vec<ActiveTask>,
+    /// Exclusive leases held on the machine.
+    #[serde(default)]
+    pub leases: Vec<HeldLease>,
+    /// Image sets already complete on the machine (built or received).
+    #[serde(default)]
+    pub local_artifacts: Vec<LocalArtifact>,
+    /// Measured seconds to send an image set to this machine, if known.
+    #[serde(default)]
+    pub transfer_s: Option<f64>,
+}
+
+impl HostState {
+    pub fn id(&self) -> &MachineId {
+        &self.view.id
+    }
+
+    pub fn has_tag(&self, tag: MachineTag) -> bool {
+        self.view.tags.contains(&tag)
+    }
+
+    /// The acceleration a task would get here: the first of its acceptable
+    /// values the machine offers for the guest arch. `None` when the task
+    /// boots no guest or the machine offers none of them.
+    pub fn accel_for(&self, req: &Requirements) -> Option<Accel> {
+        let caps = &self.view.info.as_ref()?.guest_caps;
+        req.accel
+            .iter()
+            .copied()
+            .find(|a| caps.iter().any(|c| c.arch == req.arch && c.accel == *a))
+    }
+
+    pub fn has_artifact(&self, key: &BuildKey, arch: Arch, board: Option<&str>) -> bool {
+        self.local_artifacts
+            .iter()
+            .any(|a| &a.key == key && a.arch == arch && a.board.as_deref() == board)
+    }
+
+    /// Leases that have not expired at `now`.
+    pub fn live_leases(&self, now: Ts) -> impl Iterator<Item = &HeldLease> {
+        self.leases.iter().filter(move |l| l.expires > now)
+    }
+}
+
+/// A ready task waiting for a host. It is re-evaluated on every tick (7.2.5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueuedTask {
+    pub spec: TaskSpec,
+    /// The job's priority class (7.2.4).
+    pub class: PriorityClass,
+    /// The job's priority within the class; higher first.
+    pub priority: i32,
+    /// When the job was created; older first.
+    pub created: Ts,
+    /// Hosts this task must not go to again (8.5: two infra failures there).
+    #[serde(default)]
+    pub excluded_hosts: Vec<MachineId>,
+    /// Hosts to use only when nothing else can take the task (8.5: the host
+    /// of the last infra failure).
+    #[serde(default)]
+    pub avoid_hosts: Vec<MachineId>,
+}
+
+/// Everything one scheduler tick needs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SchedState {
+    pub now: Ts,
+    pub hosts: Vec<HostState>,
+    pub queued: Vec<QueuedTask>,
+    #[serde(default)]
+    pub history: DurationHistory,
+    #[serde(default)]
+    pub speeds: SpeedFactors,
+    #[serde(default)]
+    pub skips: SkipLists,
+    #[serde(default)]
+    pub config: SchedConfig,
+}
+
+impl SchedState {
+    pub fn estimator(&self) -> Estimator<'_> {
+        Estimator::new(&self.history, &self.speeds, &self.config)
+    }
+
+    pub fn host(&self, id: &MachineId) -> Option<&HostState> {
+        self.hosts.iter().find(|h| h.id() == id)
+    }
+}

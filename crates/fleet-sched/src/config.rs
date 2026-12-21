@@ -1,0 +1,196 @@
+//! Scheduler thresholds, with the design's defaults.
+
+use serde::{Deserialize, Serialize};
+
+/// Every tunable of the scheduler. `Default` gives the design's numbers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchedConfig {
+    /// Memory reserve as a fraction of the machine's memory (7.2.2: 15%).
+    pub mem_reserve_fraction: f64,
+    /// Memory reserve floor in MB (7.2.2: 4 GB). The larger of the two holds.
+    pub mem_reserve_min_mb: u64,
+    /// PSI mem `some avg10` must stay below this, percent (7.2.2: 10).
+    pub psi_mem_some_avg10_max: f32,
+    /// PSI io `full avg10` must stay below this, percent (7.2.2: 5).
+    pub psi_io_full_avg10_max: f32,
+    /// load1 must stay below `cpus` times this (7.2.2: 1.5).
+    pub load_per_cpu_max: f64,
+    /// A snapshot older than this is not trusted for admission (section 9: 90 s).
+    pub snapshot_max_age_s: i64,
+    /// Target shard length in seconds (7.3: 10 to 15 min, default 12).
+    pub shard_target_s: f64,
+    /// N of "median of the last N runs" (7.4).
+    pub history_window: usize,
+    /// Estimate for a command nobody has run yet, seconds.
+    pub default_command_s: f64,
+    /// Estimate for a task without commands and without history, seconds.
+    pub default_task_s: f64,
+    /// Estimate for a build without history: the cold reference build (section 3).
+    pub default_build_s: f64,
+    /// Weight of a new sample in the speed-factor EWMA (7.4).
+    pub speed_ewma_alpha: f64,
+    /// Per-command timeout = `timeout_factor` x estimate + `timeout_slack_s` (7.4).
+    pub timeout_factor: f64,
+    pub timeout_slack_s: f64,
+    /// Infra failures allowed on one host for one task (8.5: 2).
+    pub infra_max_per_host: u32,
+    /// Infra failures allowed in total for one task (8.5: 3).
+    pub infra_max_total: u32,
+    /// Re-runs of a failed command (8.6: 2).
+    pub flaky_max_reruns: u32,
+    /// Times a command may be planned without giving a final status before
+    /// the ledger reports an infra error instead of asking again.
+    pub max_replans: u32,
+    /// Image transfer time assumed for a receiving host without its own number.
+    pub default_transfer_s: f64,
+    /// A running task is assumed to need at least this much longer.
+    pub min_remaining_s: f64,
+    /// Overrides [`SchedConfig::backfill_tolerance`] when set. Kept for
+    /// configurations written before the tolerance existed; `None` (the
+    /// default) means "use `backfill_tolerance`".
+    pub backfill_max_slowdown: Option<f64>,
+    /// Backfill tolerance (7.2.3 and 7.2.6). The lowest estimated finish
+    /// wins. When the host with the lowest finish is busy, a host that can
+    /// start the task now takes it only if the task's estimated finish there
+    /// is at most this factor times that lowest finish (which includes the
+    /// wait for the busy host). Otherwise the task waits; the passed-over
+    /// host reports `too-slow` and does not count as idle while work waits.
+    ///
+    /// - `1.0` (the default) is the design's rule as written: finish times
+    ///   are compared and nothing else.
+    /// - Larger values trade a later finish of this task for a host kept
+    ///   busy; `f64::INFINITY` always starts where there is room. Values
+    ///   below 1.0 count as 1.0.
+    ///
+    /// Why 1.0: simulated mean makespan of the aarch64 lane runs, seed 1,
+    /// for tolerance 1.0 / 1.5 / 2.0 / unlimited:
+    /// - `mac-busy` (nine runs arrive while the Mac is full for 3 h):
+    ///   6670 / 6653 / 6719 / 6369 s, with 15 to 16 of 27 shards on desktop
+    ///   TCG in every case. Here the seeded speed factors are far from the
+    ///   simulated truth (a Pi is 2.5 times slower and desktop TCG 2.5
+    ///   times slower than estimated), so the tolerance hardly matters;
+    /// - the same scenario with true speeds equal to the estimates:
+    ///   2724 / 3593 / 3695 / 3417 s, with 5 / 16 / 16 / 16 shards on
+    ///   desktop TCG;
+    /// - `availability`: 1676 / 1676 / 1950 / 1893 s.
+    ///
+    /// So 1.0 is best or within 5% of the best everywhere, and a quarter
+    /// faster than any looser value once the estimates are right.
+    pub backfill_tolerance: f64,
+    /// Seconds one guest boot adds to a shard (7.3). A shard boots once per
+    /// boot group it holds, so splitting a boot group over shards costs one
+    /// more boot per piece.
+    pub boot_overhead_s: f64,
+    /// Host class used for a flaky re-run when the class of the failed run
+    /// has no free host (8.6): the Mac for aarch64, the desktop for x86.
+    pub flaky_fallback_class_aarch64: String,
+    pub flaky_fallback_class_x86_64: String,
+}
+
+impl Default for SchedConfig {
+    fn default() -> Self {
+        Self {
+            mem_reserve_fraction: 0.15,
+            mem_reserve_min_mb: 4096,
+            psi_mem_some_avg10_max: 10.0,
+            psi_io_full_avg10_max: 5.0,
+            load_per_cpu_max: 1.5,
+            snapshot_max_age_s: 90,
+            shard_target_s: 720.0,
+            history_window: 7,
+            default_command_s: 60.0,
+            default_task_s: 300.0,
+            default_build_s: 450.0,
+            speed_ewma_alpha: 0.2,
+            timeout_factor: 3.0,
+            timeout_slack_s: 900.0,
+            infra_max_per_host: 2,
+            infra_max_total: 3,
+            flaky_max_reruns: 2,
+            max_replans: 3,
+            default_transfer_s: 60.0,
+            min_remaining_s: 30.0,
+            backfill_max_slowdown: None,
+            backfill_tolerance: 1.0,
+            boot_overhead_s: 60.0,
+            flaky_fallback_class_aarch64: "mac".to_string(),
+            flaky_fallback_class_x86_64: "desktop".to_string(),
+        }
+    }
+}
+
+impl SchedConfig {
+    /// The backfill tolerance in force: `backfill_max_slowdown` if set, else
+    /// `backfill_tolerance`. Never below 1.0 (the lowest finish always may
+    /// start); NaN counts as 1.0.
+    pub fn effective_backfill_tolerance(&self) -> f64 {
+        let t = self
+            .backfill_max_slowdown
+            .unwrap_or(self.backfill_tolerance);
+        if t.is_nan() {
+            1.0
+        } else {
+            t.max(1.0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_the_design() {
+        let c = SchedConfig::default();
+        assert_eq!(c.mem_reserve_fraction, 0.15);
+        assert_eq!(c.mem_reserve_min_mb, 4096);
+        assert_eq!(c.psi_mem_some_avg10_max, 10.0);
+        assert_eq!(c.psi_io_full_avg10_max, 5.0);
+        assert_eq!(c.load_per_cpu_max, 1.5);
+        assert_eq!(c.shard_target_s, 12.0 * 60.0);
+        assert_eq!((c.timeout_factor, c.timeout_slack_s), (3.0, 900.0));
+        assert_eq!(
+            (c.infra_max_per_host, c.infra_max_total, c.flaky_max_reruns),
+            (2, 3, 2)
+        );
+    }
+
+    #[test]
+    fn backfill_and_boot_defaults() {
+        let c = SchedConfig::default();
+        assert_eq!(c.backfill_max_slowdown, None);
+        assert_eq!(c.backfill_tolerance, 1.0);
+        assert_eq!(c.boot_overhead_s, 60.0);
+        // (tolerance, slowdown override, effective)
+        let cases = [
+            (1.0, None, 1.0),
+            (1.5, None, 1.5),
+            (1.5, Some(2.0), 2.0),
+            (2.0, Some(1.0), 1.0),
+            (0.2, None, 1.0),
+            (1.5, Some(0.0), 1.0),
+            (f64::NAN, None, 1.0),
+            (f64::INFINITY, None, f64::INFINITY),
+        ];
+        for (backfill_tolerance, backfill_max_slowdown, want) in cases {
+            let c = SchedConfig {
+                backfill_tolerance,
+                backfill_max_slowdown,
+                ..Default::default()
+            };
+            assert_eq!(c.effective_backfill_tolerance(), want);
+        }
+        // Configurations written before these fields existed still load.
+        let old: SchedConfig = serde_json::from_str(r#"{"backfill_max_slowdown": 2.0}"#).unwrap();
+        assert_eq!(old.effective_backfill_tolerance(), 2.0);
+        assert_eq!(old.boot_overhead_s, 60.0);
+    }
+
+    #[test]
+    fn partial_config_fills_defaults() {
+        let c: SchedConfig = serde_json::from_str(r#"{"shard_target_s": 600.0}"#).unwrap();
+        assert_eq!(c.shard_target_s, 600.0);
+        assert_eq!(c.mem_reserve_min_mb, 4096);
+    }
+}
