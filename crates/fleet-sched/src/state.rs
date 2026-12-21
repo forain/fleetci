@@ -61,6 +61,13 @@ pub struct HostState {
 }
 
 impl HostState {
+    /// The image set of `spec` is complete on the machine.
+    pub fn has_artifact_of(&self, spec: &fleet_proto::TaskSpec) -> bool {
+        spec.key
+            .as_ref()
+            .is_some_and(|k| self.has_artifact(k, spec.requirements.arch, spec.board.as_deref()))
+    }
+
     pub fn id(&self) -> &MachineId {
         &self.view.id
     }
@@ -125,11 +132,36 @@ pub struct SchedState {
     pub skips: SkipLists,
     #[serde(default)]
     pub config: SchedConfig,
+    /// What a build of a key would be on a host that keeps its build tree.
+    /// A pair that is not listed is a cold build.
+    #[serde(default)]
+    pub build_kinds: Vec<BuildKindOf>,
+}
+
+/// The kind of build `key` is on `machine`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildKindOf {
+    pub key: fleet_proto::BuildKey,
+    pub machine: MachineId,
+    pub kind: crate::BuildKind,
 }
 
 impl SchedState {
     pub fn estimator(&self) -> Estimator<'_> {
         Estimator::new(&self.history, &self.speeds, &self.config)
+    }
+
+    pub fn build_kind(
+        &self,
+        key: Option<&fleet_proto::BuildKey>,
+        machine: &MachineId,
+    ) -> crate::BuildKind {
+        key.and_then(|k| {
+            self.build_kinds
+                .iter()
+                .find(|b| &b.key == k && &b.machine == machine)
+        })
+        .map_or(crate::BuildKind::Cold, |b| b.kind)
     }
 
     pub fn host(&self, id: &MachineId) -> Option<&HostState> {

@@ -384,6 +384,26 @@ impl<'a> Estimator<'a> {
     }
 
     /// Estimate for building `arch` images on a host.
+    /// What builds of `kind` took on `machine`: its own history, else the
+    /// configured seed. `None` when neither exists: there is no honest
+    /// number, and no default stands in for one.
+    pub fn build_of_kind(
+        &self,
+        arch: Arch,
+        machine: &MachineId,
+        kind: crate::BuildKind,
+    ) -> Option<f64> {
+        let n = self.config.history_window.max(1);
+        let name = build_kind_history_name(arch, kind, machine);
+        median(&self.history.all_hosts(&name, n)).or_else(|| {
+            self.config
+                .build_seeds
+                .iter()
+                .find(|s| &s.machine == machine && s.kind == kind)
+                .map(|s| s.seconds)
+        })
+    }
+
     pub fn build(&self, arch: Arch, machine: &MachineId, class: &HostClass) -> Estimate {
         self.lookup(
             &build_history_name(arch),
@@ -397,6 +417,11 @@ impl<'a> Estimator<'a> {
 }
 
 /// The history key of a build for `arch`.
+/// History name of the builds of one kind on one machine.
+pub fn build_kind_history_name(arch: Arch, kind: crate::BuildKind, machine: &MachineId) -> String {
+    format!("task:build:{}:{}@{}", arch.as_str(), kind.as_str(), machine)
+}
+
 pub fn build_history_name(arch: Arch) -> String {
     format!("task:build:{}", arch.as_str())
 }

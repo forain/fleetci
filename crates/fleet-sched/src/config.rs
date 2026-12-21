@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SchedConfig {
+    /// Known build durations per machine and kind of build, used until the
+    /// fleet has measured its own (and the only source for an overflow
+    /// builder without history: it never gets a build on a default).
+    pub build_seeds: Vec<BuildSeed>,
+    /// An overflow build is taken back and given to a regular builder when
+    /// it runs longer than this many times its estimate.
+    pub overflow_limit_factor: f64,
     /// Memory reserve as a fraction of the machine's memory (7.2.2: 15%).
     pub mem_reserve_fraction: f64,
     /// Memory reserve floor in MB (7.2.2: 4 GB). The larger of the two holds.
@@ -88,9 +95,100 @@ pub struct SchedConfig {
     pub flaky_fallback_class_x86_64: String,
 }
 
+/// How much of the tree a build has to make again on a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuildKind {
+    /// The host kept its build tree and little moved since its last build.
+    Warm,
+    /// The tree is kept, but ports, siblings or many parts moved.
+    Large,
+    /// No kept tree, an unknown last build, or an input that rebuilds
+    /// everything (toolchain lock, Rust toolchain, lock files, base image).
+    Cold,
+}
+
+/// Key inputs that rebuild everything when they move. (A lock file inside
+/// a tree group, like the userland's, is not visible as an input of its
+/// own; such a change reads as large or warm and the overflow time limit
+/// catches it.)
+const REBUILD_ALL_INPUTS: &[&str] = &[
+    "toolchain.lock",
+    "tree:rust-toolchain.toml",
+    "tree:rust-toolchain",
+    "tree:Cargo.lock",
+    "base-image",
+    "env-file",
+    "schema",
+    "kconfig",
+    "board",
+    "arch",
+];
+
+/// More moved inputs than this is a large build even without ports or
+/// siblings among them.
+const WARM_MAX_MOVED: usize = 4;
+
+impl BuildKind {
+    /// What building `new` is for a host whose kept build tree was last
+    /// built from `last` (`None`: no kept tree, or its inputs are unknown).
+    pub fn classify(
+        last: Option<&[fleet_proto::KeyInput]>,
+        new: &[fleet_proto::KeyInput],
+    ) -> BuildKind {
+        let Some(last) = last else {
+            return BuildKind::Cold;
+        };
+        if last.is_empty() || new.is_empty() {
+            return BuildKind::Cold;
+        }
+        let digest = |set: &[fleet_proto::KeyInput], name: &str| {
+            set.iter()
+                .find(|i| i.name == name)
+                .map(|i| i.digest.clone())
+        };
+        let mut names: Vec<&str> = last.iter().chain(new).map(|i| i.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let moved: Vec<&str> = names
+            .into_iter()
+            .filter(|n| digest(last, n) != digest(new, n))
+            .collect();
+        if moved.iter().any(|n| REBUILD_ALL_INPUTS.contains(n)) {
+            BuildKind::Cold
+        } else if moved.len() > WARM_MAX_MOVED
+            || moved
+                .iter()
+                .any(|n| n.starts_with("srchash:") || n.starts_with("sibling:"))
+        {
+            BuildKind::Large
+        } else {
+            BuildKind::Warm
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BuildKind::Warm => "warm",
+            BuildKind::Large => "large",
+            BuildKind::Cold => "cold",
+        }
+    }
+}
+
+/// One known build duration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildSeed {
+    pub machine: fleet_proto::MachineId,
+    pub kind: BuildKind,
+    pub seconds: f64,
+}
+
 impl Default for SchedConfig {
     fn default() -> Self {
         Self {
+            build_seeds: Vec::new(),
+            overflow_limit_factor: 3.0,
             mem_reserve_fraction: 0.15,
             mem_reserve_min_mb: 4096,
             psi_mem_some_avg10_max: 10.0,

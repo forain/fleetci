@@ -60,6 +60,10 @@ pub enum MachineTag {
     DeviceLaptop,
     DevicePi,
     PerfHost,
+    /// An aarch64 host that is no regular builder but may build when the
+    /// regular builders cannot start a build and it would finish sooner.
+    /// It still receives images; what it builds goes to image receivers only.
+    OverflowBuilderA64,
 }
 
 /// Scheduler-visible state of a machine (design 6, 9, 11).

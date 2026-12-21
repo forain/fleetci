@@ -65,6 +65,10 @@ pub struct Eligible {
     /// The acceleration the task's guests get; `None` for a task without guests.
     pub accel: Option<Accel>,
     pub image: ImageSource,
+    /// A build on a host that is no regular builder (an overflow builder):
+    /// the placement decides whether it is worth it.
+    #[serde(default)]
+    pub overflow: bool,
 }
 
 fn builder_tag(arch: Arch) -> MachineTag {
@@ -181,9 +185,19 @@ pub fn eligible(
         TaskKind::PerfRun => Some(MachineTag::PerfHost),
         _ => None,
     };
+    let mut overflow = false;
     if let Some(tag) = tag {
         if !host.has_tag(tag) {
-            return Err(Ineligible::MissingTag { tag });
+            // An overflow builder: aarch64 image sets only, never a board
+            // artifact, and only with cargo.
+            overflow = spec.kind == TaskKind::Build
+                && req.arch == Arch::Aarch64
+                && spec.board.is_none()
+                && host.has_tag(MachineTag::OverflowBuilderA64)
+                && info.has_cargo;
+            if !overflow {
+                return Err(Ineligible::MissingTag { tag });
+            }
         }
     }
     if spec.kind == TaskKind::DeviceStep
@@ -216,7 +230,11 @@ pub fn eligible(
     if req.cpus > usable_cpus || req.mem_mb > info.mem_mb {
         return Err(Ineligible::TooSmall);
     }
-    Ok(Eligible { accel, image })
+    Ok(Eligible {
+        accel,
+        image,
+        overflow,
+    })
 }
 
 #[cfg(test)]

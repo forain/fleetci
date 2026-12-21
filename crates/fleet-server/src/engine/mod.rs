@@ -76,6 +76,11 @@ pub struct Engine {
     /// Running tasks their machine's last heartbeat did not list, with the
     /// number of heartbeats in a row.
     pub(crate) absent: BTreeMap<TaskId, u32>,
+    /// Overflow builders: the key their kept build tree was last built for.
+    pub(crate) kept_trees: BTreeMap<MachineId, fleet_proto::BuildKey>,
+    /// Overflow builds that failed for infrastructure reasons or ran over
+    /// their limit: that host gets no build of that key again.
+    pub(crate) overflow_failed: Vec<(MachineId, fleet_proto::BuildKey)>,
 }
 
 impl Engine {
@@ -148,6 +153,14 @@ impl Core {
             Some(s) => serde_json::from_str(&s).unwrap_or_else(|_| SpeedFactors::seeded()),
             None => SpeedFactors::seeded(),
         };
+        for m in &self.cfg.machines {
+            if m.tags.contains(&MachineTag::OverflowBuilderA64) {
+                if let Some(k) = self.db.kv_get(&format!("kept_tree:{}", m.name)).await? {
+                    eng.kept_trees
+                        .insert(m.name.clone(), fleet_proto::BuildKey::new(k));
+                }
+            }
+        }
         for (machine, key, arch, board, _, _) in self.db.host_artifacts(None).await? {
             eng.host_arts
                 .push((machine, LocalArtifact { key, arch, board }));

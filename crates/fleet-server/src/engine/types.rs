@@ -133,6 +133,9 @@ pub struct TaskMeta {
     pub cancel_reason: Option<String>,
     /// Hosts that refused the offer for a passing reason, until the time.
     pub refused: Vec<(MachineId, Ts)>,
+    /// A build given to an overflow builder, with the kind of build it was
+    /// estimated as.
+    pub overflow: Option<fleet_sched::BuildKind>,
 }
 
 /// A task as the engine keeps it.

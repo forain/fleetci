@@ -31,7 +31,7 @@ pub mod state;
 pub(crate) mod testkit;
 
 pub use admission::{admit, Adjust, Inadmissible};
-pub use config::SchedConfig;
+pub use config::{BuildKind, BuildSeed, SchedConfig};
 pub use eligibility::{check_image_transfer, eligible, Eligible, ImageSource, Ineligible};
 pub use estimate::{
     command_timeout_s, median, DurationHistory, Estimate, EstimateSource, Estimator, SpeedClass,

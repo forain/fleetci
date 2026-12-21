@@ -23,6 +23,9 @@ use fleet_sched::{
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// An overflow "build" shorter than this found the key in the host's cache.
+const OVERFLOW_MIN_BUILD_S: f64 = 60.0;
+
 fn infra_result(
     t: &TaskRow,
     machine: &MachineId,
@@ -485,12 +488,33 @@ impl Core {
                 .await?;
             changed = true;
         }
-        if t.spec.commands.is_empty() && r.outcome == TaskOutcome::Completed && r.rc == Some(0) {
-            let seconds = (r.finished - r.started).max(1) as f64;
-            let name = task_history_name(&t.spec);
+        let seconds = (r.finished - r.started).max(1) as f64;
+        // An overflow build is kept apart, per machine and kind: its seconds
+        // say nothing about the regular builders. A cache hit (seconds) is
+        // no build and teaches nothing.
+        let overflow = (t.spec.kind == TaskKind::Build)
+            .then_some(t.meta.overflow)
+            .flatten();
+        let cache_hit = overflow.is_some() && seconds < OVERFLOW_MIN_BUILD_S;
+        if t.spec.commands.is_empty()
+            && r.outcome == TaskOutcome::Completed
+            && r.rc == Some(0)
+            && !cache_hit
+        {
+            let name = match overflow {
+                Some(kind) => fleet_sched::estimate::build_kind_history_name(
+                    t.spec.requirements.arch,
+                    kind,
+                    &r.machine,
+                ),
+                None => task_history_name(&t.spec),
+            };
             let class = class_of(&r.machine);
             let speed = SpeedClass::of(&t.spec, None);
-            if let Some(reference) = median(&eng.history.all_hosts(&name, cfg.history_window)) {
+            if let (None, Some(reference)) = (
+                overflow,
+                median(&eng.history.all_hosts(&name, cfg.history_window)),
+            ) {
                 eng.speeds
                     .observe(&r.machine, speed, reference, seconds, cfg.speed_ewma_alpha);
             }
@@ -969,6 +993,21 @@ impl Core {
                     ));
                 }
             }
+            // An overflow builder keeps one build tree: it now holds this key.
+            if t.spec.kind == TaskKind::Build
+                && t.spec.board.is_none()
+                && self.cfg.machine(&r.machine).is_some_and(|c| {
+                    c.tags
+                        .contains(&fleet_proto::MachineTag::OverflowBuilderA64)
+                })
+            {
+                if let Some(key) = &t.spec.key {
+                    eng.kept_trees.insert(r.machine.clone(), key.clone());
+                    self.db
+                        .kv_set(&format!("kept_tree:{}", r.machine), key.as_str())
+                        .await?;
+                }
+            }
             // Shards bound to this very task become plain queued tasks: the
             // image is local now. Shards behind a fetch keep waiting for it.
             for w in &waiters {
@@ -1018,6 +1057,31 @@ impl Core {
                 self.finish_leg(eng, j, l, Verdict::Fail, Some(note.clone()), now)
                     .await?;
             }
+            return Ok(());
+        }
+
+        // An overflow build that broke or ran over its limit: the host stays
+        // a tester (nothing is counted against it), it only gets no build of
+        // this key again. The shards ask anew and a regular builder builds.
+        if t.spec.kind == TaskKind::Build && t.meta.overflow.is_some() {
+            if let Some(key) = &t.spec.key {
+                let pair = (r.machine.clone(), key.clone());
+                if !eng.overflow_failed.contains(&pair) {
+                    eng.overflow_failed.push(pair);
+                }
+            }
+            // Its tree is in an unknown state: the next build there is cold.
+            eng.kept_trees.remove(&r.machine);
+            self.db.kv_del(&format!("kept_tree:{}", r.machine)).await?;
+            self.emit_full(
+                "build.overflow-failed",
+                Some(&r.machine),
+                Some(&t.spec.job),
+                Some(&id),
+                "scheduler",
+                json!({"outcome": outcome_text(r), "then": "a regular builder builds the key"}),
+            )
+            .await?;
             return Ok(());
         }
 

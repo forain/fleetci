@@ -270,5 +270,6 @@ pub fn state(hosts: Vec<HostState>, queued: Vec<QueuedTask>) -> SchedState {
         speeds: crate::estimate::SpeedFactors::seeded(),
         skips: Default::default(),
         config: Default::default(),
+        build_kinds: Vec::new(),
     }
 }

@@ -29,6 +29,15 @@ pub enum PlaceReason {
     /// can start now and finishes within the backfill tolerance of it
     /// (7.2.6: no idle host while work waits).
     StartsNow { preferred: MachineId },
+    /// A build on an overflow builder: the regular builder with the lowest
+    /// estimated finish (`regular`, none when no regular builder can take
+    /// the build at all) cannot start it for `regular_wait_s`, and would be
+    /// done in `regular_finish_s`; this host is done sooner.
+    Overflow {
+        regular: Option<MachineId>,
+        regular_wait_s: u64,
+        regular_finish_s: u64,
+    },
 }
 
 /// Why an active task is taken back.
@@ -120,6 +129,17 @@ pub enum WhyNot {
     },
     /// Only to be used when no other host can take the task (8.5).
     Avoided,
+    /// An overflow builder with no measured or configured duration for
+    /// this kind of build: it gets no build on a guess.
+    NoBuildEstimate {
+        build: crate::BuildKind,
+    },
+    /// An overflow builder that is not needed: a regular builder can start
+    /// the build now, or is done no later (`regular_finish_s`).
+    OverflowNotNeeded {
+        finish_s: f64,
+        regular_finish_s: f64,
+    },
     /// An exclusive task was placed or leased here earlier in this tick.
     Reserved {
         by: TaskId,
@@ -222,6 +242,8 @@ struct Candidate {
     /// The task needs the host drained under an exclusive lease first.
     drain: bool,
     avoided: bool,
+    /// A build on an overflow builder.
+    overflow: bool,
 }
 
 /// Estimated seconds until an active task is done and frees its resources.
@@ -244,6 +266,25 @@ fn same_artifact(a: &TaskSpec, b: &TaskSpec) -> bool {
         && a.key == b.key
         && a.requirements.arch == b.requirements.arch
         && a.board == b.board
+}
+
+/// Seconds a build of `spec` runs on `host`. With a known kind of build
+/// for the host (its own history or a configured seed) that number; else,
+/// for a regular builder, the general build estimate. `None` for an
+/// overflow builder without such a number.
+fn build_run_s(state: &SchedState, host: &HostState, spec: &TaskSpec) -> Option<f64> {
+    let arch = spec.requirements.arch;
+    let kind = state.build_kind(spec.key.as_ref(), host.id());
+    let est = state.estimator();
+    let regular = host.has_tag(match arch {
+        fleet_proto::Arch::X86_64 => fleet_proto::MachineTag::BuilderX86,
+        fleet_proto::Arch::Aarch64 => fleet_proto::MachineTag::BuilderA64,
+    });
+    match est.build_of_kind(arch, host.id(), kind) {
+        Some(s) => Some(s),
+        None if regular => Some(est.build(arch, host.id(), &host.class).seconds),
+        None => None,
+    }
 }
 
 /// Seconds until `host` holds the image set of `spec` by building it
@@ -272,11 +313,7 @@ fn own_build_s(state: &SchedState, host: &HostState, spec: &TaskSpec) -> f64 {
     } else {
         0.0
     };
-    slot_wait_s
-        + state
-            .estimator()
-            .build(spec.requirements.arch, host.id(), &host.class)
-            .seconds
+    slot_wait_s + build_run_s(state, host, spec).unwrap_or(f64::INFINITY)
 }
 
 /// Seconds until the image set of `spec` exists somewhere, so that a
@@ -291,33 +328,67 @@ fn own_build_s(state: &SchedState, host: &HostState, spec: &TaskSpec) -> f64 {
 /// All of it is read from the snapshot: `local_artifacts` and the active
 /// build tasks of every host.
 fn artifact_ready_s(state: &SchedState, spec: &TaskSpec) -> f64 {
+    artifact_ready(state, spec).0
+}
+
+/// [`artifact_ready_s`] with the machine that has or makes the image set
+/// soonest. An overflow builder counts only when it is the soonest of all
+/// and no regular builder is free of builds (the rule of its placement,
+/// read from the snapshot); it may build for itself and for the receivers.
+fn artifact_ready<'a>(state: &'a SchedState, spec: &TaskSpec) -> (f64, Option<&'a MachineId>) {
     let Some(key) = &spec.key else {
-        return 0.0;
+        return (0.0, None);
     };
     let (arch, board) = (spec.requirements.arch, spec.board.as_deref());
-    if state.hosts.iter().any(|h| h.has_artifact(key, arch, board)) {
-        return 0.0;
+    if let Some(h) = state
+        .hosts
+        .iter()
+        .find(|h| h.has_artifact(key, arch, board))
+    {
+        return (0.0, Some(h.id()));
     }
     let builder = match arch {
         fleet_proto::Arch::X86_64 => fleet_proto::MachineTag::BuilderX86,
         fleet_proto::Arch::Aarch64 => fleet_proto::MachineTag::BuilderA64,
     };
-    state
+    let building = |h: &HostState| {
+        h.active
+            .iter()
+            .any(|t| t.spec.kind == TaskKind::Build && same_artifact(&t.spec, spec))
+    };
+    let up = |h: &HostState| h.view.state == MachineState::Online && h.view.info.is_some();
+    let regular = state
         .hosts
         .iter()
-        .filter(|h| {
-            let building = h
-                .active
+        .filter(|h| building(h) || (up(h) && h.has_tag(builder)))
+        .map(|h| (own_build_s(state, h, spec), h))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let regular_idle = state.hosts.iter().any(|h| {
+        up(h) && h.has_tag(builder) && !h.active.iter().any(|t| t.spec.kind == TaskKind::Build)
+    });
+    let overflow = (arch == fleet_proto::Arch::Aarch64 && board.is_none() && !regular_idle)
+        .then(|| {
+            state
+                .hosts
                 .iter()
-                .any(|t| t.spec.kind == TaskKind::Build && same_artifact(&t.spec, spec));
-            building
-                || (h.view.state == MachineState::Online
-                    && h.view.info.is_some()
-                    && h.has_tag(builder))
+                .filter(|h| {
+                    !building(h)
+                        && up(h)
+                        && !h.has_tag(builder)
+                        && h.has_tag(fleet_proto::MachineTag::OverflowBuilderA64)
+                        && h.live_leases(state.now).next().is_none()
+                })
+                .map(|h| (own_build_s(state, h, spec), h))
+                .filter(|(s, _)| s.is_finite())
+                .min_by(|a, b| a.0.total_cmp(&b.0))
         })
-        .map(|h| own_build_s(state, h, spec))
-        .min_by(f64::total_cmp)
-        .unwrap_or(state.config.default_build_s)
+        .flatten();
+    match (regular, overflow) {
+        (Some((r, _)), Some((o, h))) if o < r => (o, Some(h.id())),
+        (Some((r, h)), _) if r.is_finite() => (r, Some(h.id())),
+        (None, Some((o, h))) => (o, Some(h.id())),
+        _ => (state.config.default_build_s, None),
+    }
 }
 
 /// Seconds a task has to spend before it runs because of its images:
@@ -335,8 +406,19 @@ fn prepare_s(state: &SchedState, task: &QueuedTask, host: &HostState, image: Ima
             artifact_ready_s(state, &task.spec)
         }
         ImageSource::Transfer => {
-            artifact_ready_s(state, &task.spec)
-                + host.transfer_s.unwrap_or(state.config.default_transfer_s)
+            // What the host builds itself needs no transfer; what another
+            // receiver builds is uploaded and then fetched.
+            let (ready_s, from) = artifact_ready(state, &task.spec);
+            let transfer_s = host.transfer_s.unwrap_or(state.config.default_transfer_s);
+            match from.and_then(|m| state.host(m)) {
+                Some(src) if src.id() == host.id() => ready_s,
+                Some(src)
+                    if src.view.policy.receives_images && !src.has_artifact_of(&task.spec) =>
+                {
+                    ready_s + src.transfer_s.unwrap_or(state.config.default_transfer_s) + transfer_s
+                }
+                _ => ready_s + transfer_s,
+            }
         }
     }
 }
@@ -363,10 +445,16 @@ fn evaluate(
     if let Some(by) = &w.reserved_by {
         return Err(WhyNot::Reserved { by: by.clone() });
     }
-    let run_s = state
-        .estimator()
-        .task(spec, host.id(), &host.class, el.accel)
-        .seconds;
+    let run_s = if spec.kind == TaskKind::Build {
+        build_run_s(state, host, spec).ok_or(WhyNot::NoBuildEstimate {
+            build: state.build_kind(spec.key.as_ref(), host.id()),
+        })?
+    } else {
+        state
+            .estimator()
+            .task(spec, host.id(), &host.class, el.accel)
+            .seconds
+    };
     let prep_s = prepare_s(state, task, host, el.image);
     let avoided = task.avoid_hosts.contains(host.id());
     let cand = |delay_s: f64, now: bool, preempt: Vec<TaskId>, drain: bool| Candidate {
@@ -380,6 +468,7 @@ fn evaluate(
         preempt,
         drain,
         avoided,
+        overflow: el.overflow,
     };
     let admitted = admit(spec, host, &w.adjust, cfg, state.now);
     if let Err(reason) = &admitted {
@@ -579,6 +668,36 @@ pub fn plan(state: &SchedState) -> Plan {
             }
             cands.retain(|c| !c.avoided);
         }
+        // An overflow builder takes a build only when the regular builder
+        // that would be done first cannot start it now, and the overflow
+        // builder is done before every regular one, their wait included.
+        let mut overflow_note = None;
+        if cands.iter().any(|c| c.overflow) {
+            let regular = cands
+                .iter()
+                .filter(|c| !c.overflow)
+                .min_by(|a, b| better(&works, a, b))
+                .map(|c| (works[c.idx].host.id().clone(), c.now, c.delay_s, c.finish_s));
+            let needed = |c: &Candidate| match &regular {
+                None => true,
+                Some((_, now, _, finish_s)) => !now && c.finish_s < *finish_s,
+            };
+            for c in cands.iter().filter(|c| c.overflow && !needed(c)) {
+                why.push((
+                    works[c.idx].host.id().clone(),
+                    WhyNot::OverflowNotNeeded {
+                        finish_s: c.finish_s,
+                        regular_finish_s: regular.as_ref().map_or(0.0, |r| r.3),
+                    },
+                ));
+            }
+            cands.retain(|c| !c.overflow || needed(c));
+            overflow_note = Some(PlaceReason::Overflow {
+                regular: regular.as_ref().map(|r| r.0.clone()),
+                regular_wait_s: regular.as_ref().map_or(0, |r| r.2.round() as u64),
+                regular_finish_s: regular.as_ref().map_or(0, |r| r.3.round() as u64),
+            });
+        }
         cands.sort_by(|a, b| better(&works, a, b));
 
         let best_finish_s = cands.first().map(|c| c.finish_s);
@@ -592,7 +711,9 @@ pub fn plan(state: &SchedState) -> Plan {
 
         if let Some(i) = chosen {
             let c = &cands[i];
-            let reason = if cands.len() == 1 {
+            let reason = if let (true, Some(note)) = (c.overflow, overflow_note.clone()) {
+                note
+            } else if cands.len() == 1 {
                 PlaceReason::OnlyCandidate
             } else if i == 0 {
                 PlaceReason::LowestFinish
@@ -1796,5 +1917,390 @@ mod tests {
         // The whole snapshot is plain data: it survives JSON and plans the same.
         let back: SchedState = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(plan(&back), first);
+    }
+
+    // ---- overflow builders
+
+    const KEY: &str = "kkkk";
+
+    /// pi1 as an overflow builder (with cargo and a kept build tree).
+    fn pi1_overflow() -> HostState {
+        let mut h = pi1();
+        h.view
+            .tags
+            .push(fleet_proto::MachineTag::OverflowBuilderA64);
+        h.view.info.as_mut().unwrap().has_cargo = true;
+        h
+    }
+
+    /// The store's build of `KEY`: for the image receivers, on no fixed host.
+    fn store_build(arch: Arch) -> QueuedTask {
+        build_task("b", &task("x", arch, 1), KEY)
+    }
+
+    /// A state whose pi1 build of `KEY` is of `kind`, with seeds for the Pi:
+    /// warm 372 s, large 1602 s, cold 6535 s.
+    fn overflow_state(
+        hosts: Vec<HostState>,
+        queued: Vec<QueuedTask>,
+        kind: Option<crate::BuildKind>,
+    ) -> SchedState {
+        use crate::BuildKind::*;
+        let mut s = state(hosts, queued);
+        let pi = MachineId::new("pi1");
+        s.config.build_seeds = [(Warm, 372.0), (Large, 1602.0), (Cold, 6535.0)]
+            .into_iter()
+            .map(|(kind, seconds)| crate::BuildSeed {
+                machine: pi.clone(),
+                kind,
+                seconds,
+            })
+            .collect();
+        if let Some(kind) = kind {
+            s.build_kinds.push(crate::state::BuildKindOf {
+                key: fleet_proto::BuildKey::new(KEY),
+                machine: pi,
+                kind,
+            });
+        }
+        s
+    }
+
+    /// A host that is building another key since `elapsed` seconds.
+    fn building(mut h: HostState, elapsed: i64) -> HostState {
+        let other = build_task("other", &task("y", Arch::Aarch64, 1), "other-key");
+        run_on(&mut h, &other, elapsed);
+        h
+    }
+
+    fn why_of<'a>(p: &'a Plan, task: &str, machine: &str) -> Option<&'a WhyNot> {
+        p.waiting_for(task)?
+            .why
+            .iter()
+            .find(|(m, _)| m.as_str() == machine)
+            .map(|(_, w)| w)
+    }
+
+    #[test]
+    fn an_overflow_builder_builds_only_when_it_is_needed_and_sooner() {
+        use crate::BuildKind::*;
+        let b = || vec![store_build(Arch::Aarch64)];
+        // (what, hosts, kind of the Pi build, where the build goes: None = it waits)
+        type Case = (
+            &'static str,
+            Vec<HostState>,
+            Option<crate::BuildKind>,
+            Option<&'static str>,
+        );
+        let offline = |mut h: HostState| {
+            h.view.state = MachineState::Offline;
+            h
+        };
+        let leased = |mut h: HostState| {
+            h.leases.push(HeldLease {
+                kind: Exclusive::Quiet,
+                holder: TaskId::new("perf"),
+                expires: NOW + 600,
+            });
+            h
+        };
+        let cases: Vec<Case> = vec![
+            (
+                "the mac is idle: never the Pi, however warm",
+                vec![mac(), pi1_overflow()],
+                Some(Warm),
+                Some("mac"),
+            ),
+            (
+                "the mac builds (free in 450 s, done in 900 s), the Pi is warm (372 s)",
+                vec![building(mac(), 0), pi1_overflow()],
+                Some(Warm),
+                Some("pi1"),
+            ),
+            (
+                "the mac builds, the Pi would build large (1602 s): wait for the mac",
+                vec![building(mac(), 0), pi1_overflow()],
+                Some(Large),
+                None,
+            ),
+            (
+                "the mac builds, the Pi is cold (6535 s): wait",
+                vec![building(mac(), 0), pi1_overflow()],
+                Some(Cold),
+                None,
+            ),
+            (
+                "the mac builds, the Pi's tree is unknown: cold, wait",
+                vec![building(mac(), 0), pi1_overflow()],
+                None,
+                None,
+            ),
+            (
+                "the mac builds, the desktop is free and no slower: the desktop",
+                vec![building(mac(), 0), desktop(), pi1_overflow()],
+                Some(Large),
+                Some("desktop"),
+            ),
+            (
+                "the mac is offline: the Pi is the only one, even cold",
+                vec![offline(mac()), pi1_overflow()],
+                Some(Cold),
+                Some("pi1"),
+            ),
+            (
+                "the mac builds, the Pi holds a perf lease: no build beside it",
+                vec![building(mac(), 0), leased(pi1_overflow())],
+                Some(Warm),
+                None,
+            ),
+            (
+                "a Pi without the role never builds",
+                vec![building(mac(), 0), pi1()],
+                Some(Warm),
+                None,
+            ),
+            (
+                "one build at a time on the Pi",
+                vec![building(mac(), 0), building(pi1_overflow(), 0)],
+                Some(Warm),
+                None,
+            ),
+        ];
+        for (what, hosts, kind, want) in cases {
+            let p = plan(&overflow_state(hosts, b(), kind));
+            let got = places(&p).first().map(|x| x.1);
+            assert_eq!(got, want, "{what}: {:?}", p.waiting);
+        }
+
+        // The decision carries its reason: who was waited for, and both estimates.
+        let p = plan(&overflow_state(
+            vec![building(mac(), 0), pi1_overflow()],
+            b(),
+            Some(Warm),
+        ));
+        match &p.decisions[0] {
+            Decision::Place {
+                reason:
+                    PlaceReason::Overflow {
+                        regular,
+                        regular_wait_s,
+                        regular_finish_s,
+                    },
+                est_finish_s,
+                ..
+            } => {
+                assert_eq!(regular.as_ref().map(|m| m.as_str()), Some("mac"));
+                assert_eq!(
+                    (*regular_wait_s, *regular_finish_s, *est_finish_s),
+                    (450, 900, 372.0)
+                );
+            }
+            d => panic!("{d:?}"),
+        }
+        // Waiting says why the Pi was not taken.
+        let p = plan(&overflow_state(
+            vec![building(mac(), 0), pi1_overflow()],
+            b(),
+            Some(Cold),
+        ));
+        assert_eq!(
+            p.waiting_for("b")
+                .unwrap()
+                .intended
+                .as_ref()
+                .map(|m| m.as_str()),
+            Some("mac")
+        );
+        assert!(
+            matches!(
+                why_of(&p, "b", "pi1"),
+                Some(WhyNot::OverflowNotNeeded { .. })
+            ),
+            "{:?}",
+            p.waiting
+        );
+    }
+
+    #[test]
+    fn an_overflow_builder_without_a_measured_duration_gets_no_build() {
+        // No seed and no history: the default build estimate is not used
+        // for it, not even when it is the only host.
+        let mut s = overflow_state(
+            vec![building(mac(), 0), pi1_overflow()],
+            vec![store_build(Arch::Aarch64)],
+            Some(crate::BuildKind::Warm),
+        );
+        s.config.build_seeds.clear();
+        let p = plan(&s);
+        assert!(places(&p).is_empty());
+        assert!(
+            matches!(
+                why_of(&p, "b", "pi1"),
+                Some(WhyNot::NoBuildEstimate {
+                    build: crate::BuildKind::Warm
+                })
+            ),
+            "{:?}",
+            p.waiting
+        );
+        // Its own history then counts, per kind: three warm builds of 300 s.
+        let name = crate::estimate::build_kind_history_name(
+            Arch::Aarch64,
+            crate::BuildKind::Warm,
+            &MachineId::new("pi1"),
+        );
+        for _ in 0..3 {
+            s.history
+                .record(&name, &s.hosts[1].class.clone(), None, 300.0);
+        }
+        let p = plan(&s);
+        assert_eq!(places(&p), [("b", "pi1")]);
+        // ... and says nothing about the regular builders' estimate.
+        assert_eq!(
+            s.estimator()
+                .build(Arch::Aarch64, &MachineId::new("mac"), &s.hosts[0].class)
+                .seconds,
+            450.0
+        );
+    }
+
+    #[test]
+    fn overflow_is_for_aarch64_image_sets_only() {
+        use crate::BuildKind::Warm;
+        // x86_64: the laptop builds, a Pi is never asked.
+        let p = plan(&overflow_state(
+            vec![building(laptop(), 0), pi1_overflow()],
+            vec![store_build(Arch::X86_64)],
+            Some(Warm),
+        ));
+        assert!(places(&p).is_empty());
+        assert!(matches!(
+            why_of(&p, "b", "pi1"),
+            Some(WhyNot::Ineligible { .. })
+        ));
+        // A board artifact: regular builders only.
+        let mut board = store_build(Arch::Aarch64);
+        board.spec.board = Some("rpi5".into());
+        let p = plan(&overflow_state(
+            vec![building(mac(), 0), pi1_overflow()],
+            vec![board],
+            Some(Warm),
+        ));
+        assert!(places(&p).is_empty());
+        assert!(matches!(
+            why_of(&p, "b", "pi1"),
+            Some(WhyNot::Ineligible {
+                reason: Ineligible::MissingTag { .. }
+            })
+        ));
+        // A build that failed on the Pi is excluded there: the mac gets it.
+        let mut again = store_build(Arch::Aarch64);
+        again.excluded_hosts = vec![MachineId::new("pi1")];
+        let p = plan(&overflow_state(
+            vec![building(mac(), 0), pi1_overflow()],
+            vec![again],
+            Some(Warm),
+        ));
+        assert!(places(&p).is_empty());
+        assert_eq!(
+            p.waiting_for("b")
+                .unwrap()
+                .intended
+                .as_ref()
+                .map(|m| m.as_str()),
+            Some("mac")
+        );
+    }
+
+    #[test]
+    fn a_pi_build_costs_no_transfer_to_itself_and_two_to_the_other_pi() {
+        use crate::BuildKind::Warm;
+        // A shard of one command (60 s) for the receivers; the mac builds another key.
+        let mut t = hw("t", Arch::Aarch64, 1);
+        t.spec.key = Some(fleet_proto::BuildKey::new(KEY));
+        t.spec.requirements.image_policy = fleet_proto::ImagePolicy::MayReceive;
+        let s = overflow_state(
+            vec![building(mac(), 0), pi1_overflow(), pi2()],
+            vec![t.clone()],
+            Some(Warm),
+        );
+        let prep = |s: &SchedState, h: usize| prepare_s(s, &t, &s.hosts[h], ImageSource::Transfer);
+        // pi1 builds for itself: the build and nothing else.
+        assert_eq!(prep(&s, 1), 372.0);
+        // pi2 gets it from pi1: build, upload from pi1, fetch to pi2.
+        assert_eq!(prep(&s, 2), 372.0 + 60.0 + 60.0);
+        // With the mac idle the Pis count on the mac, as before: build + one transfer.
+        let s = overflow_state(
+            vec![mac(), pi1_overflow(), pi2()],
+            vec![t.clone()],
+            Some(Warm),
+        );
+        assert_eq!(prep(&s, 1), 450.0 + 60.0);
+        assert_eq!(prep(&s, 2), 450.0 + 60.0);
+        // Once pi1 holds the key, pi2 fetches it (one transfer); the mac is
+        // never sent an image: it builds the key itself.
+        let mut p1 = pi1_overflow();
+        have_key(&mut p1, &t);
+        let s = overflow_state(vec![mac(), p1, pi2()], vec![t.clone()], Some(Warm));
+        assert_eq!(prep(&s, 2), 60.0);
+        let on_mac = eligible(&t, &s.hosts[0], &s.skips, s.now).unwrap();
+        assert_eq!(on_mac.image, ImageSource::BuildHere);
+    }
+
+    #[test]
+    fn the_kind_of_a_build_follows_the_inputs_that_moved() {
+        use crate::BuildKind::{self, *};
+        let k = |pairs: &[(&str, &str)]| -> Vec<fleet_proto::KeyInput> {
+            pairs
+                .iter()
+                .map(|(n, d)| fleet_proto::KeyInput {
+                    name: n.to_string(),
+                    digest: d.to_string(),
+                })
+                .collect()
+        };
+        let base = k(&[
+            ("toolchain.lock", "1"),
+            ("tree:rust-toolchain.toml", "1"),
+            ("tree:Cargo.lock", "1"),
+            ("tree:kernel", "1"),
+            ("tree:userland", "1"),
+            ("srchash:ports/foo", "1"),
+            ("sibling:brush", "1"),
+            ("base-image", "1"),
+        ]);
+        let with = |name: &str| {
+            let mut v = base.clone();
+            v.iter_mut().find(|i| i.name == name).unwrap().digest = "2".into();
+            v
+        };
+        assert_eq!(BuildKind::classify(None, &base), Cold, "no kept tree");
+        assert_eq!(
+            BuildKind::classify(Some(&[]), &base),
+            Cold,
+            "unknown inputs"
+        );
+        assert_eq!(BuildKind::classify(Some(&base), &base), Warm);
+        assert_eq!(BuildKind::classify(Some(&base), &with("tree:kernel")), Warm);
+        assert_eq!(
+            BuildKind::classify(Some(&base), &with("srchash:ports/foo")),
+            Large
+        );
+        assert_eq!(
+            BuildKind::classify(Some(&base), &with("sibling:brush")),
+            Large
+        );
+        for all in [
+            "toolchain.lock",
+            "tree:rust-toolchain.toml",
+            "tree:Cargo.lock",
+            "base-image",
+        ] {
+            assert_eq!(BuildKind::classify(Some(&base), &with(all)), Cold, "{all}");
+        }
+        // An input that appears or disappears has moved.
+        let mut more = base.clone();
+        more.extend(k(&[("env-file", "1")]));
+        assert_eq!(BuildKind::classify(Some(&base), &more), Cold);
     }
 }

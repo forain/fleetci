@@ -23,7 +23,7 @@ use fleet_sched::{
     LocalArtifact, QueuedTask, SchedState, SpeedClass,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Core {
     /// One scheduling pass. Runs on every relevant event and from the tick.
@@ -379,10 +379,45 @@ impl Core {
                 });
             }
         }
+        // What a build of each waiting key would be on the overflow
+        // builders: their kept tree against the key's inputs.
+        let overflow: Vec<&MachineId> = self
+            .cfg
+            .machines
+            .iter()
+            .filter(|m| {
+                m.tags
+                    .contains(&fleet_proto::MachineTag::OverflowBuilderA64)
+            })
+            .map(|m| &m.name)
+            .collect();
+        let mut build_kinds = Vec::new();
+        if !overflow.is_empty() {
+            let keys: BTreeSet<&fleet_proto::BuildKey> = queued
+                .iter()
+                .filter(|q| q.spec.requirements.arch == fleet_proto::Arch::Aarch64)
+                .filter_map(|q| q.spec.key.as_ref())
+                .collect();
+            for key in keys {
+                let new = self.db.build_key_inputs(key).await?.unwrap_or_default();
+                for m in &overflow {
+                    let last = match eng.kept_trees.get(*m) {
+                        Some(k) => self.db.build_key_inputs(k).await?,
+                        None => None,
+                    };
+                    build_kinds.push(fleet_sched::state::BuildKindOf {
+                        key: key.clone(),
+                        machine: (*m).clone(),
+                        kind: fleet_sched::BuildKind::classify(last.as_deref(), &new),
+                    });
+                }
+            }
+        }
         Ok(SchedState {
             now,
             hosts,
             queued,
+            build_kinds,
             history: eng.history.clone(),
             speeds: eng.speeds.clone(),
             skips: eng.skips.clone(),
@@ -408,8 +443,26 @@ impl Core {
                 machine,
                 accel,
                 image,
-                ..
+                reason,
+                est_run_s,
+                est_finish_s,
             } => {
+                if let fleet_sched::placement::PlaceReason::Overflow {
+                    regular,
+                    regular_wait_s,
+                    regular_finish_s,
+                } = reason
+                {
+                    self.note_overflow(
+                        eng,
+                        state,
+                        task,
+                        machine,
+                        (regular.as_ref(), *regular_wait_s, *regular_finish_s),
+                        (*est_run_s, *est_finish_s),
+                    )
+                    .await?;
+                }
                 self.place(eng, state, task, machine, *accel, *image, now)
                     .await
             }
@@ -475,6 +528,59 @@ impl Core {
                 Ok(())
             }
         }
+    }
+
+    /// A build goes to an overflow builder: say why, remember the kind it
+    /// was estimated as, and bound its run time so that a wrong estimate
+    /// sends it back to a regular builder.
+    async fn note_overflow(
+        &self,
+        eng: &mut Engine,
+        state: &SchedState,
+        task: &TaskId,
+        machine: &MachineId,
+        regular: (Option<&MachineId>, u64, u64),
+        est: (f64, f64),
+    ) -> Result<()> {
+        let Some(t) = eng.task_mut(task) else {
+            return Ok(());
+        };
+        if t.state != TaskState::Queued {
+            return Ok(());
+        }
+        let kind = state.build_kind(t.spec.key.as_ref(), machine);
+        let limit = (est.0 * self.cfg.admission.overflow_limit_factor)
+            .ceil()
+            .max(60.0) as u64;
+        t.meta.overflow = Some(kind);
+        t.spec.timeout_s = t.spec.timeout_s.min(limit);
+        let job = t.spec.job.clone();
+        self.save_t(eng, task).await?;
+        self.emit_full(
+            "build.overflow",
+            Some(machine),
+            Some(&job),
+            Some(task),
+            "scheduler",
+            json!({
+                "kind": kind.as_str(),
+                "est_build_s": est.0.round(),
+                "est_finish_s": est.1.round(),
+                "limit_s": limit,
+                "regular": regular.0,
+                "regular_wait_s": regular.1,
+                "regular_finish_s": regular.2,
+                "why": match regular.0 {
+                    Some(m) => format!(
+                        "{m} cannot start the build for about {} s and would be done in {} s; {machine} is done in {} s",
+                        regular.1, regular.2, est.1.round()
+                    ),
+                    None => format!("no regular builder can take the build; {machine} is done in {} s", est.1.round()),
+                },
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -711,9 +817,26 @@ impl Core {
                 .all_tasks()
                 .find(|b| same(b) && b.spec.kind == TaskKind::Build && b.spec.upload)
                 .map(|b| b.id().clone());
+            // With an overflow builder in the fleet a build that waits for
+            // one fixed regular builder is not the only way to the key: the
+            // store's build is then a task of its own, free to go wherever
+            // it is done first.
+            let overflow_online = arch == fleet_proto::Arch::Aarch64
+                && self.cfg.machines.iter().any(|m| {
+                    m.tags
+                        .contains(&fleet_proto::MachineTag::OverflowBuilderA64)
+                        && state
+                            .host(&m.name)
+                            .is_some_and(|h| h.view.state == MachineState::Online)
+                });
             let waiting_build = eng
                 .all_tasks()
-                .find(|b| same(b) && b.spec.kind == TaskKind::Build && !b.is_active())
+                .find(|b| {
+                    same(b)
+                        && b.spec.kind == TaskKind::Build
+                        && !b.is_active()
+                        && !(overflow_online && b.spec.requirements.pin.is_some())
+                })
                 .map(|b| b.id().clone());
             dep = Some(match (uploading, waiting_build) {
                 (Some(id), _) => id,
@@ -760,6 +883,12 @@ impl Core {
                     b.spec.key = Some(key.clone());
                     b.spec.upload = true;
                     b.spec.requirements.pin = pin;
+                    b.meta.excluded = eng
+                        .overflow_failed
+                        .iter()
+                        .filter(|(_, k)| k == &key)
+                        .map(|(m, _)| m.clone())
+                        .collect();
                     self.add_task(eng, b).await?
                 }
             });

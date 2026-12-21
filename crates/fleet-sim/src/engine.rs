@@ -336,6 +336,8 @@ fn why_kind(w: &WhyNot) -> String {
         WhyNot::TooSlow { .. } => "too-slow".to_string(),
         WhyNot::Avoided => "avoided".to_string(),
         WhyNot::Reserved { .. } => "reserved".to_string(),
+        WhyNot::NoBuildEstimate { .. } => "no-build-estimate".to_string(),
+        WhyNot::OverflowNotNeeded { .. } => "overflow-not-needed".to_string(),
     }
 }
 
@@ -350,6 +352,7 @@ impl Sim {
             speeds: SpeedFactors::seeded(),
             skips: Default::default(),
             config: cfg.sched.clone(),
+            build_kinds: Vec::new(),
         };
         if cfg.seed_history {
             for s in &workload.samples {
