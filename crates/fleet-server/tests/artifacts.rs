@@ -175,9 +175,16 @@ async fn a_worker_uploads_resumes_and_only_a_receiving_host_downloads() {
         .unwrap();
     }
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains(&format!("resuming at byte {have}"))),
+        // The server may still have been flushing the interrupted body when
+        // `have` was read, so the resume point is at least that, never more
+        // than what was sent.
+        lines.iter().any(|l| {
+            l.split("resuming at byte ")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n >= have as u64 && n <= half as u64)
+        }),
         "{lines:?}"
     );
     let stored = r
