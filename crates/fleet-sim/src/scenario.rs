@@ -24,6 +24,12 @@ impl Scenario {
     pub fn by_name(name: &str, seed: u64) -> Option<Scenario> {
         let mut s = match name {
             "mac-busy" => mac_busy(),
+            "mac-alone-busy" => mac_alone_busy(None, false),
+            "mac-alone-busy-overflow" => mac_alone_busy(Some(fleet_sched::BuildKind::Warm), true),
+            "mac-alone-busy-overflow-cold" => {
+                mac_alone_busy(Some(fleet_sched::BuildKind::Cold), true)
+            }
+            "mac-busy-overflow" => mac_busy_overflow(Some(fleet_sched::BuildKind::Warm)),
             "queue-culprit" => queue_culprit(),
             "faults" => faults(),
             "availability" => availability(),
@@ -117,6 +123,51 @@ fn mac_busy() -> Scenario {
         config: SimConfig::default(),
         check: check_mac_busy,
     }
+}
+
+/// `mac-busy` with pi1 as an overflow builder whose every build is of
+/// `kind` (warm 372 s, large 1602 s, cold 6535 s: one Pi's measured times).
+pub fn mac_busy_overflow(kind: Option<fleet_sched::BuildKind>) -> Scenario {
+    use fleet_sched::BuildKind::*;
+    let mut s = mac_busy();
+    s.name = "mac-busy-overflow";
+    s.about = "mac-busy with pi1 as an overflow builder: it builds when that is done sooner";
+    let pi = s
+        .fleet
+        .machines
+        .iter_mut()
+        .find(|m| m.name == "pi1")
+        .expect("the model has a pi1");
+    pi.tags.push(fleet_proto::MachineTag::OverflowBuilderA64);
+    pi.has_cargo = true;
+    s.config.overflow_kind = kind;
+    s.config.sched.build_seeds = [(Warm, 372.0), (Large, 1602.0), (Cold, 6535.0)]
+        .into_iter()
+        .map(|(kind, seconds)| fleet_sched::BuildSeed {
+            machine: fleet_proto::MachineId::new("pi1"),
+            kind,
+            seconds,
+        })
+        .collect();
+    s
+}
+
+/// `mac-busy` on a day the desktop builds no aarch64 (drained, or full of
+/// x86_64 work): the Mac is the only regular aarch64 builder and it is
+/// full. With `overflow`, pi1 is an overflow builder of `kind`.
+pub fn mac_alone_busy(kind: Option<fleet_sched::BuildKind>, overflow: bool) -> Scenario {
+    let mut s = if overflow {
+        mac_busy_overflow(kind)
+    } else {
+        mac_busy()
+    };
+    s.name = "mac-alone-busy";
+    s.about = "mac-busy without the desktop as an aarch64 builder";
+    for m in s.fleet.machines.iter_mut().filter(|m| m.name == "desktop") {
+        m.tags.retain(|t| *t != fleet_proto::MachineTag::BuilderA64);
+    }
+    s.check = |_| Vec::new();
+    s
 }
 
 fn check_mac_busy(sim: &Sim) -> Vec<String> {

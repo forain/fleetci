@@ -369,3 +369,54 @@ fn default_backfill_is_no_worse_than_a_limit() {
         "mean makespan {unlimited:.0} s without a limit, {limited:.0} s with 2.0"
     );
 }
+
+/// (mean lane-run makespan, max lane-run makespan, builds on pi1)
+fn lane_makespan(name: &str, seed: u64) -> (f64, f64, u64) {
+    let s = Scenario::by_name(name, seed).unwrap();
+    let sim = s.run();
+    assert_eq!((s.check)(&sim), Vec::<String>::new(), "{name}");
+    let r = sim.usage_report();
+    let row = r
+        .makespan
+        .iter()
+        .find(|m| m.kind == fleet_proto::JobKind::LaneRun)
+        .unwrap();
+    let pi_builds = r
+        .hosts
+        .iter()
+        .find(|h| h.machine == "pi1")
+        .map_or(0, |h| h.builds);
+    (row.mean_sim_s, row.max_sim_s, pi_builds)
+}
+
+#[test]
+fn an_overflow_builder_helps_when_warm_and_changes_nothing_when_cold() {
+    for seed in [1, 2, 3] {
+        // The desktop can build aarch64: it is a regular builder that can
+        // start at once, so the Pi is never needed, warm or not.
+        let (base_mean, _, base_pi) = lane_makespan("mac-busy", seed);
+        let (with_mean, _, with_pi) = lane_makespan("mac-busy-overflow", seed);
+        assert_eq!((base_pi, with_pi), (0, 0));
+        assert!(
+            with_mean <= base_mean * 1.01,
+            "{with_mean} against {base_mean}"
+        );
+
+        // The Mac alone, and full: the Pis wait for it, unless one builds.
+        let (alone_mean, alone_max, alone_pi) = lane_makespan("mac-alone-busy", seed);
+        let (warm_mean, warm_max, warm_pi) = lane_makespan("mac-alone-busy-overflow", seed);
+        let (cold_mean, cold_max, cold_pi) = lane_makespan("mac-alone-busy-overflow-cold", seed);
+        println!(
+            "seed {seed}: lane runs mean/max s: with the desktop {base_mean:.0}; mac alone {alone_mean:.0}/{alone_max:.0}, warm pi1 {warm_mean:.0}/{warm_max:.0} ({warm_pi} builds on pi1), cold pi1 {cold_mean:.0}/{cold_max:.0} ({cold_pi} builds on pi1)"
+        );
+        assert_eq!(alone_pi, 0, "a Pi without the role never builds");
+        assert!(warm_pi > 0, "the warm Pi builds");
+        assert!(warm_mean < alone_mean, "{warm_mean} against {alone_mean}");
+        // A cold Pi (6535 s a build) builds only where that is still sooner
+        // than the Mac, and never makes the runs slower.
+        assert!(
+            cold_mean <= alone_mean * 1.01,
+            "{cold_mean} against {alone_mean}"
+        );
+    }
+}

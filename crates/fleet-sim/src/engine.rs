@@ -59,6 +59,10 @@ pub struct SimConfig {
     pub stall_limit_s: i64,
     /// The scheduler starts with the recorded durations as its history.
     pub seed_history: bool,
+    /// What every build on an overflow builder is (it then takes that
+    /// kind's seed from `sched.build_seeds`). `None`: its tree is unknown,
+    /// so every build there is cold.
+    pub overflow_kind: Option<fleet_sched::BuildKind>,
 }
 
 impl Default for SimConfig {
@@ -76,6 +80,7 @@ impl Default for SimConfig {
             death_s: 600,
             stall_limit_s: 6 * 3600,
             seed_history: true,
+            overflow_kind: None,
         }
     }
 }
@@ -307,6 +312,13 @@ fn shard_requirements(arch: Arch, pin: Option<MachineId>) -> Requirements {
         needs_cargo: false,
         pin,
     }
+}
+
+/// A machine that builds only as an overflow builder.
+fn is_overflow(m: &crate::fleet::MachineModel) -> bool {
+    m.tags
+        .contains(&fleet_proto::MachineTag::OverflowBuilderA64)
+        && !m.tags.contains(&fleet_proto::MachineTag::BuilderA64)
 }
 
 fn why_kind(w: &WhyNot) -> String {
@@ -799,6 +811,27 @@ impl Sim {
         self.st.now = self.now;
         self.st.hosts = self.hosts.iter().map(|h| self.host_state(h)).collect();
         self.st.queued = self.queued.iter().map(|&i| self.queued_task(i)).collect();
+        self.st.build_kinds.clear();
+        if let Some(kind) = self.cfg.overflow_kind {
+            for h in self.hosts.iter().filter(|h| is_overflow(&h.m)) {
+                for q in &self.st.queued {
+                    let Some(key) = &q.spec.key else { continue };
+                    let machine = MachineId::new(h.m.name.clone());
+                    if !self
+                        .st
+                        .build_kinds
+                        .iter()
+                        .any(|b| &b.key == key && b.machine == machine)
+                    {
+                        self.st.build_kinds.push(fleet_sched::state::BuildKindOf {
+                            key: key.clone(),
+                            machine,
+                            kind,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // -- the settle loop ----------------------------------------------------
@@ -1033,6 +1066,22 @@ impl Sim {
                 self.hosts[h].fetches += 1;
                 m.transfer_s.unwrap_or(self.cfg.sched.default_transfer_s) * self.noise()
             }
+            Purpose::Build if is_overflow(&m) => {
+                // An overflow builder takes what its kind of build takes.
+                self.hosts[h].builds += 1;
+                let kind = self
+                    .cfg
+                    .overflow_kind
+                    .unwrap_or(fleet_sched::BuildKind::Cold);
+                let seed = self
+                    .cfg
+                    .sched
+                    .build_seeds
+                    .iter()
+                    .find(|s| s.machine.as_str() == m.name && s.kind == kind)
+                    .map_or(self.truth.build_seconds(arch), |s| s.seconds);
+                seed * self.noise()
+            }
             Purpose::Build => {
                 self.hosts[h].builds += 1;
                 self.truth.build_seconds(arch) / m.build_factor(arch) * self.noise()
@@ -1208,7 +1257,16 @@ impl Sim {
                     self.store.insert((key.clone(), arch));
                 }
                 let class = HostClass::new(self.hosts[h].m.class.clone());
-                let name = task_history_name(&self.tasks[i].spec);
+                let name = match (self.tasks[i].purpose, is_overflow(&self.hosts[h].m)) {
+                    (Purpose::Build, true) => fleet_sched::estimate::build_kind_history_name(
+                        arch,
+                        self.cfg
+                            .overflow_kind
+                            .unwrap_or(fleet_sched::BuildKind::Cold),
+                        &MachineId::new(self.hosts[h].m.name.clone()),
+                    ),
+                    _ => task_history_name(&self.tasks[i].spec),
+                };
                 self.st
                     .history
                     .record(&name, &class, None, self.tasks[i].run_s);
