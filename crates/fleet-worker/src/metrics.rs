@@ -105,6 +105,17 @@ pub fn parse_throttled(s: &str) -> Option<u32> {
     u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()
 }
 
+/// The first line of `pmset -g batt` (macOS): `Now drawing from 'AC Power'`
+/// or `Now drawing from 'Battery Power'`. Anything else is unknown.
+pub fn parse_pmset_on_ac(s: &str) -> Option<bool> {
+    let source = s.split("drawing from '").nth(1)?.split('\'').next()?;
+    match source {
+        "AC Power" => Some(true),
+        "Battery Power" => Some(false),
+        _ => None,
+    }
+}
+
 /// Free and total space of the filesystem holding `root`. A root that does
 /// not exist yet is measured at its nearest existing parent.
 pub fn disk_free(root: &Path) -> Option<DiskFree> {
@@ -279,6 +290,16 @@ mod imp {
         sys.total_memory() / (1024 * 1024)
     }
 
+    fn on_ac() -> Option<bool> {
+        let out = std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        parse_pmset_on_ac(&String::from_utf8_lossy(&out.stdout))
+    }
+
     pub struct Sampler {
         sys: System,
     }
@@ -305,7 +326,7 @@ mod imp {
                 disks: cfg.farm_roots.iter().filter_map(|r| disk_free(r)).collect(),
                 temp_c: None,
                 throttled: None,
-                on_ac: None,
+                on_ac: on_ac(),
             }
         }
     }
@@ -399,6 +420,16 @@ pub fn machine_info(name: &str) -> MachineInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_source_from_pmset() {
+        let ac = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true\n";
+        assert_eq!(parse_pmset_on_ac(ac), Some(true));
+        let batt = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t80%; discharging; 5:12 remaining present: true\n";
+        assert_eq!(parse_pmset_on_ac(batt), Some(false));
+        assert_eq!(parse_pmset_on_ac("Now drawing from 'UPS Power'\n"), None);
+        assert_eq!(parse_pmset_on_ac(""), None);
+    }
 
     #[test]
     fn cpu_percentage_from_two_samples() {
