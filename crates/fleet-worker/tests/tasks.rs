@@ -934,6 +934,61 @@ async fn failed_builds_store_nothing() {
     assert_eq!(h.builds(), before);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builds_and_harness_runs_go_through_the_host_wrapper() {
+    let mut h = Host::new("desk", false, None, |cfg, base| {
+        let w = base.join("wrap.sh");
+        write(
+            &w,
+            "#!/bin/sh\nstep=$1; shift\necho \"$step $FLEET_STEP $FLEET_ARCH $FLEET_SHA $(basename \"$PWD\")\" >> \"$WRAP_LOG\"\n[ -n \"$WRAP_INFRA\" ] && { echo 'wrapper: port tree missing'; exit 70; }\nexec \"$@\"\n",
+            true,
+        );
+        cfg.wrapper = vec![w.to_str().unwrap().to_string()];
+        cfg.env.insert(
+            "WRAP_LOG".into(),
+            base.join("wrap.log").to_str().unwrap().into(),
+        );
+    })
+    .await;
+    let planned = h.plan().await.result.planned;
+    let log = h.base.join("wrap.log");
+    assert!(!log.exists(), "the list mode does not need the wrapper");
+    let key = h.build().await;
+    let s = h.shard(&key, &planned);
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.rows.len(), 4, "{}", d.log);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!("build build x86_64 {} tree", h.sha),
+        "{text}"
+    );
+    assert!(
+        lines.len() >= 2
+            && lines[1..]
+                .iter()
+                .all(|l| l.starts_with("test test x86_64 ")),
+        "{text}"
+    );
+
+    // The wrapper could not prepare the tree: an infra failure, never a
+    // failed build of the commit.
+    let m = h.mirror();
+    write(
+        &m.join("kernel/main.rs"),
+        "fn main() { /* next */ }\n",
+        false,
+    );
+    h.sha = commit(&m, "next");
+    let mut s = h.spec(TaskKind::Build);
+    s.env.insert("WRAP_INFRA".into(), "1".into());
+    let d = h.run(s).await;
+    assert_eq!(d.infra().0, InfraCause::Other, "{}", d.log);
+    assert!(d.result.artifact.is_none());
+}
+
 // ---- tests
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

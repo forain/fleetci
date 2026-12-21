@@ -296,14 +296,20 @@ pub fn download(
                     f.path, f.size
                 ));
             }
+            // Images are mostly holes: zeros are not written.
             let mut out = std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .truncate(false)
+                .write(true)
                 .open(&local)
+                .and_then(crate::sparse::SparseWriter::append)
                 .map_err(|e| local_err(&f.path, e))?;
-            match store.get_range(id, &f.path, have, &mut out) {
+            let got = store.get_range(id, &f.path, have, &mut out);
+            let now = out.len();
+            out.finish().map_err(|e| local_err(&f.path, e))?;
+            drop(out);
+            match got {
                 Ok(_) => {
-                    let now = out.metadata().map(|m| m.len()).unwrap_or(0);
                     if now < f.size {
                         tries += 1;
                         if tries >= TRIES {
@@ -558,6 +564,28 @@ impl HttpStore {
             chunked,
             conn,
         })
+    }
+}
+
+impl HttpStore {
+    /// Downloads the git pack of `sha` without what the `haves` commits
+    /// reach (the server's source endpoint) into `out`.
+    pub fn get_source_pack(
+        &self,
+        sha: &str,
+        haves: &[String],
+        out: &mut dyn Write,
+    ) -> Result<u64, StoreError> {
+        let path = format!(
+            "/worker/v1/source/{}/pack?have={}",
+            pct(sha),
+            haves.join(",")
+        );
+        let r = self.request("GET", &path, &[], None)?;
+        match r.status {
+            200 => r.body_to(out),
+            s => Err(StoreError::Status(s, r.text())),
+        }
     }
 }
 

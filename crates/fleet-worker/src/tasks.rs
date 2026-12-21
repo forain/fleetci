@@ -244,6 +244,14 @@ pub struct RunnerConfig {
     /// Extra environment of builds and harness runs on this host.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// A program of the host that builds and harness runs are started
+    /// through: `<wrapper...> <build|test> <command...>`, in the worktree.
+    /// It stages what a fresh worktree lacks on this host (prebuilt port
+    /// trees, a per-commit toolchain or environment) and then execs the
+    /// command. Exit status 70 from it is an infra failure. It sees
+    /// `FLEET_STEP`, `FLEET_SHA`, `FLEET_ARCH` and `FLEET_WORKSPACE`.
+    #[serde(default)]
+    pub wrapper: Vec<String>,
 }
 
 impl RunnerConfig {
@@ -284,6 +292,7 @@ impl RunnerConfig {
             boot_timeout_s: d_boot(),
             artifact_store_url: None,
             env: BTreeMap::new(),
+            wrapper: Vec::new(),
         }
     }
 
@@ -679,10 +688,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 fn copy_file(from: &Path, to: &Path) -> std::io::Result<u64> {
-    if let Some(p) = to.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-    std::fs::copy(from, to)
+    crate::sparse::copy(from, to)
 }
 
 /// The harness's own rule for a `host:` script that boots its own VM,
@@ -763,6 +769,25 @@ impl Runner {
             );
     }
 
+    /// `program args...`, started through the host's wrapper when one is
+    /// configured.
+    fn wrapped(&self, step: &str, program: &std::ffi::OsStr) -> Command {
+        let w = &self.tf.cfg.wrapper;
+        let mut cmd = match w.split_first() {
+            Some((first, rest)) => {
+                let mut c = Command::new(expand_home(first));
+                c.args(rest).arg(step).arg(program);
+                c
+            }
+            None => Command::new(program),
+        };
+        cmd.env("FLEET_STEP", step)
+            .env("FLEET_SHA", self.tf.spec.sha.as_str())
+            .env("FLEET_ARCH", self.arch())
+            .env("FLEET_WORKSPACE", &self.tf.workspace);
+        cmd
+    }
+
     fn run_id(&self, suffix: &str) -> String {
         let id: String = self
             .tf
@@ -784,8 +809,29 @@ impl Runner {
             return Err(other(format!("{:?} is not a full sha", sha.as_str())));
         }
         let mirror = expand_home(&self.tf.cfg.mirror);
+        let from_server = self.tf.cfg.mirror_remote.is_none() && self.tf.store.is_some();
         if !mirror.is_dir() {
-            return Err(other("the mirror repository does not exist on this host"));
+            if !from_server {
+                return Err(other("the mirror repository does not exist on this host"));
+            }
+            // A mirror that only ever holds what the server sent.
+            let dir = self
+                .guard
+                .check_write(&mirror)
+                .map_err(|e| (InfraCause::PathRefused, format!("mirror: {e}")))?;
+            let out = Command::new("git")
+                .args(["init", "--quiet", "--bare"])
+                .arg(&dir)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| other(format!("cannot run git: {}", e.kind())))?;
+            if !out.status.success() {
+                return Err(other(format!(
+                    "cannot create the mirror: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            say("created an empty mirror");
         }
         let has = |m: &Path| {
             buildkey::git(
@@ -795,32 +841,41 @@ impl Runner {
             .is_ok()
         };
         if !has(&mirror) {
-            let Some(remote) = self.tf.cfg.mirror_remote.clone() else {
+            if let Some(remote) = self.tf.cfg.mirror_remote.clone() {
+                say(format!(
+                    "commit {} is not in the mirror: fetching {remote}",
+                    sha.short()
+                ));
+                let out = Command::new("git")
+                    .arg("-C")
+                    .arg(&mirror)
+                    .args(["fetch", "--quiet", "--no-tags", &remote])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|e| other(format!("cannot run git: {}", e.kind())))?;
+                if !out.status.success() || !has(&mirror) {
+                    return Err(other(format!(
+                        "commit {} is not in the mirror after a fetch: {}",
+                        sha.short(),
+                        String::from_utf8_lossy(&out.stderr)
+                            .trim()
+                            .chars()
+                            .take(200)
+                            .collect::<String>()
+                    )));
+                }
+            } else if from_server {
+                self.fetch_source(&mirror, sha.as_str())?;
+                if !has(&mirror) {
+                    return Err(other(format!(
+                        "commit {} is not in the mirror after the server sent it",
+                        sha.short()
+                    )));
+                }
+            } else {
                 return Err(other(format!(
                     "commit {} is not in the mirror",
                     sha.short()
-                )));
-            };
-            say(format!(
-                "commit {} is not in the mirror: fetching {remote}",
-                sha.short()
-            ));
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&mirror)
-                .args(["fetch", "--quiet", "--no-tags", &remote])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .map_err(|e| other(format!("cannot run git: {}", e.kind())))?;
-            if !out.status.success() || !has(&mirror) {
-                return Err(other(format!(
-                    "commit {} is not in the mirror after a fetch: {}",
-                    sha.short(),
-                    String::from_utf8_lossy(&out.stderr)
-                        .trim()
-                        .chars()
-                        .take(200)
-                        .collect::<String>()
                 )));
             }
         }
@@ -893,6 +948,97 @@ impl Runner {
         Ok(tree)
     }
 
+    /// Brings `sha` into the mirror from the server: a pack of what the
+    /// mirror's newest refs do not reach, indexed and kept under a ref.
+    /// Serialised per mirror; a second task finds the commit there.
+    fn fetch_source(&self, mirror: &Path, sha: &str) -> Result<(), Fail> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(mirror.join("fleet-source.lock"))
+            .map_err(|e| io_fail("mirror lock", e))?;
+        let _held = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
+            .map_err(|(_, e)| other(format!("mirror lock: {e}")))?;
+        if buildkey::git(mirror, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok() {
+            return Ok(());
+        }
+        let refs = buildkey::git(
+            mirror,
+            &[
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--count=32",
+                "--format=%(objectname)",
+            ],
+        )
+        .unwrap_or_default();
+        let mut haves: Vec<String> = Vec::new();
+        for l in String::from_utf8_lossy(&refs).lines() {
+            if l.len() == 40 && !haves.iter().any(|h| h == l) {
+                haves.push(l.to_string());
+            }
+        }
+        say(format!(
+            "commit {} is not in the mirror: asking the server ({} known tips)",
+            &sha[..10.min(sha.len())],
+            haves.len()
+        ));
+        let cfg = self
+            .tf
+            .store
+            .as_ref()
+            .ok_or_else(|| other("no server is configured on this worker"))?;
+        let http = HttpStore::new(cfg).map_err(|e| other(e.to_string()))?;
+        let pack = mirror.join(format!("fleet-source-{}.pack", std::process::id()));
+        let got = (|| -> Result<u64, Fail> {
+            let mut f = std::fs::File::create(&pack).map_err(|e| io_fail("source pack", e))?;
+            let n = http
+                .get_source_pack(sha, &haves, &mut f)
+                .map_err(|e| store_fail("source", e))?;
+            f.sync_all().map_err(|e| io_fail("source pack", e))?;
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(mirror)
+                .args(["index-pack", "--stdin", "--fix-thin"])
+                .stdin(std::fs::File::open(&pack).map_err(|e| io_fail("source pack", e))?)
+                .output()
+                .map_err(|e| other(format!("cannot run git: {}", e.kind())))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(if err.contains("No space left on device") {
+                    (
+                        InfraCause::Enospc,
+                        "source pack: no space left on device".into(),
+                    )
+                } else {
+                    other(format!(
+                        "the server's pack does not index: {}",
+                        err.trim().chars().take(200).collect::<String>()
+                    ))
+                });
+            }
+            Ok(n)
+        })();
+        let _ = std::fs::remove_file(&pack);
+        let n = got?;
+        // Reachable from a ref: kept by a gc, and a `have` of the next ask.
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(mirror)
+            .args(["update-ref", &format!("refs/fleet/{sha}"), sha])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| other(format!("cannot run git: {}", e.kind())))?;
+        if !out.status.success() {
+            return Err(other(format!(
+                "the commit did not arrive whole: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        say(format!("source: {} KiB from the server", n >> 10));
+        Ok(())
+    }
+
     /// The build key of (sha, arch, board), computed from git objects and
     /// host files only. An error is an infra failure: never a guessed key.
     fn key(&mut self, tree: &Path) -> Result<(BuildKey, Vec<KeyInput>), Fail> {
@@ -930,8 +1076,14 @@ impl Runner {
         Ok((key, inputs))
     }
 
-    fn harness_cmd(&self, tree: &Path, tag: &str, args: &[String]) -> Command {
-        let mut cmd = Command::new(&self.tf.cfg.harness_interpreter);
+    /// `wrap`: through the host's wrapper (a real run; the list mode
+    /// boots nothing and needs nothing staged).
+    fn harness_cmd(&self, tree: &Path, tag: &str, args: &[String], wrap: bool) -> Command {
+        let mut cmd = if wrap {
+            self.wrapped("test", self.tf.cfg.harness_interpreter.as_ref())
+        } else {
+            Command::new(&self.tf.cfg.harness_interpreter)
+        };
         cmd.arg(&self.tf.cfg.harness)
             .arg(self.arch())
             .arg(tag)
@@ -942,7 +1094,7 @@ impl Runner {
 
     /// The harness's list mode: boots nothing.
     fn list(&self, tree: &Path, args: &[String]) -> Result<Vec<String>, Fail> {
-        let mut cmd = self.harness_cmd(tree, "fleet-list", args);
+        let mut cmd = self.harness_cmd(tree, "fleet-list", args, false);
         cmd.arg("--list").stdin(std::process::Stdio::null());
         self.child_env(&mut cmd, &self.run_id("-list"));
         let out = cmd.output().map_err(|e| {
@@ -1153,7 +1305,7 @@ impl Runner {
             return Ok(97);
         }
         // Release only: the script has no other mode and gets no flag for one.
-        let mut cmd = Command::new(tree.join(&cfg.build_script));
+        let mut cmd = self.wrapped("build", tree.join(&cfg.build_script).as_os_str());
         cmd.arg("--arch")
             .arg(arch)
             .args(&board_args)
@@ -1186,6 +1338,11 @@ impl Runner {
             || None,
         );
         say(format!("build rc={rc} {}s", t0.elapsed().as_secs()));
+        if rc == RC_INFRA && !cfg.wrapper.is_empty() {
+            return Err(other(
+                "the host's build wrapper could not prepare the worktree (see the task log)",
+            ));
+        }
         if rc != 0 || compile_error {
             if enospc {
                 return Err((
@@ -1631,7 +1788,7 @@ impl Runner {
         }
         self.wait_for_lock3()?;
         let tag = self.run_id(&format!("-g{n}"));
-        let mut cmd = self.harness_cmd(tree, &tag, &args);
+        let mut cmd = self.harness_cmd(tree, &tag, &args, true);
         self.child_env(&mut cmd, &tag);
         say(format!(
             "boot group {}/{total} ({}): {} command(s){}",

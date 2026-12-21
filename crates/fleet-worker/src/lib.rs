@@ -48,6 +48,7 @@ pub mod outbox;
 pub mod procs;
 pub mod scrub;
 pub mod shim;
+pub mod sparse;
 pub mod store;
 pub mod tasks;
 pub mod transport;
