@@ -62,6 +62,26 @@ async fn a_command_waits_for_the_server_to_come_back() {
 }
 
 #[tokio::test]
+async fn a_long_poll_that_outlasts_the_retry_time_still_survives() {
+    // Longer than the retry time before the server goes away.
+    std::env::set_var("FLEET_RETRY_S", "2");
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut c, _) = l.accept().await.unwrap();
+        request(&mut c).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        drop(c);
+        let (mut c, _) = l.accept().await.unwrap();
+        request(&mut c).await;
+        answer(&mut c, "application/json", "[]").await;
+    });
+    let (code, _) = fleet(format!("http://{addr}"), &["machines", "--json"]).await;
+    assert_eq!(code, 0);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_followed_log_goes_on_where_it_broke_off() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

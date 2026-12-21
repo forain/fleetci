@@ -19,6 +19,8 @@ const T0: Ts = 1_800_000_000;
 
 /// Runs `fleet <args>` in-process. Returns the exit code and stdout.
 async fn fleet(url: &str, token: Option<&str>, args: &[&str]) -> (i32, String, Option<CliError>) {
+    // Do not wait for a restart here; tests/restart.rs covers the waiting.
+    std::env::set_var("FLEET_RETRY_S", "0");
     let cli = match Cli::try_parse_from(std::iter::once("fleet").chain(args.iter().copied())) {
         Ok(c) => c,
         Err(e) => return (e.exit_code(), e.to_string(), None),
@@ -351,8 +353,6 @@ async fn usage_errors_exit_2_before_any_request() {
         let (code, _, _) = fleet(dead, Some(TOKEN), args).await;
         assert_eq!(code, exit::USAGE, "{args:?}");
     }
-    // Do not wait for a restart here; tests/restart.rs covers the waiting.
-    std::env::set_var("FLEET_RETRY_S", "0");
     let (code, _, err) = fleet(dead, None, &["machines"]).await;
     assert_eq!(code, exit::INFRA);
     assert!(err.unwrap().message.contains("unreachable"));
@@ -550,7 +550,8 @@ async fn the_binary_exits_with_the_documented_codes() {
     let run = |args: Vec<String>, token: Option<&'static str>| {
         let home = home.clone();
         tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fleet"));
+            let mut cmd =
+                std::process::Command::new(env!("CARGO_BIN_EXE_fleet")).env("FLEET_RETRY_S", "0");
             cmd.args(&args)
                 .env_clear()
                 .env("HOME", &home)

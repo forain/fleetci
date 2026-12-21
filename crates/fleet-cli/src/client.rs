@@ -108,17 +108,22 @@ impl Client {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        let start = std::time::Instant::now();
-        let mut said = false;
+        // Counted from the first failure: a long poll may have waited for
+        // minutes before the server went away.
+        let mut gone: Option<std::time::Instant> = None;
         loop {
             let Some(again) = req.try_clone() else {
                 return req.send().await;
             };
             match again.send().await {
-                Err(e) if server_went_away(&e) && start.elapsed() < restart_wait() => {
-                    if !said {
+                Err(e)
+                    if server_went_away(&e)
+                        && gone.is_none_or(|g| g.elapsed() < restart_wait())
+                        && !restart_wait().is_zero() =>
+                {
+                    if gone.is_none() {
                         eprintln!("fleet: the server is not answering; trying again");
-                        said = true;
+                        gone = Some(std::time::Instant::now());
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
