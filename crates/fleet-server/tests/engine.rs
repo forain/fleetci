@@ -612,6 +612,68 @@ async fn a_queued_shard_moves_from_a_busy_host_to_an_idle_one() {
 }
 
 #[tokio::test]
+async fn time_left_comes_from_recorded_runs_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    let hold = |_: &str, s: &TaskSpec, _: &mut TaskResult| {
+        if s.kind == TaskKind::TestShard {
+            Do::Hold
+        } else {
+            Do::Send
+        }
+    };
+    let held_shard = |sha: &'static str| {
+        let f = &f;
+        async move {
+            let job = f.lane_run(sha, &["x86_64"]).await;
+            f.offer_where("a shard", |_, s| {
+                s.kind == TaskKind::TestShard && s.job == job.id
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", job.id))
+                .await
+                .parse();
+            let t = d
+                .tasks
+                .iter()
+                .find(|t| t.spec.kind == TaskKind::TestShard && t.machine.is_some())
+                .expect("a placed shard")
+                .clone();
+            (d, t)
+        }
+    };
+    f.set_hook(hold);
+    let (d, t) = held_shard(SHA_A).await;
+    assert_eq!((t.estimate_s, t.remaining_s, t.late), (None, None, false));
+    assert_eq!(d.remaining_s, None, "nothing backs a number yet");
+
+    // The same commands run once to the end, then again.
+    f.set_hook(|_, _, _| Do::Send);
+    let done = f.lane_run(SHA_B, &["x86_64"]).await;
+    f.finished(&done.id).await;
+    f.set_hook(hold);
+    let (d, t) = held_shard("cccccccccccccccccccccccccccccccccccccccc").await;
+    let whole = t.estimate_s.expect("an estimate from the finished run");
+    assert!(t.remaining_s.unwrap() <= whole && !t.late);
+    assert!(d.remaining_s.unwrap() >= t.remaining_s.unwrap());
+
+    // Far beyond the estimate it says so instead of inventing a time.
+    f.advance(whole + 60).await;
+    let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", d.job.id))
+        .await
+        .parse();
+    let t = d.tasks.iter().find(|x| x.spec.id == t.spec.id).unwrap();
+    assert!(t.late && d.late, "{t:?}");
+    assert_eq!((t.remaining_s, d.remaining_s), (None, None));
+
+    let ended: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", done.id))
+        .await
+        .parse();
+    assert_eq!((ended.remaining_s, ended.late), (None, false));
+}
+
+#[tokio::test]
 async fn the_job_pages_follow_a_run() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fleet::start(tmp.path()).await;

@@ -4,8 +4,8 @@ use super::types::{task_order, JobRec, Leg, LegState};
 use super::EngineError;
 use crate::hub::Core;
 use fleet_proto::{
-    JobDetail, JobId, JobResult, LedgerAttempt, LedgerRow, LedgerSummary, LegView, LogInfo,
-    TaskKind, TaskState,
+    JobDetail, JobId, JobResult, JobState, LedgerAttempt, LedgerRow, LedgerSummary, LegView,
+    LogInfo, TaskKind, TaskState,
 };
 use fleet_sched::ledger::{CommandVerdict, ShardReport};
 use std::collections::BTreeMap;
@@ -38,10 +38,32 @@ impl Core {
         let (legs, ledger) = legs_of(&rec);
         let mut tasks: Vec<_> = rec.tasks.values().collect();
         tasks.sort_by_key(|t| task_order(t.id()));
+        let timing = match rec.job.state {
+            JobState::Finished | JobState::Cancelled => Default::default(),
+            _ => {
+                let done = self.commands_done(&rec.job).await?;
+                self.job_timing(&rec, &done).await
+            }
+        };
+        let secs = |s: f64| s.round() as i64;
         Ok(JobDetail {
+            remaining_s: timing.remaining_s.map(secs),
+            late: timing.late,
             legs,
             ledger,
-            tasks: tasks.into_iter().map(|t| t.view()).collect(),
+            tasks: tasks
+                .into_iter()
+                .map(|t| {
+                    let mut v = t.view();
+                    if let Some(x) = timing.tasks.get(t.id()) {
+                        v.estimate_s = x.estimate_s.map(secs);
+                        v.remaining_s = x.remaining_s.map(secs);
+                        v.late = x.late;
+                        v.commands_done = x.commands_done;
+                    }
+                    v
+                })
+                .collect(),
             lanes: rec.meta.lanes.clone(),
             compare_of: rec.meta.compare_of.clone(),
             retry_of: rec.meta.retry_of.clone(),

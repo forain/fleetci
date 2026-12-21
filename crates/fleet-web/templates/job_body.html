@@ -1,7 +1,7 @@
 <section class="card {{ job.pill_class }}">
   <h2>{{ job.id }} <span class="pill {{ job.pill_class }}">{{ job.pill }}</span></h2>
   <p class="sub">{{ job.what }} · commit <span class="mono">{{ job.sha }}</span></p>
-  <p class="sub">{{ job.timing }} · asked for by {{ job.owner }}, {{ created }} UTC</p>
+  <p class="sub">{{ job.timing }}{% if !job.left.is_empty() %} · <b>{{ job.left }}</b>{% endif %} · asked for by {{ job.owner }}, {{ created }} UTC</p>
   {% for l in links %}<p class="sub">{{ l.0 }} <a href="/jobs/{{ l.1 }}">{{ l.1 }}</a></p>{% endfor %}
   {% if !job.note.is_empty() %}<p class="reason">{{ job.note }}</p>{% endif %}
   {% for l in legs %}
@@ -26,10 +26,10 @@
 {% endif %}
 <h3>Tasks</h3>
 <div class="scroll"><table class="events">
-  <thead><tr><th>Task</th><th>Kind</th><th>Machine</th><th>State</th><th>Tests</th><th>Time</th></tr></thead>
+  <thead><tr><th>Task</th><th>Kind</th><th>Machine</th><th>State</th><th>Tests</th><th>Elapsed</th><th>Left</th></tr></thead>
   <tbody>{% for t in tasks %}<tr>
     <td class="mono"><a href="/jobs/{{ job.id }}/logs/{{ t.id }}">{{ t.id }}</a></td><td>{{ t.kind }}</td><td>{{ t.machine }}</td>
-    <td><span class="pill {{ t.class }}">{{ t.state }}</span>{% if !t.note.is_empty() %} <span class="dim small">{{ t.note }}</span>{% endif %}</td><td class="num">{{ t.commands }}</td><td class="num">{{ t.time }}</td>
+    <td><span class="pill {{ t.class }}">{{ t.state }}</span>{% if !t.note.is_empty() %} <span class="dim small">{{ t.note }}</span>{% endif %}</td><td class="num">{{ t.commands }}</td><td class="num">{{ t.elapsed }}</td><td class="num">{{ t.left }}</td>
   </tr>{% endfor %}</tbody>
 </table></div>
 {% if !rest.is_empty() %}

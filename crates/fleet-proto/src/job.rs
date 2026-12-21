@@ -388,4 +388,20 @@ pub struct TaskView {
     pub machine: Option<MachineId>,
     pub lease_expires: Option<Ts>,
     pub result: Option<TaskResult>,
+    #[serde(default)]
+    pub started: Option<Ts>,
+    #[serde(default)]
+    pub finished: Option<Ts>,
+    /// Open tasks: what the whole task should take, from recorded runs.
+    #[serde(default)]
+    pub estimate_s: Option<i64>,
+    /// Open tasks: what is left of it. Absent when nothing backs a number.
+    #[serde(default)]
+    pub remaining_s: Option<i64>,
+    /// It runs longer than expected.
+    #[serde(default)]
+    pub late: bool,
+    /// Commands of a running test shard that have ended.
+    #[serde(default)]
+    pub commands_done: u32,
 }

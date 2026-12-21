@@ -15,6 +15,9 @@ pub const LOG_TAIL_BYTES: u64 = 256 * 1024;
 pub struct JobInput {
     pub job: Job,
     pub ledger: Option<LedgerSummary>,
+    /// Seconds left, and whether a task runs longer than expected.
+    pub remaining_s: Option<i64>,
+    pub late: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +79,34 @@ fn verdict_pill(job: &Job) -> (String, &'static str) {
     }
 }
 
+/// `about 12 min left`. Rounded up: a number to plan by, not a countdown.
+pub fn fmt_left(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        "less than a minute left".to_string()
+    } else {
+        let min = (s + 59) / 60;
+        if min < 120 {
+            format!("about {min} min left")
+        } else {
+            format!("about {} h {:02} min left", min / 60, min % 60)
+        }
+    }
+}
+
+/// What to say about the time left of an open job.
+fn left(job: &Job, remaining_s: Option<i64>, late: bool) -> String {
+    if !matches!(job.state, JobState::Running | JobState::Queued) {
+        return String::new();
+    }
+    match (remaining_s, late) {
+        (Some(s), false) => fmt_left(s),
+        (Some(s), true) => format!("{}, but slower than expected", fmt_left(s)),
+        (None, true) => "taking longer than expected".to_string(),
+        (None, false) => "no estimate yet".to_string(),
+    }
+}
+
 /// `took 22 min`, or how long the job has been going.
 fn timing(job: &Job, now: Ts) -> String {
     match (job.started, job.finished) {
@@ -119,11 +150,18 @@ struct JobVm {
     owner: String,
     age: String,
     timing: String,
+    left: String,
     note: String,
     bar: Option<Bar>,
 }
 
-fn job_vm(job: &Job, ledger: Option<&LedgerSummary>, now: Ts) -> JobVm {
+fn job_vm(
+    job: &Job,
+    ledger: Option<&LedgerSummary>,
+    remaining_s: Option<i64>,
+    late: bool,
+    now: Ts,
+) -> JobVm {
     let (pill, pill_class) = verdict_pill(job);
     JobVm {
         id: job.id.to_string(),
@@ -135,6 +173,7 @@ fn job_vm(job: &Job, ledger: Option<&LedgerSummary>, now: Ts) -> JobVm {
         owner: job.requested_by.clone(),
         age: format!("{} ago", fmt_age(now - job.created)),
         timing: timing(job, now),
+        left: left(job, remaining_s, late),
         note: job.note.clone().unwrap_or_default(),
         bar: ledger.and_then(bar),
     }
@@ -167,7 +206,7 @@ pub fn jobs_fragment(input: &JobsInput) -> Result<String, Error> {
         jobs: input
             .jobs
             .iter()
-            .map(|j| job_vm(&j.job, j.ledger.as_ref(), input.now))
+            .map(|j| job_vm(&j.job, j.ledger.as_ref(), j.remaining_s, j.late, input.now))
             .collect(),
     }
     .render()
@@ -218,7 +257,9 @@ struct TaskVm {
     state: String,
     class: &'static str,
     commands: String,
-    time: String,
+    elapsed: String,
+    /// Time left, or for a waiting task what it should take.
+    left: String,
     note: String,
 }
 
@@ -291,11 +332,24 @@ fn task_vm(t: &TaskView, now: Ts) -> TaskVm {
         class,
         commands: match t.spec.commands.len() {
             0 => String::new(),
+            n if t.state == TaskState::Running => format!("{} of {n}", t.commands_done),
             n => n.to_string(),
         },
-        time: r.map_or(String::new(), |r| {
-            fmt_age((r.finished - r.started).min(now))
-        }),
+        elapsed: match (r, t.started) {
+            (Some(r), _) => fmt_age(r.finished - r.started),
+            (None, Some(s)) if t.state == TaskState::Running => fmt_age(now - s),
+            _ => String::new(),
+        },
+        left: match (t.state, t.remaining_s, t.estimate_s) {
+            (TaskState::Done | TaskState::Cancelled, _, _) => String::new(),
+            (TaskState::Running, Some(s), _) => fmt_left(s),
+            (TaskState::Running, None, Some(e)) => {
+                format!("longer than the expected {}", fmt_age(e))
+            }
+            (TaskState::Running, None, None) => "no estimate yet".to_string(),
+            (_, _, Some(e)) => format!("will take about {}", fmt_age(e)),
+            _ => String::new(),
+        },
         note,
     }
 }
@@ -347,7 +401,7 @@ pub fn job_fragment(input: &JobPageInput) -> Result<String, Error> {
         .map(command_vm)
         .partition(|c| matches!(c.class, "bad" | "warn"));
     JobBody {
-        job: job_vm(&d.job, Some(&d.ledger), input.now),
+        job: job_vm(&d.job, Some(&d.ledger), d.remaining_s, d.late, input.now),
         created: fmt_ts(d.job.created),
         links,
         legs: d
@@ -443,7 +497,12 @@ mod tests {
 
     fn list(j: Job, ledger: Option<LedgerSummary>) -> String {
         jobs_page(&JobsInput {
-            jobs: vec![JobInput { job: j, ledger }],
+            jobs: vec![JobInput {
+                job: j,
+                ledger,
+                remaining_s: Some(700),
+                late: false,
+            }],
             state: "running".into(),
             sha: "a&b".into(),
             now: 3_000,
@@ -471,6 +530,42 @@ mod tests {
         let infra = list(job("finished", Some("infra-error")), None);
         assert!(infra.contains("pill warn\">infra error<"));
         assert!(infra.contains("took 22 min"));
+        assert!(html.contains("running for 33 min") && html.contains("about 12 min left"));
+        assert!(!infra.contains("min left"), "an ended job has no time left");
+    }
+
+    #[test]
+    fn time_left_is_honest() {
+        assert_eq!(fmt_left(20), "less than a minute left");
+        assert_eq!(fmt_left(61), "about 2 min left");
+        assert_eq!(fmt_left(3 * 3600), "about 3 h 00 min left");
+        let running = job("running", None);
+        assert_eq!(left(&running, None, false), "no estimate yet");
+        assert_eq!(left(&running, None, true), "taking longer than expected");
+        assert!(left(&running, Some(90), true).contains("slower than expected"));
+
+        let task = |state: &str, started: Option<i64>, left: Option<i64>, est: Option<i64>| {
+            let v: TaskView = serde_json::from_value(serde_json::json!({
+                "state": state, "machine": "mac", "lease_expires": null, "result": null,
+                "started": started, "remaining_s": left, "estimate_s": est,
+                "spec": {
+                    "id": "j-1.t2", "job": "j-1", "kind": "build", "sha": "a", "timeout_s": 9,
+                    "attempt": 1,
+                    "requirements": {"arch": "aarch64", "cpus": 1, "mem_mb": 1, "disk_mb": 1,
+                        "image_policy": "no-images"},
+                },
+            }))
+            .unwrap();
+            let t = task_vm(&v, 1_600);
+            (t.elapsed, t.left)
+        };
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let run = task("running", Some(1_000), Some(300), Some(900));
+        assert_eq!(run, s("10 min", "about 5 min left"));
+        let late = task("running", Some(1_000), None, Some(300));
+        assert_eq!(late, s("10 min", "longer than the expected 5 min"));
+        let waiting = task("queued", None, Some(300), Some(300));
+        assert_eq!(waiting, s("", "will take about 5 min"));
     }
 
     #[test]
@@ -514,6 +609,8 @@ mod tests {
                 retry_of: Some("j-000003".into()),
                 only_commands: vec![],
                 age_s: 0,
+                remaining_s: None,
+                late: false,
             },
             commands: vec![
                 row("good", "ok", vec![attempt(CommandStatus::Ok)]),

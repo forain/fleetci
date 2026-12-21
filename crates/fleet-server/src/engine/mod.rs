@@ -12,6 +12,7 @@
 //! Open jobs live in memory under one mutex and are written through to the
 //! database before any answer leaves; a restart reloads them.
 
+pub(crate) mod eta;
 pub mod flow;
 pub mod sched;
 pub mod store;

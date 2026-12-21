@@ -72,6 +72,13 @@ pub struct JobDetail {
     /// Seconds since the job was created, by the server clock.
     #[serde(default)]
     pub age_s: i64,
+    /// Seconds until the job should be done, from recorded runs. Absent when
+    /// it has ended, is still being planned, or nothing backs a number.
+    #[serde(default)]
+    pub remaining_s: Option<i64>,
+    /// A task of it runs longer than expected.
+    #[serde(default)]
+    pub late: bool,
 }
 
 /// One run of one command.

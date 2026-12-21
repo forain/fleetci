@@ -177,6 +177,12 @@ impl TaskRow {
             machine: self.machine.clone(),
             lease_expires: self.lease_expires,
             result: self.result.clone(),
+            started: self.started,
+            finished: self.finished,
+            estimate_s: None,
+            remaining_s: None,
+            late: false,
+            commands_done: 0,
         }
     }
 }

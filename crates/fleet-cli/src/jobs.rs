@@ -298,6 +298,12 @@ pub fn job_detail(d: &JobDetail) -> String {
         age(d.age_s),
         utc(j.created),
     );
+    match (d.remaining_s, d.late) {
+        (Some(r), false) => s += &format!("left: ~{}\n", age(r)),
+        (Some(r), true) => s += &format!("left: ~{} (slower than expected)\n", age(r)),
+        (None, true) => s += "left: unknown, taking longer than expected\n",
+        (None, false) => {}
+    }
     if !d.lanes.is_empty() {
         s += &format!("lanes: {}\n", d.lanes.join(" "));
     }
@@ -329,7 +335,26 @@ pub fn job_detail(d: &JobDetail) -> String {
                     .as_ref()
                     .map(|m| m.to_string())
                     .unwrap_or_else(|| "-".into()),
-                t.spec.commands.len().to_string(),
+                match t.state {
+                    fleet_proto::TaskState::Running if !t.spec.commands.is_empty() => {
+                        format!("{}/{}", t.commands_done, t.spec.commands.len())
+                    }
+                    _ => t.spec.commands.len().to_string(),
+                },
+                match (&t.result, t.started) {
+                    (Some(r), _) => age(r.finished - r.started),
+                    (None, Some(s)) if t.state == fleet_proto::TaskState::Running => {
+                        age(d.job.created + d.age_s - s)
+                    }
+                    _ => "-".into(),
+                },
+                match (t.state, t.remaining_s, t.estimate_s) {
+                    (fleet_proto::TaskState::Running, Some(s), _) => format!("~{}", age(s)),
+                    (fleet_proto::TaskState::Running, None, Some(_)) => "late".into(),
+                    (fleet_proto::TaskState::Running, None, None) => "?".into(),
+                    (_, _, Some(e)) => format!("(~{})", age(e)),
+                    _ => "-".into(),
+                },
                 match &t.result {
                     Some(r) => match (&r.outcome, r.rc) {
                         (fleet_proto::TaskOutcome::Completed, Some(rc)) => format!("rc={rc}"),
@@ -346,7 +371,7 @@ pub fn job_detail(d: &JobDetail) -> String {
         .collect();
     s += &table(
         &[
-            "TASK", "KIND", "ARCH", "STATE", "MACHINE", "CMDS", "OUTCOME",
+            "TASK", "KIND", "ARCH", "STATE", "MACHINE", "CMDS", "ELAPSED", "LEFT", "OUTCOME",
         ],
         &rows,
     );
