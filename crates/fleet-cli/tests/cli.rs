@@ -550,10 +550,10 @@ async fn the_binary_exits_with_the_documented_codes() {
     let run = |args: Vec<String>, token: Option<&'static str>| {
         let home = home.clone();
         tokio::task::spawn_blocking(move || {
-            let mut cmd =
-                std::process::Command::new(env!("CARGO_BIN_EXE_fleet")).env("FLEET_RETRY_S", "0");
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fleet"));
             cmd.args(&args)
                 .env_clear()
+                .env("FLEET_RETRY_S", "0")
                 .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", home.join("cfg"));
             if let Some(t) = token {
