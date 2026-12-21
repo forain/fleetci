@@ -1,0 +1,81 @@
+# Builds the server, worker, CLI and simulator for Linux (static, musl) and
+# macOS on amd64 and arm64, and attaches them to a GitHub release.
+# Triggered by pushing a tag `v*`, or by hand for an existing tag.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release"
+        required: true
+permissions:
+  contents: write
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  BINS: fleet-server fleet-worker fleet fleet-sim
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, name: linux-amd64, zig: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, name: linux-arm64, zig: true }
+          - { target: x86_64-apple-darwin, os: macos-latest, name: macos-amd64, zig: false }
+          - { target: aarch64-apple-darwin, os: macos-latest, name: macos-arm64, zig: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zig
+        run: |
+          pip3 install --user ziglang==0.13.0.post1 cargo-zigbuild==0.19.8
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build (Linux, static musl)
+        if: matrix.zig
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }} -p fleet-server -p fleet-worker -p fleet-cli -p fleet-sim
+      - name: Build (macOS)
+        if: ${{ !matrix.zig }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p fleet-server -p fleet-worker -p fleet-cli -p fleet-sim
+      - name: Check that Linux binaries are static
+        if: matrix.zig
+        run: |
+          for b in $BINS; do
+            f=target/${{ matrix.target }}/release/$b
+            file "$f"
+            if file "$f" | grep -q "dynamically linked"; then echo "$b is not static"; exit 1; fi
+          done
+      - name: Package
+        run: |
+          d=fleetci-$TAG-${{ matrix.name }}
+          mkdir "$d"
+          for b in $BINS; do cp target/${{ matrix.target }}/release/$b "$d/"; done
+          cp -r deploy "$d/deploy"
+          tar czf "$d.tar.gz" "$d"
+          shasum -a 256 "$d.tar.gz" > "$d.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            fleetci-*.tar.gz
+            fleetci-*.tar.gz.sha256
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber fleetci-*.tar.gz fleetci-*.tar.gz.sha256
