@@ -63,7 +63,8 @@ pub fn valid_board(board: &str) -> bool {
 
 /// A relative file path inside an artifact: `/`-separated components of
 /// letters, digits, `.`, `_`, `+` and `-`; no empty, `.` or `..` component,
-/// no leading `/`, nothing hidden.
+/// no leading `/`. A name may start with a dot only in a subdirectory: the
+/// image set holds the kernel's `target/kconfig-<arch>/.config`.
 pub fn valid_rel_path(path: &str) -> bool {
     if path.is_empty() || path.len() > 512 {
         return false;
@@ -74,7 +75,7 @@ pub fn valid_rel_path(path: &str) -> bool {
         if c.is_empty()
             || c == "."
             || c == ".."
-            || c.starts_with('.')
+            || (depth == 1 && c.starts_with('.'))
             || c.len() > 128
             || !c
                 .bytes()
@@ -666,12 +667,35 @@ mod tests {
 
     #[test]
     fn path_components_are_strict() {
-        for ok in ["disk.img", "boot/kernel", "a/b/c.d-e_f+g", "x.files"] {
+        for ok in [
+            "target/kconfig-aarch64/.config",
+            "a/.b",
+            "disk.img",
+            "boot/kernel",
+            "a/b/c.d-e_f+g",
+            "x.files",
+        ] {
             assert!(valid_rel_path(ok), "{ok}");
         }
         for bad in [
-            "", "/abs", "a//b", "../x", "a/../b", "a/./b", ".", "..", ".hidden", "a/.b", "a\\b",
-            "a b", "a\0b", "a/", "é",
+            ".complete",
+            ".hidden/x",
+            "a/../b",
+            "a/./b",
+            "",
+            "/abs",
+            "a//b",
+            "../x",
+            "a/../b",
+            "a/./b",
+            ".",
+            "..",
+            ".hidden",
+            "a\\b",
+            "a b",
+            "a\0b",
+            "a/",
+            "é",
         ] {
             assert!(!valid_rel_path(bad), "{bad:?}");
         }
