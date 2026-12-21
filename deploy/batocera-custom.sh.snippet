@@ -12,12 +12,20 @@
 # worker under /opt/fleet inside the chroot. The worker runs only inside the
 # chroot and never touches /userdata or /boot.
 #
-# Batocera calls custom.sh with "start" at boot and "stop" at shutdown.
+# Batocera calls it with "start" at boot and "stop" at shutdown. From v43 on
+# it moves custom.sh to /userdata/system/services/custom_service by itself
+# and enables that service.
 FARM=/mnt/farm
 PIDFILE=/var/run/fleet-worker-loop.pid
 case "$1" in
 start)
-    [ -x "$FARM/farm-scripts/farm-up.sh" ] || mount LABEL=FARM "$FARM" 2>/dev/null
+    # The farm stick may not be enumerated yet this early in boot: retry.
+    mkdir -p "$FARM"
+    n=0
+    while [ ! -x "$FARM/farm-scripts/farm-up.sh" ] && [ $n -lt 30 ]; do
+        mount LABEL=FARM "$FARM" 2>/dev/null || sleep 2
+        n=$((n+1))
+    done
     bash "$FARM/farm-scripts/farm-up.sh" >/dev/null 2>&1 || exit 0
     [ -x "$FARM/opt/fleet/bin/fleet-worker" ] || exit 0
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then exit 0; fi
