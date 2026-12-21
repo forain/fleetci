@@ -1,0 +1,12 @@
+{% if jobs.is_empty() %}<p class="empty">No jobs match.</p>{% endif %}
+<div class="jobs">
+{% for j in jobs %}
+<a class="job {{ j.pill_class }}" href="/jobs/{{ j.id }}">
+  <span class="head"><b>{{ j.id }}</b> <span class="mono">{{ j.sha }}</span> <span class="pill {{ j.pill_class }}">{{ j.pill }}</span></span>
+  <span class="what">{{ j.what }}</span>
+  {% if let Some(b) = j.bar %}<span class="bar split"><i class="good" style="width:{{ b.ok }}%"></i><i class="fail" style="width:{{ b.bad }}%"></i></span><span class="dim small">{{ b.text }}</span>{% endif %}
+  <span class="dim small">{{ j.timing }} · {{ j.age }} · {{ j.owner }}{% if j.kind != "lane-run" %} · {{ j.kind }}{% endif %}</span>
+  {% if !j.note.is_empty() %}<span class="small note">{{ j.note }}</span>{% endif %}
+</a>
+{% endfor %}
+</div>

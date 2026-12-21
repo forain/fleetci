@@ -9,6 +9,9 @@ use askama::Template;
 use fleet_proto::{Arch, Event, HealthFlag, MachineState, MachineView, MemLevel, Ts};
 use serde::{Deserialize, Serialize};
 
+mod jobs;
+pub use jobs::*;
+
 pub use askama::Error;
 
 /// SSE endpoint the Fleet page listens to: each message is a fresh
@@ -195,7 +198,8 @@ struct CardVm {
     temp: String,
     power: String,
     power_class: &'static str,
-    tasks: Vec<String>,
+    /// `(job id, task id)`.
+    tasks: Vec<(String, String)>,
     guests: u32,
     flags: Vec<FlagVm>,
     last_seen: String,
@@ -399,7 +403,16 @@ fn card(m: &MachineInput, now: Ts) -> CardVm {
         c.power = if ac { "on AC" } else { "on battery" }.to_string();
         c.power_class = if ac { "ok" } else { "warn" };
     }
-    c.tasks = s.running_tasks.iter().map(|t| t.to_string()).collect();
+    // A task id is `<job id>.t<n>`.
+    c.tasks = s
+        .running_tasks
+        .iter()
+        .map(|t| {
+            let id = t.to_string();
+            let job = id.split('.').next().unwrap_or_default().to_string();
+            (job, id)
+        })
+        .collect();
     c.guests = s.guest_count;
     for f in &s.flags {
         let name = kebab(f);

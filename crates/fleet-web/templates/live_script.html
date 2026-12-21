@@ -1,0 +1,15 @@
+<script>
+(function () {
+  var live = document.getElementById("live"), conn = document.getElementById("conn"), last = null;
+  var es = new EventSource(live.dataset.stream);
+  es.onopen = function () { conn.textContent = "live"; conn.className = "pill ok"; };
+  es.onmessage = function (e) {
+    if (e.data === last) return;
+    last = e.data;
+    var open = Array.from(live.querySelectorAll("details[open]")).map(function (d) { return d.id; });
+    live.innerHTML = e.data;
+    open.forEach(function (id) { var d = document.getElementById(id); if (d) d.open = true; });
+  };
+  es.onerror = function () { conn.textContent = "reconnecting"; conn.className = "pill warn"; };
+})();
+</script>

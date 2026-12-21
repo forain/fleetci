@@ -1055,11 +1055,15 @@ impl Runner {
         let http = HttpStore::new(cfg).map_err(|e| other(e.to_string()))?;
         let pack = mirror.join(format!("fleet-source-{}.pack", std::process::id()));
         let got = (|| -> Result<u64, Fail> {
-            let mut f = std::fs::File::create(&pack).map_err(|e| io_fail("source pack", e))?;
-            let n = http
-                .get_source_pack(sha, &haves, &mut f)
-                .map_err(|e| store_fail("source", e))?;
-            f.sync_all().map_err(|e| io_fail("source pack", e))?;
+            // A pack that broke off is fetched again from its start.
+            let n = crate::store::patiently(crate::store::SERVER_WAIT, || {
+                let local = |e: std::io::Error| StoreError::Local(format!("source pack: {e}"));
+                let mut f = std::fs::File::create(&pack).map_err(local)?;
+                let n = http.get_source_pack(sha, &haves, &mut f)?;
+                f.sync_all().map_err(local)?;
+                Ok(n)
+            })
+            .map_err(|e| store_fail("source", e))?;
             let out = Command::new("git")
                 .arg("-C")
                 .arg(mirror)

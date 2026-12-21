@@ -199,6 +199,29 @@ impl ArtifactStore for MemoryStore {
 /// How often a broken transfer of one file is resumed.
 pub const TRIES: u32 = 5;
 
+/// How long a request waits for a server that does not answer at all: a
+/// restart takes seconds, and a task that needs the store must survive it.
+pub const SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Repeats `f` while it fails in transport, for at most `limit`. Only for
+/// requests that can be sent twice.
+pub(crate) fn patiently<T>(
+    limit: std::time::Duration,
+    mut f: impl FnMut() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let start = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(250);
+    loop {
+        match f() {
+            Err(StoreError::Transport(_)) if start.elapsed() < limit => {
+                std::thread::sleep(pause.min(limit));
+                pause = (pause * 2).min(std::time::Duration::from_secs(5));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Uploads the files of `rec` from `files_dir`, resuming what the store
 /// already holds, then the record.
 pub fn upload(
@@ -371,6 +394,8 @@ impl<T: Read + Write> Conn for T {}
 /// A small blocking HTTP/1.1 client for the artifact endpoints: one
 /// request per connection.
 pub struct HttpStore {
+    /// See [`SERVER_WAIT`]; tests shorten it.
+    pub wait: std::time::Duration,
     tls: bool,
     host: String,
     port: u16,
@@ -441,6 +466,7 @@ impl HttpStore {
             return Err(bad("this worker was built without TLS"));
         }
         Ok(Self {
+            wait: SERVER_WAIT,
             tls,
             host,
             port,
@@ -451,7 +477,10 @@ impl HttpStore {
 
     fn connect(&self) -> Result<Box<dyn Conn>, StoreError> {
         let t = |e: std::io::Error| StoreError::Transport(format!("connect: {}", e.kind()));
-        let tcp = std::net::TcpStream::connect((self.host.as_str(), self.port)).map_err(t)?;
+        // Nothing has been sent yet, so this can wait for any request.
+        let tcp = patiently(self.wait, || {
+            std::net::TcpStream::connect((self.host.as_str(), self.port)).map_err(t)
+        })?;
         let idle = Some(std::time::Duration::from_secs(120));
         tcp.set_read_timeout(idle).map_err(t)?;
         tcp.set_write_timeout(idle).map_err(t)?;
@@ -654,7 +683,8 @@ impl Response {
 
 impl ArtifactStore for HttpStore {
     fn stored_len(&self, id: &ArtifactId, path: &str) -> Result<Option<u64>, StoreError> {
-        let r = self.request("HEAD", &Self::file_path(id, path)?, &[], None)?;
+        let url = Self::file_path(id, path)?;
+        let r = patiently(self.wait, || self.request("HEAD", &url, &[], None))?;
         match r.status {
             200 | 204 => Ok(Some(r.content_length.unwrap_or(0))),
             404 => Ok(None),
@@ -718,12 +748,15 @@ impl ArtifactStore for HttpStore {
     fn put_record(&self, id: &ArtifactId, rec: &ArtifactRecord) -> Result<(), StoreError> {
         let body = serde_json::to_vec(rec).expect("record serialises");
         let len = body.len() as u64;
-        let r = self.request(
-            "PUT",
-            &format!("{}/record", Self::base_path(id)),
-            &[("Content-Type", "application/json".to_string())],
-            Some((&mut &body[..], len)),
-        )?;
+        let url = format!("{}/record", Self::base_path(id));
+        let r = patiently(self.wait, || {
+            self.request(
+                "PUT",
+                &url,
+                &[("Content-Type", "application/json".to_string())],
+                Some((&mut &body[..], len)),
+            )
+        })?;
         match r.status {
             200..=299 => Ok(()),
             s => Err(StoreError::Status(s, r.text())),
@@ -731,18 +764,21 @@ impl ArtifactStore for HttpStore {
     }
 
     fn get_record(&self, id: &ArtifactId) -> Result<Option<ArtifactRecord>, StoreError> {
-        let r = self.request("GET", &format!("{}/record", Self::base_path(id)), &[], None)?;
-        match r.status {
-            200 => {
-                let mut v = Vec::new();
-                r.body_to(&mut v)?;
-                serde_json::from_slice(&v)
-                    .map(Some)
-                    .map_err(|e| StoreError::Bad(format!("the store's record does not parse: {e}")))
+        let url = format!("{}/record", Self::base_path(id));
+        patiently(self.wait, || {
+            let r = self.request("GET", &url, &[], None)?;
+            match r.status {
+                200 => {
+                    let mut v = Vec::new();
+                    r.body_to(&mut v)?;
+                    serde_json::from_slice(&v).map(Some).map_err(|e| {
+                        StoreError::Bad(format!("the store's record does not parse: {e}"))
+                    })
+                }
+                404 => Ok(None),
+                s => Err(StoreError::Status(s, r.text())),
             }
-            404 => Ok(None),
-            s => Err(StoreError::Status(s, r.text())),
-        }
+        })
     }
 }
 
@@ -872,6 +908,44 @@ mod tests {
             download(&store, &other, &dest, &mut |_| {}),
             Err(StoreError::Status(404, _))
         ));
+    }
+
+    #[test]
+    fn a_request_waits_for_a_server_that_restarts() {
+        use std::io::{Read as _, Write as _};
+        // A port that was just free: nothing answers there at first.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut store = HttpStore::new(&HttpStoreCfg {
+            base: format!("http://{addr}"),
+            ca: None,
+            cert: None,
+            key: None,
+        })
+        .unwrap();
+        let (_t, id, _, _) = fixture();
+        store.wait = std::time::Duration::from_millis(50);
+        assert!(matches!(
+            store.stored_len(&id, "disk.img"),
+            Err(StoreError::Transport(_))
+        ));
+
+        store.wait = std::time::Duration::from_secs(20);
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let l = std::net::TcpListener::bind(addr).unwrap();
+            // The first connection breaks off without an answer.
+            drop(l.accept().unwrap());
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf).unwrap();
+            c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(store.stored_len(&id, "disk.img").unwrap(), None);
+        server.join().unwrap();
     }
 
     #[test]

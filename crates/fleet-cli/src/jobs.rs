@@ -840,25 +840,36 @@ pub async fn run(
             match task {
                 Some(t) if *follow => {
                     let mut err = None;
-                    let mut on = |data: &str| -> Result<bool, CliError> {
-                        let chunk: LogChunk = match serde_json::from_str(data) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                err = Some(CliError::infra(format!("unexpected log message: {e}")));
-                                return Ok(false);
-                            }
+                    // Where to go on when the server restarts meanwhile.
+                    let (mut next, mut ended) = (0u64, false);
+                    loop {
+                        let query = [("follow", "1".to_string()), ("offset", next.to_string())];
+                        let mut on = |data: &str| -> Result<bool, CliError> {
+                            let chunk: LogChunk = match serde_json::from_str(data) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    err = Some(CliError::infra(format!(
+                                        "unexpected log message: {e}"
+                                    )));
+                                    return Ok(false);
+                                }
+                            };
+                            lines.push(out, &chunk.data)?;
+                            out.flush().map_err(io_err)?;
+                            next = chunk.offset + chunk.data.len() as u64;
+                            ended = chunk.end;
+                            Ok(!chunk.end)
                         };
-                        lines.push(out, &chunk.data)?;
-                        out.flush().map_err(io_err)?;
-                        Ok(!chunk.end)
-                    };
-                    client
-                        .get_events(
-                            &format!("/jobs/{id}/logs/{t}"),
-                            &[("follow", "1".to_string())],
-                            &mut on,
-                        )
-                        .await?;
+                        match client
+                            .get_events(&format!("/jobs/{id}/logs/{t}"), &query, &mut on)
+                            .await
+                        {
+                            Err(e) if e.code != crate::client::STREAM_BROKE => return Err(e),
+                            _ if ended || err.is_some() => break,
+                            // Ended without the last message: a restart.
+                            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+                        }
+                    }
                     if let Some(e) = err {
                         return Err(e);
                     }

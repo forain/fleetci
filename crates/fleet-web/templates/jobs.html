@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Jobs · FleetCI{% endblock %}
+{% block main %}
+<form class="filter" method="get" action="/jobs">
+  <label>Show <select name="state">{% for o in states %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+  <label>Commit starts with <input type="search" name="sha" value="{{ sha }}" pattern="[0-9a-fA-F]*" size="12"></label>
+  <button type="submit">Show</button>
+</form>
+<div id="live" data-stream="{{ stream_url }}">{{ body|safe }}</div>
+{% endblock %}
+{% block script %}{% include "live_script.html" %}{% endblock %}

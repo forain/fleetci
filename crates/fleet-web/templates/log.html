@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ task }} · FleetCI{% endblock %}
+{% block main %}
+<p class="crumb"><a href="/jobs">Jobs</a> / <a href="/jobs/{{ job }}">{{ job }}</a> / {{ task }}</p>
+<p class="summary">{{ title }}{% if !skipped.is_empty() %} · first {{ skipped }} not shown, <a href="?all=1">show everything</a>{% endif %} · <a href="/api/v1/jobs/{{ job }}/logs/{{ task }}">plain text</a></p>
+<pre id="log" data-stream="/api/v1/jobs/{{ job }}/logs/{{ task }}?follow=1&amp;offset={{ offset }}"></pre>
+{% endblock %}
+{% block script %}
+<script>
+(function () {
+  var log = document.getElementById("log"), conn = document.getElementById("conn");
+  var es = new EventSource(log.dataset.stream);
+  function atEnd() { return window.innerHeight + window.scrollY >= document.body.scrollHeight - 40; }
+  es.onopen = function () { conn.textContent = "live"; conn.className = "pill ok"; };
+  es.onmessage = function (e) {
+    var stay = atEnd();
+    log.appendChild(document.createTextNode(JSON.parse(e.data).data));
+    if (stay) window.scrollTo(0, document.body.scrollHeight);
+  };
+  es.addEventListener("end", function () {
+    es.close(); conn.textContent = "complete"; conn.className = "pill";
+    if (!log.textContent) log.textContent = "This task wrote no log.";
+  });
+  es.onerror = function () { conn.textContent = "reconnecting"; conn.className = "pill warn"; };
+})();
+</script>
+{% endblock %}

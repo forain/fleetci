@@ -4,16 +4,17 @@
 use crate::api::{event_feed, ApiFail, Q};
 use crate::clock::resolve_since;
 use crate::db::EventFilter;
+use crate::engine::store::JobFilter;
 use crate::hub::Core;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use fleet_proto::MachineId;
-use fleet_web::{EventsInput, FleetInput, MachineInput};
+use fleet_proto::{JobId, JobState, MachineId};
+use fleet_web::{EventsInput, FleetInput, JobInput, JobPageInput, JobsInput, MachineInput};
 use futures_util::{stream, Stream, StreamExt};
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -22,11 +23,18 @@ use std::time::Duration;
 
 /// The fragment stream sends at most one update per this interval.
 const FLEET_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(1000);
+/// The same for the job pages, which cost more to render.
+const JOBS_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(2000);
 
 pub fn router(core: Arc<Core>) -> Router {
     Router::new()
         .route("/", get(fleet_page))
         .route("/events", get(events_page))
+        .route("/jobs", get(jobs_page))
+        .route("/jobs/{id}", get(job_page))
+        .route("/jobs/{id}/logs/{task}", get(log_page))
+        .route("/ui/jobs/stream", get(jobs_stream))
+        .route("/ui/jobs/{id}/stream", get(job_stream))
         .route(fleet_web::FLEET_STREAM_PATH, get(fleet_stream))
         .route(fleet_web::EVENTS_STREAM_PATH, get(events_stream))
         .with_state(core)
@@ -102,6 +110,164 @@ async fn fleet_stream(
         },
     );
     Sse::new(updates).keep_alive(KeepAlive::default())
+}
+
+/// Jobs shown in the list, newest first.
+const JOBS_SHOWN: u32 = 50;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct JobsQuery {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    sha: String,
+}
+
+async fn jobs_input(core: &Core, q: &JobsQuery) -> Result<JobsInput, ApiFail> {
+    let text = |s: &str| {
+        let s = s.trim().to_ascii_lowercase();
+        (!s.is_empty()).then_some(s)
+    };
+    let (state, sha) = (text(&q.state), text(&q.sha));
+    if sha
+        .as_ref()
+        .is_some_and(|s| !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(ApiFail::usage("a commit is written in hex digits"));
+    }
+    let filter = JobFilter {
+        state: state.clone(),
+        kind: None,
+        sha: sha.clone(),
+        lane: None,
+        card: None,
+        limit: JOBS_SHOWN,
+    };
+    let found = core
+        .db()
+        .list_jobs(&filter)
+        .await
+        .map_err(|e| ApiFail::internal(format!("{e:#}")))?;
+    let mut jobs = Vec::with_capacity(found.len());
+    for (job, _) in found {
+        // Only running jobs have progress worth the extra load.
+        let ledger = match job.state {
+            JobState::Running => core.job_detail(&job.id).await.ok().map(|d| d.ledger),
+            _ => None,
+        };
+        jobs.push(JobInput { job, ledger });
+    }
+    Ok(JobsInput {
+        jobs,
+        state: state.unwrap_or_default(),
+        sha: sha.unwrap_or_default(),
+        now: core.now(),
+    })
+}
+
+async fn job_input(core: &Core, id: &JobId) -> Result<JobPageInput, ApiFail> {
+    Ok(JobPageInput {
+        detail: core.job_detail(id).await?,
+        commands: core.job_ledger(id).await?,
+        now: core.now(),
+    })
+}
+
+async fn jobs_page(State(core): State<Arc<Core>>, Q(q): Q<JobsQuery>) -> Response {
+    match jobs_input(&core, &q).await {
+        Ok(input) => page(fleet_web::jobs_page(&input)),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn job_page(State(core): State<Arc<Core>>, Path(id): Path<String>) -> Response {
+    match job_input(&core, &JobId::new(id)).await {
+        Ok(input) => page(fleet_web::job_page(&input)),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LogPageQuery {
+    all: Option<String>,
+}
+
+async fn log_page(
+    State(core): State<Arc<Core>>,
+    Path((id, task)): Path<(String, String)>,
+    Q(q): Q<LogPageQuery>,
+) -> Response {
+    let id = JobId::new(id);
+    let found = async {
+        let detail = core.job_detail(&id).await?;
+        let view = detail
+            .tasks
+            .into_iter()
+            .find(|t| t.spec.id.as_str() == task)
+            .ok_or_else(|| ApiFail::not_found(format!("job {id} has no task {task}")))?;
+        let bytes = core
+            .job_logs(&id)
+            .await?
+            .iter()
+            .find(|l| l.task == view.spec.id)
+            .map_or(0, |l| l.bytes);
+        Ok::<_, ApiFail>((view, bytes))
+    };
+    match found.await {
+        Ok((view, bytes)) => page(fleet_web::log_page(&view, bytes, q.all.is_some())),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Renders a fragment now and after every change, at most once per
+/// [`JOBS_STREAM_MIN_INTERVAL`]; an unchanged fragment is not sent again.
+fn fragments<F, Fut>(core: Arc<Core>, render: F) -> Response
+where
+    F: Fn(Arc<Core>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<String>> + Send,
+{
+    let changes = core.changes();
+    let render = Arc::new(render);
+    let updates = stream::unfold(
+        (core, changes, None::<String>, render),
+        |(core, mut changes, mut last, render)| async move {
+            loop {
+                if last.is_some() {
+                    changes.changed().await.ok()?;
+                    tokio::time::sleep(JOBS_STREAM_MIN_INTERVAL).await;
+                    changes.borrow_and_update();
+                }
+                let html = render(core.clone()).await?;
+                if last.as_ref() == Some(&html) {
+                    continue;
+                }
+                last = Some(html.clone());
+                let ev = SseEvent::default().data(html);
+                return Some((Ok::<_, Infallible>(ev), (core, changes, last, render)));
+            }
+        },
+    );
+    Sse::new(updates)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn jobs_stream(State(core): State<Arc<Core>>, Q(q): Q<JobsQuery>) -> Response {
+    fragments(core, move |core| {
+        let q = q.clone();
+        async move { fleet_web::jobs_fragment(&jobs_input(&core, &q).await.ok()?).ok() }
+    })
+}
+
+async fn job_stream(State(core): State<Arc<Core>>, Path(id): Path<String>) -> Response {
+    let id = JobId::new(id);
+    if let Err(e) = core.job_detail(&id).await {
+        return ApiFail::from(e).into_response();
+    }
+    fragments(core, move |core| {
+        let id = id.clone();
+        async move { fleet_web::job_fragment(&job_input(&core, &id).await.ok()?).ok() }
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]

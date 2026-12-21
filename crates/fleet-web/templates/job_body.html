@@ -1,0 +1,39 @@
+<section class="card {{ job.pill_class }}">
+  <h2>{{ job.id }} <span class="pill {{ job.pill_class }}">{{ job.pill }}</span></h2>
+  <p class="sub">{{ job.what }} · commit <span class="mono">{{ job.sha }}</span></p>
+  <p class="sub">{{ job.timing }} · asked for by {{ job.owner }}, {{ created }} UTC</p>
+  {% for l in links %}<p class="sub">{{ l.0 }} <a href="/jobs/{{ l.1 }}">{{ l.1 }}</a></p>{% endfor %}
+  {% if !job.note.is_empty() %}<p class="reason">{{ job.note }}</p>{% endif %}
+  {% for l in legs %}
+  <div class="leg"><b>{{ l.name }}</b> <span class="pill {{ l.class }}">{{ l.state }}</span>
+    {% if let Some(b) = l.bar %}<div class="bar split"><i class="good" style="width:{{ b.ok }}%"></i><i class="fail" style="width:{{ b.bad }}%"></i></div><span class="dim small">{{ b.text }}</span>{% endif %}
+    {% if !l.note.is_empty() %}<p class="reason">{{ l.note }}</p>{% endif %}
+  </div>
+  {% endfor %}
+</section>
+{% macro command_table(rows, job) %}
+<div class="scroll"><table class="events">
+  <thead><tr><th>Command</th><th>Result</th><th>Arch</th><th>Machine</th><th>Time</th><th>Logs</th></tr></thead>
+  <tbody>{% for c in rows %}<tr>
+    <td class="mono cmd">{{ c.name }}</td><td><span class="pill {{ c.class }}">{{ c.verdict }}</span></td><td>{{ c.leg }}</td><td>{{ c.host }}</td><td class="num">{{ c.seconds }}</td>
+    <td class="num">{% for l in c.logs %}<a href="/jobs/{{ job }}/logs/{{ l.0 }}">{{ l.1 }}</a> {% endfor %}</td>
+  </tr>{% endfor %}</tbody>
+</table></div>
+{% endmacro %}
+{% if !notable.is_empty() %}
+<h3>Failed or flaky</h3>
+{% call command_table(notable, job.id) %}
+{% endif %}
+<h3>Tasks</h3>
+<div class="scroll"><table class="events">
+  <thead><tr><th>Task</th><th>Kind</th><th>Machine</th><th>State</th><th>Tests</th><th>Time</th></tr></thead>
+  <tbody>{% for t in tasks %}<tr>
+    <td class="mono"><a href="/jobs/{{ job.id }}/logs/{{ t.id }}">{{ t.id }}</a></td><td>{{ t.kind }}</td><td>{{ t.machine }}</td>
+    <td><span class="pill {{ t.class }}">{{ t.state }}</span>{% if !t.note.is_empty() %} <span class="dim small">{{ t.note }}</span>{% endif %}</td><td class="num">{{ t.commands }}</td><td class="num">{{ t.time }}</td>
+  </tr>{% endfor %}</tbody>
+</table></div>
+{% if !rest.is_empty() %}
+<details id="all-commands"><summary>All other commands ({{ rest.len() }})</summary>
+{% call command_table(rest, job.id) %}
+</details>
+{% endif %}

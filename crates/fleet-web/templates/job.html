@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}{{ id }} · FleetCI{% endblock %}
+{% block main %}
+<p class="crumb"><a href="/jobs">Jobs</a> / {{ id }}</p>
+<div id="live" data-stream="/ui/jobs/{{ id }}/stream">{{ body|safe }}</div>
+{% endblock %}
+{% block script %}{% include "live_script.html" %}{% endblock %}

@@ -30,7 +30,7 @@
     {% if !c.temp.is_empty() %}<dt>Temp</dt><dd>{{ c.temp }}</dd>{% endif %}
     {% if !c.power.is_empty() %}<dt>Power</dt><dd><span class="pill {{ c.power_class }}">{{ c.power }}</span></dd>{% endif %}
     <dt>Tasks</dt>
-    <dd>{% if c.tasks.is_empty() %}<span class="dim">none running</span>{% else %}<ul class="tasks mono">{% for t in c.tasks %}<li>{{ t }}</li>{% endfor %}</ul>{% endif %}
+    <dd>{% if c.tasks.is_empty() %}<span class="dim">none running</span>{% else %}<ul class="tasks mono">{% for t in c.tasks %}<li><a href="/jobs/{{ t.0 }}/logs/{{ t.1 }}">{{ t.1 }}</a></li>{% endfor %}</ul>{% endif %}
       {% if c.guests > 0 %}<span class="dim">{{ c.guests }} guest{% if c.guests != 1 %}s{% endif %}</span>{% endif %}</dd>
     <dt>Health</dt>
     <dd>{% if c.flags.is_empty() %}<span class="pill ok">healthy</span>{% else %}<div class="flags">{% for f in c.flags %}<span class="pill {{ f.class }}" title="{{ f.note }}">{{ f.name }}{% if !f.note.is_empty() %}: {{ f.note }}{% endif %}</span>{% endfor %}</div>{% endif %}</dd>

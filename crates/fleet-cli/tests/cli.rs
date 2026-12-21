@@ -351,6 +351,8 @@ async fn usage_errors_exit_2_before_any_request() {
         let (code, _, _) = fleet(dead, Some(TOKEN), args).await;
         assert_eq!(code, exit::USAGE, "{args:?}");
     }
+    // Do not wait for a restart here; tests/restart.rs covers the waiting.
+    std::env::set_var("FLEET_RETRY_S", "0");
     let (code, _, err) = fleet(dead, None, &["machines"]).await;
     assert_eq!(code, exit::INFRA);
     assert!(err.unwrap().message.contains("unreachable"));

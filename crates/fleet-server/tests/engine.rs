@@ -612,6 +612,44 @@ async fn a_queued_shard_moves_from_a_busy_host_to_an_idle_one() {
 }
 
 #[tokio::test]
+async fn the_job_pages_follow_a_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.finished(&job.id).await;
+    let page = |path: String| {
+        let core = f.core.clone();
+        async move {
+            let r = get(&core, &path).await;
+            (r.status, r.text)
+        }
+    };
+    let id = job.id.as_str();
+    let (st, list) = page("/jobs".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(list.contains(&format!("href=\"/jobs/{id}\"")) && list.contains(">pass<"));
+    let (_, none) = page("/jobs?state=running".into()).await;
+    assert!(none.contains("No jobs match."));
+    let (st, _) = page("/jobs?sha=xyz".into()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, one) = page(format!("/jobs/{id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    let task = f.offers_of(&job.id, TaskKind::TestShard)[0].1.id.clone();
+    let log = format!("/jobs/{id}/logs/{task}");
+    assert!(one.contains(&log), "{one}");
+    let (st, body) = page(log).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("follow=1"));
+    for missing in [
+        "/jobs/j-999999".to_string(),
+        format!("/jobs/{id}/logs/nope"),
+    ] {
+        assert_eq!(page(missing).await.0, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
 async fn a_quiet_lease_excludes_a_host() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fleet::start(tmp.path()).await;

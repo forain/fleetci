@@ -76,12 +76,57 @@ fn exit_for_status(status: u16) -> i32 {
     }
 }
 
+/// Code of the error of a stream that ended before its last message.
+pub const STREAM_BROKE: &str = "stream-broke";
+
 pub struct Client {
     http: reqwest::Client,
     settings: Settings,
 }
 
+/// How long a command keeps trying while nothing answers at the server's
+/// address: a restart takes seconds. `FLEET_RETRY_S=0` turns it off.
+fn restart_wait() -> Duration {
+    let s = std::env::var("FLEET_RETRY_S")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30);
+    Duration::from_secs(s)
+}
+
+/// The connection was refused, or it broke off because the server went away.
+/// A timeout is not a restart: the server had its chance to answer.
+fn server_went_away(e: &reqwest::Error) -> bool {
+    !e.is_timeout() && (e.is_connect() || e.is_request() || e.is_body())
+}
+
 impl Client {
+    /// Sends `req`, and again while the server is restarting. Safe for every
+    /// request: a change carries an `Idempotency-Key`, which the server keeps
+    /// in its database, so a change that had been made is not made twice.
+    async fn send(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let start = std::time::Instant::now();
+        let mut said = false;
+        loop {
+            let Some(again) = req.try_clone() else {
+                return req.send().await;
+            };
+            match again.send().await {
+                Err(e) if server_went_away(&e) && start.elapsed() < restart_wait() => {
+                    if !said {
+                        eprintln!("fleet: the server is not answering; trying again");
+                        said = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
     pub fn new(settings: Settings) -> Result<Self, CliError> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -130,7 +175,7 @@ impl Client {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, CliError> {
-        self.finish(self.http.get(self.url(path)).query(query).send().await)
+        self.finish(self.send(self.http.get(self.url(path)).query(query)).await)
             .await
     }
 
@@ -144,14 +189,13 @@ impl Client {
         let token = self.settings.token.as_deref().ok_or_else(|| {
             CliError::usage("this command changes state and needs a token: set FLEET_TOKEN or `token` in cli.toml")
         })?;
-        let sent = self
+        let req = self
             .http
             .post(self.url(path))
             .bearer_auth(token)
             .header("Idempotency-Key", idempotency_key())
-            .json(body)
-            .send()
-            .await;
+            .json(body);
+        let sent = self.send(req).await;
         self.finish(sent).await
     }
 }
@@ -178,13 +222,12 @@ impl Client {
 
     /// DELETE `/api/v1<path>` with the bearer token.
     pub async fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
-        let sent = self
+        let req = self
             .http
             .delete(self.url(path))
             .bearer_auth(self.token()?)
-            .header("Idempotency-Key", idempotency_key())
-            .send()
-            .await;
+            .header("Idempotency-Key", idempotency_key());
+        let sent = self.send(req).await;
         self.finish(sent).await
     }
 
@@ -196,11 +239,7 @@ impl Client {
         timeout: Duration,
     ) -> Result<T, CliError> {
         self.finish(
-            self.http
-                .get(self.url(path))
-                .query(query)
-                .timeout(timeout)
-                .send()
+            self.send(self.http.get(self.url(path)).query(query).timeout(timeout))
                 .await,
         )
         .await
@@ -209,10 +248,7 @@ impl Client {
     /// GET a plain-text body.
     pub async fn get_text(&self, path: &str, query: &[(&str, String)]) -> Result<String, CliError> {
         let resp = self
-            .http
-            .get(self.url(path))
-            .query(query)
-            .send()
+            .send(self.http.get(self.url(path)).query(query))
             .await
             .map_err(|e| self.unreachable(&e))?;
         let status = resp.status();
@@ -234,15 +270,13 @@ impl Client {
         query: &[(&str, String)],
         on_data: &mut dyn FnMut(&str) -> Result<bool, CliError>,
     ) -> Result<(), CliError> {
-        let mut resp = self
+        let req = self
             .http
             .get(self.url(path))
             .query(query)
             // A followed log has no deadline of its own.
-            .timeout(Duration::from_secs(7 * 24 * 3600))
-            .send()
-            .await
-            .map_err(|e| self.unreachable(&e))?;
+            .timeout(Duration::from_secs(7 * 24 * 3600));
+        let mut resp = self.send(req).await.map_err(|e| self.unreachable(&e))?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -250,8 +284,10 @@ impl Client {
         }
         let mut buf: Vec<u8> = Vec::new();
         loop {
-            let chunk = resp.chunk().await.map_err(|e| {
-                CliError::infra(format!("the stream broke off: {}", root_cause(&e)))
+            let chunk = resp.chunk().await.map_err(|e| CliError {
+                exit: exit::INFRA,
+                code: STREAM_BROKE.to_string(),
+                message: format!("the stream broke off: {}", root_cause(&e)),
             })?;
             let Some(chunk) = chunk else {
                 return Ok(());
