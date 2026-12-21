@@ -23,6 +23,9 @@ pub struct SparseWriter {
     at: u64,
 }
 
+/// Files from this length on are flushed when they are complete.
+const SYNC_FROM: u64 = 16 << 20;
+
 impl SparseWriter {
     /// Continues `f` at its current length.
     pub fn append(mut f: File) -> std::io::Result<Self> {
@@ -38,10 +41,17 @@ impl SparseWriter {
         self.pos == 0
     }
 
-    /// Gives the file its length. Also done on drop, without the error.
+    /// Gives the file its length and waits until a large one is on the disk.
+    /// Also done on drop, without the error.
+    ///
+    /// Without the wait, a slow disk still has gigabytes to write when the
+    /// guest starts, and QEMU misses the harness's start deadline.
     pub fn finish(&mut self) -> std::io::Result<()> {
         if self.f.metadata()?.len() < self.pos {
             self.f.set_len(self.pos)?;
+        }
+        if self.pos >= SYNC_FROM {
+            self.f.sync_data()?;
         }
         Ok(())
     }
