@@ -134,6 +134,9 @@ fn what(job: &Job) -> String {
         out = format!("{b} image build");
     }
     out.push_str(&format!(" · {arches}"));
+    if let Some(m) = &s.machine {
+        out.push_str(&format!(" · only on {m}"));
+    }
     if let Some(k) = &s.kcfg {
         out.push_str(&format!(" · kernel config {k}"));
     }

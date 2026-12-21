@@ -39,6 +39,9 @@ pub enum WorkCmd {
         /// Extra kernel command line for the guests.
         #[arg(long)]
         cmdline: Option<String>,
+        /// Test on this machine only; needs an --arch it tests.
+        #[arg(long, value_name = "NAME")]
+        machine: Option<String>,
         /// Card key this run belongs to.
         #[arg(long = "card", value_name = "KEY")]
         card: Option<String>,
@@ -733,6 +736,7 @@ pub async fn run(
             kcfg,
             board,
             cmdline,
+            machine,
             card,
             keep,
             priority,
@@ -750,7 +754,7 @@ pub async fn run(
             let body = json!({
                 "kind": if board.is_some() { "build" } else { "lane-run" },
                 "ref": sha, "suites": suites, "arches": arches, "kcfg": kcfg, "board": board,
-                "cmdline": cmdline, "priority": priority, "card_key": card, "keep": keep,
+                "cmdline": cmdline, "machine": machine, "priority": priority, "card_key": card, "keep": keep,
             });
             let job: Job = client.post("/jobs", &body).await?;
             if json_out {

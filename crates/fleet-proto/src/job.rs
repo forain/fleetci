@@ -56,6 +56,11 @@ pub struct JobSpec {
     pub board: Option<String>,
     #[serde(default)]
     pub cmdline: Option<String>,
+    /// Run the tests on this machine only. A test it may not run, or a
+    /// problem of the machine, ends the job as an infra error: the tests
+    /// never move elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineId>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Order within the priority class; higher runs first.

@@ -508,6 +508,7 @@ impl Core {
                             kcfg: None,
                             board: None,
                             cmdline: None,
+                            machine: None,
                             env: BTreeMap::new(),
                             priority: 0,
                             card_key: None,

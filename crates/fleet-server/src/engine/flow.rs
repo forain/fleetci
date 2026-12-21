@@ -824,6 +824,13 @@ impl Core {
         else {
             return Ok(());
         };
+        // A job for one machine never leaves it, whatever asked for shards.
+        let only = eng
+            .jobs
+            .get(job_id)
+            .and_then(|j| j.job.spec.machine.clone());
+        let strict = only.is_some();
+        let pin = only.or(pin);
         let classes = self.shard_classes(eng, arch, pin.as_ref()).await;
         let cut: std::result::Result<Vec<fleet_sched::Shard>, String> = if classes.is_empty() {
             Err(format!("no registered tester host for {}", arch.as_str()))
@@ -834,6 +841,19 @@ impl Core {
                 // may not run falls back to the normal cut.
                 match plan_shards(&commands, &classes[0], &eng.skips, &est) {
                     Ok(p) if p.excluded.is_empty() => Ok(p.shards),
+                    Ok(p) if strict => {
+                        let names: Vec<String> = p
+                            .excluded
+                            .iter()
+                            .map(|x| format!("{} ({})", x.command.name, x.reason))
+                            .collect();
+                        Err(format!(
+                            "{} may not run {} of the tests: {}",
+                            classes[0].machine,
+                            names.len(),
+                            names.join("; ").chars().take(300).collect::<String>()
+                        ))
+                    }
                     Ok(_) => Err("pinned-host-excluded".to_string()),
                     Err(e) => Err(e.to_string()),
                 }
@@ -1234,7 +1254,14 @@ impl Core {
                 self.forget_artifact(eng, t, &r.machine).await?;
             }
             // Design 8.5: re-place elsewhere, 2 per host and 3 in total.
-            let eligible = self.tagged_machines(tester_tag(t.spec.requirements.arch));
+            let eligible = match eng
+                .jobs
+                .get(&job_id)
+                .and_then(|j| j.job.spec.machine.clone())
+            {
+                Some(only) => vec![only],
+                None => self.tagged_machines(tester_tag(t.spec.requirements.arch)),
+            };
             if let Err(why) = self.retry_infra(eng, t, &eligible, now).await? {
                 return self
                     .finish_leg(

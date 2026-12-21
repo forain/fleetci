@@ -674,6 +674,49 @@ async fn time_left_comes_from_recorded_runs_only() {
 }
 
 #[tokio::test]
+async fn a_job_for_one_machine_never_leaves_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    let body = |arches: &[&str], machine: &str| serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": arches, "machine": machine});
+    // The Mac is idle and faster, but the Pi was asked for.
+    let job = f.submit(body(&["aarch64"], "pi1")).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let shards = f.offers_of(&job.id, TaskKind::TestShard);
+    assert!(!shards.is_empty() && shards.iter().all(|(m, _)| m == "pi1"));
+    assert!(f
+        .offers_of(&job.id, TaskKind::Build)
+        .iter()
+        .all(|(m, _)| m != "pi1"));
+
+    // The machine fails: that is the answer, not a reason to go elsewhere.
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::GuestNeverBooted,
+                detail: "no boot".into(),
+            };
+            r.commands.clear();
+        }
+        Do::Send
+    });
+    let job = f.submit(body(&["aarch64"], "pi1")).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError), "{:?}", done.note);
+    let shards = f.offers_of(&job.id, TaskKind::TestShard);
+    assert!(shards.iter().all(|(m, _)| m == "pi1"), "{shards:?}");
+
+    for bad in [
+        body(&["x86_64"], "pi1"),
+        body(&[], "pi1"),
+        body(&["aarch64"], "nobody"),
+    ] {
+        let r = post(&f.core, "/api/v1/jobs", &bad.to_string()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    }
+}
+
+#[tokio::test]
 async fn the_job_pages_follow_a_run() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fleet::start(tmp.path()).await;

@@ -355,6 +355,21 @@ impl Core {
             }
         }
         spec.arches = spec.effective_arches();
+        if let Some(m) = &spec.machine {
+            let Some(mc) = self.cfg.machine(m) else {
+                return Err(EngineError::Usage(format!("no machine {m}")));
+            };
+            if let Some(a) = spec
+                .arches
+                .iter()
+                .find(|a| !mc.tags.contains(&tester_tag(**a)))
+            {
+                return Err(EngineError::Usage(format!(
+                    "{m} does not test {}: name an arch it tests",
+                    a.as_str()
+                )));
+            }
+        }
         let now = self.clock.now();
         let id = self.db.next_job_id().await?;
         let mut rec = JobRec {
