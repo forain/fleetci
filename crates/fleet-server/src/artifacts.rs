@@ -367,22 +367,34 @@ async fn put_file(
     }
     f.set_len(start).await.map_err(internal)?;
     f.seek(SeekFrom::Start(start)).await.map_err(internal)?;
+    // Disk images are mostly holes: a chunk of zeros is not written, the
+    // file only gets its length. `size` is where the next byte belongs,
+    // `at` where the file cursor is.
     let mut size = start;
+    let mut at = start;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(c) => c,
             Err(e) => {
                 // Keep what arrived: the next attempt resumes after it.
+                let _ = f.set_len(size).await;
                 let _ = f.flush().await;
                 let _ = f.sync_data().await;
                 return Err(ApiFail::usage(format!("the upload broke off: {e}")));
             }
         };
-        f.write_all(&chunk).await.map_err(internal)?;
+        if chunk.iter().any(|b| *b != 0) {
+            if at != size {
+                f.seek(SeekFrom::Start(size)).await.map_err(internal)?;
+            }
+            f.write_all(&chunk).await.map_err(internal)?;
+            at = size + chunk.len() as u64;
+        }
         size += chunk.len() as u64;
     }
     f.flush().await.map_err(internal)?;
+    f.set_len(size).await.map_err(internal)?;
     f.sync_data().await.map_err(internal)?;
     let total = range.and_then(|(_, t)| t);
     let mut resp = Json(json!({"size": size, "total": total, "complete": false})).into_response();
