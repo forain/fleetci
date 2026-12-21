@@ -34,7 +34,7 @@ jobs:
       - name: Install zig and cargo-zigbuild
         if: matrix.zig
         run: |
-          pip3 install --user ziglang==0.13.0.post1 cargo-zigbuild==0.19.8
+          pip3 install --user --upgrade ziglang cargo-zigbuild
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build (Linux, static musl)
         if: matrix.zig
