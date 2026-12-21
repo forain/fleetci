@@ -1765,9 +1765,14 @@ impl Runner {
                     ),
                 )
             } else {
-                other(format!(
-                    "no artifact {id} on this host: it must be built or fetched here first"
-                ))
+                // The server believes it is here: this cause makes it forget
+                // that and build or send the images again.
+                (
+                    InfraCause::ImageMismatch,
+                    format!(
+                        "no artifact {id} on this host: it must be built or fetched here first"
+                    ),
+                )
             });
         };
         if rec.board.is_some() {
