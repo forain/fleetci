@@ -467,6 +467,46 @@ async fn cancel_kills_the_task_and_only_the_task() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_that_ended_while_the_connection_was_down_is_forgotten() {
+    let mut h = Harness::new().await;
+    let mut peer = h.connect().await;
+    let drain = |on| ServerMsg::Drain {
+        on,
+        reason: "upgrade".into(),
+    };
+    peer.tx.send(drain(true)).await.unwrap();
+    peer.tx
+        .send(offer(spec("j-6.t1", &["true"])))
+        .await
+        .unwrap();
+    let m = next(&mut peer).await;
+    assert!(matches!(&m, WorkerMsg::TaskRefused { reason, .. } if reason == "draining"));
+    ack(&peer, &m).await;
+    drop(peer);
+
+    // Undrained meanwhile: the server has nothing to say about it.
+    let (mut peer, _, _) = h.accept().await;
+    peer.tx.send(h.welcome(0, vec![])).await.unwrap();
+    peer.tx
+        .send(offer(spec("j-6.t2", &["true"])))
+        .await
+        .unwrap();
+    until_done(&mut peer, "j-6.t2", true).await;
+    drop(peer);
+
+    // Still drained: the server repeats it after the welcome.
+    let (mut peer, _, _) = h.accept().await;
+    peer.tx.send(h.welcome(0, vec![])).await.unwrap();
+    peer.tx.send(drain(true)).await.unwrap();
+    peer.tx
+        .send(offer(spec("j-6.t3", &["true"])))
+        .await
+        .unwrap();
+    let m = next(&mut peer).await;
+    assert!(matches!(&m, WorkerMsg::TaskRefused { reason, .. } if reason == "draining"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unacked_messages_are_resent_after_reconnect() {
     let mut h = Harness::new().await;
     let mut peer = h.connect().await;

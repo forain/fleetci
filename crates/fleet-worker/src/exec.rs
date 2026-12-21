@@ -164,13 +164,15 @@ async fn signal_task(rec: &ProcRecord, sig: Signal) -> SignalOutcome {
     out
 }
 
-/// True when a systemd user manager is reachable and `systemd-run` exists.
+/// True when `systemd-run --user --scope` really starts a program here.
+/// Asking `systemctl` is not enough: in a chroot it does nothing and reports
+/// success.
 pub async fn scope_available() -> bool {
     if !cfg!(target_os = "linux") || !crate::metrics::in_path("systemd-run") {
         return false;
     }
-    let mut cmd = tokio::process::Command::new("systemctl");
-    cmd.args(["--user", "show-environment"])
+    let mut cmd = tokio::process::Command::new("systemd-run");
+    cmd.args(["--user", "--scope", "--quiet", "--collect", "true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

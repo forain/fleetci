@@ -97,6 +97,7 @@ shard_disk_mb       = 4096
 build_cpus          = 2
 build_mem_mb        = 4096
 build_disk_mb       = 20480
+fetch_disk_mb       = 7168    # room to receive one image set
 
 # The merge queue (design 12).
 #   mode = "off"     nothing runs (default)

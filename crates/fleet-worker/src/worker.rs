@@ -718,6 +718,9 @@ impl Worker {
                 ..
             } => {
                 self.apply_config(&policy, &scrub);
+                // A drain can have ended while the connection was down. If
+                // this machine is still drained, the server says so next.
+                self.draining = false;
                 self.outbox.ack_upto(acked_seq)?;
                 for t in stop {
                     self.cancel(&t, "no longer wanted by the server");

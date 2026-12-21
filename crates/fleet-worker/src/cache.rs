@@ -166,6 +166,13 @@ pub struct Cache {
     limit_bytes: u64,
 }
 
+/// What a file takes on disk. Images are mostly holes, so their length says
+/// little; a small file counts its length, not a whole block.
+fn used_bytes(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.len().min(m.blocks() * 512)
+}
+
 fn dir_size(p: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(p) else {
         return 0;
@@ -173,7 +180,7 @@ fn dir_size(p: &Path) -> u64 {
     rd.flatten()
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_size(&e.path()),
-            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            Ok(t) if t.is_file() => e.metadata().map(|m| used_bytes(&m)).unwrap_or(0),
             _ => 0,
         })
         .sum()
@@ -615,6 +622,16 @@ mod tests {
         let guard = FsGuard::new(&[farm.to_str().unwrap()], &[]);
         let cache = Cache::new(farm.join("cache"), 1 << 30);
         (t, guard, cache)
+    }
+
+    #[test]
+    fn holes_do_not_count_toward_the_size() {
+        let t = tempfile::tempdir().unwrap();
+        let f = std::fs::File::create(t.path().join("disk.img")).unwrap();
+        f.set_len(1 << 30).unwrap();
+        std::fs::write(t.path().join("small"), b"12345").unwrap();
+        let used = dir_size(t.path());
+        assert!((5..1 << 20).contains(&used), "{used}");
     }
 
     #[test]

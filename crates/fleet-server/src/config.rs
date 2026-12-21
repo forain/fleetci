@@ -174,6 +174,8 @@ pub struct TaskDefaults {
     pub build_cpus: u32,
     pub build_mem_mb: u64,
     pub build_disk_mb: u64,
+    /// Room a host needs to receive one image set.
+    pub fetch_disk_mb: u64,
 }
 
 impl Default for TaskDefaults {
@@ -191,6 +193,7 @@ impl Default for TaskDefaults {
             build_cpus: 2,
             build_mem_mb: 4096,
             build_disk_mb: 20 * 1024,
+            fetch_disk_mb: 7 * 1024,
         }
     }
 }

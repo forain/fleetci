@@ -235,7 +235,7 @@ impl Core {
                 TaskKind::FetchArtifact => (
                     1,
                     256,
-                    td.build_disk_mb,
+                    td.fetch_disk_mb,
                     0,
                     vec![],
                     ImagePolicy::MayReceive,
