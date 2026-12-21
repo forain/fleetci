@@ -1,0 +1,391 @@
+//! Jobs, tasks and the per-command ledger (design sections 6, 7.1, 8.4-8.6).
+
+use crate::{Accel, Arch, BuildKey, JobId, MachineId, Sha, TaskId, Ts};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobKind {
+    LaneRun,
+    QueueBatch,
+    Build,
+    Perf,
+    Device,
+    CargoCheck,
+    Soak,
+}
+
+/// Scheduling class, highest first (design 7.2.4):
+/// queue legs > device jobs > lane runs > soak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PriorityClass {
+    Soak = 0,
+    Lane = 1,
+    Device = 2,
+    Queue = 3,
+}
+
+impl JobKind {
+    pub fn priority_class(self) -> PriorityClass {
+        match self {
+            JobKind::QueueBatch => PriorityClass::Queue,
+            JobKind::Device | JobKind::Perf => PriorityClass::Device,
+            JobKind::Soak => PriorityClass::Soak,
+            JobKind::LaneRun | JobKind::Build | JobKind::CargoCheck => PriorityClass::Lane,
+        }
+    }
+}
+
+/// What a client asks for (`POST /jobs`). There is no build-type field:
+/// builds are always release builds (policy 4.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobSpec {
+    pub kind: JobKind,
+    #[serde(rename = "ref")]
+    pub sha: Sha,
+    #[serde(default)]
+    pub suites: Vec<String>,
+    /// Empty means both architectures (policy 4.2).
+    #[serde(default)]
+    pub arches: Vec<Arch>,
+    #[serde(default)]
+    pub kcfg: Option<String>,
+    #[serde(default)]
+    pub board: Option<String>,
+    #[serde(default)]
+    pub cmdline: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Order within the priority class; higher runs first.
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub card_key: Option<String>,
+    /// Keep workspaces after the job (design 10.5).
+    #[serde(default)]
+    pub keep: bool,
+}
+
+impl JobSpec {
+    /// The architectures the job covers: both unless the caller narrowed it.
+    pub fn effective_arches(&self) -> Vec<Arch> {
+        if self.arches.is_empty() {
+            Arch::ALL.to_vec()
+        } else {
+            let mut a = self.arches.clone();
+            a.sort();
+            a.dedup();
+            a
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobState {
+    Queued,
+    Running,
+    Finished,
+    Cancelled,
+}
+
+/// A job's verdict. Computed from the command ledger only (design 8.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verdict {
+    Pass,
+    Fail,
+    /// The infrastructure failed; says nothing about the commit (design 8.5).
+    InfraError,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Job {
+    pub id: JobId,
+    pub spec: JobSpec,
+    pub state: JobState,
+    pub verdict: Option<Verdict>,
+    pub requested_by: String,
+    pub created: Ts,
+    pub started: Option<Ts>,
+    pub finished: Option<Ts>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskKind {
+    Build,
+    TestShard,
+    HostTest,
+    PerfRun,
+    DeviceStep,
+    FetchArtifact,
+    Manifest,
+    /// Runs first in every job, on a host with the source mirror: computes
+    /// the build key (design 8.1) and the planned command set from
+    /// `runtests --list` at the job's sha (design 8.4). Boots nothing.
+    Plan,
+}
+
+/// Exclusive resources a task needs (design 7.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Exclusive {
+    #[default]
+    None,
+    /// Perf: the host runs nothing else.
+    Quiet,
+    /// Owns a device boot cycle.
+    Device,
+}
+
+/// Where a task's images come from (policy 4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImagePolicy {
+    /// The host tests only images it built itself.
+    BuildHere,
+    /// The host may be sent images. Only honoured where the machine policy
+    /// has `receives_images` (the Pis).
+    MayReceive,
+    /// The task uses no images (cargo check, manifest compare).
+    NoImages,
+}
+
+/// What a task needs from a host (design 7.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Requirements {
+    pub arch: Arch,
+    /// Acceptable acceleration, best first. Empty means the task runs no guest.
+    #[serde(default)]
+    pub accel: Vec<Accel>,
+    pub cpus: u32,
+    pub mem_mb: u64,
+    pub disk_mb: u64,
+    /// Guests the task boots at once.
+    #[serde(default)]
+    pub guests: u32,
+    #[serde(default)]
+    pub exclusive: Exclusive,
+    pub image_policy: ImagePolicy,
+    #[serde(default)]
+    pub needs_cargo: bool,
+    /// Pin to one machine (perf and device jobs name their host).
+    #[serde(default)]
+    pub pin: Option<MachineId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskState {
+    /// Waiting for dependencies.
+    Blocked,
+    /// Ready and waiting for a host; re-placed on every tick (design 7.2.5).
+    Queued,
+    /// Offered to a worker under a lease, not started yet.
+    Leased,
+    Running,
+    Done,
+    Cancelled,
+}
+
+/// One exact runtests command (or host test) and how it must be booted.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlannedCommand {
+    /// The exact command name from `runtests --list` (or `host:<script>.py`).
+    pub name: String,
+    pub suite: String,
+    /// Commands with the same boot group share one guest boot (design 7.3).
+    pub boot_group: String,
+    /// The test starts its own VM. Declared, never guessed (design 7.3).
+    #[serde(default)]
+    pub self_boots: bool,
+    #[serde(default)]
+    pub needs_cargo: bool,
+}
+
+/// What the worker is asked to run. `argv` is exec'd directly, never via a shell.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskSpec {
+    pub id: TaskId,
+    pub job: JobId,
+    pub kind: TaskKind,
+    pub sha: Sha,
+    pub requirements: Requirements,
+    #[serde(default)]
+    pub depends_on: Vec<TaskId>,
+    /// The planned commands of a test shard. For other kinds it is empty.
+    #[serde(default)]
+    pub commands: Vec<PlannedCommand>,
+    /// Program and arguments, relative to the task workspace.
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Build key whose artifact this task builds, fetches or tests.
+    #[serde(default)]
+    pub key: Option<BuildKey>,
+    #[serde(default)]
+    pub board: Option<String>,
+    /// Hard limit for the whole task, seconds.
+    pub timeout_s: u64,
+    /// Per-command timeouts, seconds (design 7.4). Missing commands use `timeout_s`.
+    #[serde(default)]
+    pub command_timeouts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub keep: bool,
+    /// 1 for the first attempt.
+    pub attempt: u32,
+    /// `Build` tasks: upload the finished artifact to the server's store,
+    /// because a Pi will fetch it. Never set for hosts' own test images.
+    #[serde(default)]
+    pub upload: bool,
+}
+
+/// Final status of one command in the ledger (design 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandStatus {
+    Ok,
+    Fail,
+    Timeout,
+    Skip,
+    NotRun,
+}
+
+/// One row of the per-command ledger.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandResult {
+    pub task: TaskId,
+    pub name: String,
+    pub status: CommandStatus,
+    pub rc: Option<i32>,
+    pub seconds: f64,
+    pub ran_host: MachineId,
+    pub accel: Option<Accel>,
+    /// 1 for the first run of this command in the job; re-runs count up.
+    pub attempt: u32,
+}
+
+/// Why a task failed, classified by the worker (design 8.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InfraCause {
+    GuestNeverBooted,
+    Enospc,
+    QemuMissing,
+    QemuCrashedEarly,
+    LostSsh,
+    HostRebooted,
+    LeaseExpired,
+    HostKeyChanged,
+    EmptyPortCache,
+    HarnessCrash,
+    ImageMismatch,
+    /// The path guard refused the task (design 10.4).
+    PathRefused,
+    WorkerLost,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum TaskOutcome {
+    /// The task ran to its end. For a test shard this only means the runner
+    /// finished: pass/fail is decided from the ledger.
+    Completed,
+    Infra {
+        cause: InfraCause,
+        detail: String,
+    },
+    Cancelled,
+}
+
+/// What a worker reports when a task ends.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskResult {
+    pub task: TaskId,
+    pub machine: MachineId,
+    pub outcome: TaskOutcome,
+    pub rc: Option<i32>,
+    pub started: Ts,
+    pub finished: Ts,
+    /// Per-command results of a test shard.
+    #[serde(default)]
+    pub commands: Vec<CommandResult>,
+    /// The runner's final `overall:` and `runtests rc=` lines were both seen.
+    #[serde(default)]
+    pub final_lines_seen: bool,
+    /// Guest boots the runner reported, and the boots the plan needed.
+    #[serde(default)]
+    pub boots_seen: Option<u32>,
+    /// `Plan` tasks: the planned command set. Empty is an error, never a PASS.
+    #[serde(default)]
+    pub planned: Vec<PlannedCommand>,
+    /// `Plan` and `Build` tasks: the build key computed before anything was
+    /// mutated, with its input list. A build whose key differs from the
+    /// plan's key for the same sha is an error; the input diff names why.
+    #[serde(default)]
+    pub key: Option<BuildKey>,
+    #[serde(default)]
+    pub key_inputs: Vec<KeyInput>,
+    /// `Build` and `FetchArtifact` tasks: the artifact now present on the host.
+    #[serde(default)]
+    pub artifact: Option<ArtifactRecord>,
+}
+
+/// One pinned input of a build key (design 8.1).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KeyInput {
+    /// e.g. `tree`, `toolchain.lock`, `srchash:ports/foo`, `sibling:<name>`.
+    pub name: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtifactKind {
+    ImageSet,
+    Kernel,
+    Manifest,
+    TreeSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactFile {
+    /// Path relative to the artifact root.
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// A content-addressed build output (design 6, 8.2). The rpi5 board image is
+/// a different artifact (`board = Some("rpi5")`) and never goes to a QEMU test.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub key: BuildKey,
+    pub arch: Arch,
+    #[serde(default)]
+    pub board: Option<String>,
+    pub kind: ArtifactKind,
+    pub built_on: MachineId,
+    pub files: Vec<ArtifactFile>,
+    /// The kernel build tag / uname string a booted guest must report.
+    #[serde(default)]
+    pub kernel_tag: Option<String>,
+}
+
+/// The server's view of a task.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskView {
+    pub spec: TaskSpec,
+    pub state: TaskState,
+    pub machine: Option<MachineId>,
+    pub lease_expires: Option<Ts>,
+    pub result: Option<TaskResult>,
+}
