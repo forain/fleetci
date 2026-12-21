@@ -127,6 +127,32 @@ pub struct Psi {
     pub io_full_avg10: f32,
     /// False when the host has no PSI; admission then skips the PSI rules.
     pub available: bool,
+    /// macOS only: the kernel's own memory pressure verdict. It has no
+    /// counterpart for CPU or I/O. Display only; admission does not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_level: Option<MemLevel>,
+    /// macOS only: memory the system counts as available, percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_avail_pct: Option<u8>,
+}
+
+/// macOS memory pressure (`kern.memorystatus_vm_pressure_level`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemLevel {
+    Normal,
+    Warn,
+    Critical,
+}
+
+impl MemLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemLevel::Normal => "normal",
+            MemLevel::Warn => "warn",
+            MemLevel::Critical => "critical",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -200,4 +226,17 @@ pub struct MachineView {
     pub last_seen: Option<Ts>,
     #[serde(default)]
     pub state_reason: Option<String>,
+}
+
+impl MachineView {
+    /// A drained machine whose last task has ended. The state stays
+    /// `Draining` (it takes no new work until it is undrained), but there is
+    /// nothing left to wait for, so people are shown "idle".
+    pub fn is_idle(&self) -> bool {
+        self.state == MachineState::Draining
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.running_tasks.is_empty())
+    }
 }

@@ -6,7 +6,7 @@
 //! Events page (17.7). Both are read-only.
 
 use askama::Template;
-use fleet_proto::{Arch, Event, HealthFlag, MachineState, MachineView, Ts};
+use fleet_proto::{Arch, Event, HealthFlag, MachineState, MachineView, MemLevel, Ts};
 use serde::{Deserialize, Serialize};
 
 pub use askama::Error;
@@ -268,8 +268,16 @@ fn card(m: &MachineInput, now: Ts) -> CardVm {
     };
     let mut c = CardVm {
         name: v.id.to_string(),
-        state: kebab(&v.state),
-        state_class: state_class(v.state),
+        state: if v.is_idle() {
+            "idle".to_string()
+        } else {
+            kebab(&v.state)
+        },
+        state_class: if v.is_idle() {
+            "info"
+        } else {
+            state_class(v.state)
+        },
         stale: !live,
         arch,
         accel,
@@ -343,6 +351,21 @@ fn card(m: &MachineInput, now: Ts) -> CardVm {
             20.0,
             40.0,
         ));
+    }
+    if let Some(level) = s.psi.mem_level {
+        c.psi.push(BarVm {
+            label: "mem".to_string(),
+            pct: s.psi.mem_avail_pct.map_or(0, |a| pct(100.0 - f32::from(a))),
+            text: match s.psi.mem_avail_pct {
+                Some(a) => format!("{} · {a}% available", level.as_str()),
+                None => level.as_str().to_string(),
+            },
+            class: match level {
+                MemLevel::Normal => "",
+                MemLevel::Warn => "warn",
+                MemLevel::Critical => "bad",
+            },
+        });
     }
     let floor_mb = u64::from(v.policy.disk_floor_gb) * 1024;
     for d in &s.disks {
@@ -718,6 +741,44 @@ mod tests {
             html.contains("class=\"bar bad\"><i style=\"width:90%\""),
             "{html}"
         );
+    }
+
+    #[test]
+    fn a_drained_machine_is_idle_once_its_tasks_are_done() {
+        let render = |m| {
+            fleet_fragment(&FleetInput {
+                machines: vec![m],
+                alerts: vec![],
+                now: 1_000,
+            })
+            .unwrap()
+        };
+        let mut m = machine("pi1", MachineState::Draining, true);
+        m.view.snapshot.as_mut().unwrap().running_tasks = vec!["j-1.t1".into()];
+        assert!(render(m.clone()).contains("pill warn\">draining<"));
+        m.view.snapshot.as_mut().unwrap().running_tasks.clear();
+        assert!(render(m.clone()).contains("pill info\">idle<"));
+        // A machine that takes work is not relabelled.
+        m.view.state = MachineState::Online;
+        assert!(render(m).contains("pill ok\">online<"));
+    }
+
+    #[test]
+    fn macos_memory_level_is_shown_without_psi() {
+        let mut m = machine("mac", MachineState::Online, true);
+        m.view.snapshot.as_mut().unwrap().psi = Psi {
+            mem_level: Some(MemLevel::Warn),
+            mem_avail_pct: Some(12),
+            ..Default::default()
+        };
+        let html = fleet_fragment(&FleetInput {
+            machines: vec![m],
+            alerts: vec![],
+            now: 1_000,
+        })
+        .unwrap();
+        assert!(html.contains("mem warn · 12% available"), "{html}");
+        assert!(!html.contains("not available on this host"));
     }
 
     #[test]

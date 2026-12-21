@@ -155,7 +155,7 @@ pub fn machines_table(machines: &[MachineView], now: Ts) -> String {
             let dash = || "-".to_string();
             vec![
                 m.id.to_string(),
-                kebab(&m.state),
+                shown_state(m),
                 arch(m),
                 snap.map(|s| format!("{:.0}%", s.cpu_pct))
                     .unwrap_or_else(dash),
@@ -194,8 +194,8 @@ pub fn machine_detail(m: &MachineView, now: Ts) -> String {
     kv(
         "state",
         match &m.state_reason {
-            Some(r) => format!("{} ({r})", kebab(&m.state)),
-            None => kebab(&m.state),
+            Some(r) => format!("{} ({r})", shown_state(m)),
+            None => shown_state(m),
         },
     );
     kv(
@@ -270,6 +270,15 @@ pub fn machine_detail(m: &MachineView, now: Ts) -> String {
                     s.psi.io_some_avg10,
                     s.psi.io_full_avg10
                 ),
+            );
+        }
+        if let Some(level) = s.psi.mem_level {
+            kv(
+                "pressure",
+                match s.psi.mem_avail_pct {
+                    Some(a) => format!("mem {} ({a}% available)", level.as_str()),
+                    None => format!("mem {}", level.as_str()),
+                },
             );
         }
         for d in &s.disks {
@@ -389,6 +398,16 @@ pub fn events_table(events: &[Event]) -> String {
         })
         .collect();
     table(&["TIME (UTC)", "TYPE", "MACHINE", "ACTOR", "DETAIL"], &rows)
+}
+
+/// The state as people read it: a drained machine with nothing left to
+/// finish is "idle". JSON output keeps the real state.
+fn shown_state(m: &MachineView) -> String {
+    if m.is_idle() {
+        "idle".to_string()
+    } else {
+        kebab(&m.state)
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 //! Linux reads `/proc` and `/sys` directly; macOS goes through `sysinfo`.
 //! Everything here only reads.
 
-use fleet_proto::{Accel, Arch, DiskFree, GuestCap, MachineId, MachineInfo, Psi};
+use fleet_proto::{Accel, Arch, DiskFree, GuestCap, MachineId, MachineInfo, MemLevel, Psi};
 use std::path::{Path, PathBuf};
 
 /// One reading of the host. The worker adds its own task list to make a
@@ -116,6 +116,23 @@ pub fn parse_pmset_on_ac(s: &str) -> Option<bool> {
     }
 }
 
+/// `sysctl -n kern.memorystatus_vm_pressure_level kern.memorystatus_level`
+/// (macOS): the pressure level (1, 2 or 4) and the available percentage.
+pub fn parse_memorystatus(s: &str) -> (Option<MemLevel>, Option<u8>) {
+    let mut lines = s.lines().map(str::trim);
+    let level = match lines.next() {
+        Some("1") => Some(MemLevel::Normal),
+        Some("2") => Some(MemLevel::Warn),
+        Some("4") => Some(MemLevel::Critical),
+        _ => None,
+    };
+    let avail = lines
+        .next()
+        .and_then(|l| l.parse::<u8>().ok())
+        .filter(|p| *p <= 100);
+    (level, avail)
+}
+
 /// Free and total space of the filesystem holding `root`. A root that does
 /// not exist yet is measured at its nearest existing parent.
 pub fn disk_free(root: &Path) -> Option<DiskFree> {
@@ -164,6 +181,7 @@ mod imp {
                 io_some_avg10: i.0,
                 io_full_avg10: i.2,
                 available: true,
+                ..Default::default()
             },
             _ => Psi::default(),
         }
@@ -290,6 +308,27 @@ mod imp {
         sys.total_memory() / (1024 * 1024)
     }
 
+    fn mem_pressure() -> Psi {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args([
+                "-n",
+                "kern.memorystatus_vm_pressure_level",
+                "kern.memorystatus_level",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let (mem_level, mem_avail_pct) = match out {
+            Ok(o) => parse_memorystatus(&String::from_utf8_lossy(&o.stdout)),
+            Err(_) => (None, None),
+        };
+        Psi {
+            mem_level,
+            mem_avail_pct,
+            ..Psi::default()
+        }
+    }
+
     fn on_ac() -> Option<bool> {
         let out = std::process::Command::new("/usr/bin/pmset")
             .args(["-g", "batt"])
@@ -319,7 +358,7 @@ mod imp {
             HostSample {
                 cpu_pct: self.sys.global_cpu_usage(),
                 load: [la.one as f32, la.five as f32, la.fifteen as f32],
-                psi: Psi::default(),
+                psi: mem_pressure(),
                 mem_used_mb: self.sys.used_memory() / mb,
                 mem_free_mb: self.sys.available_memory() / mb,
                 swap_used_mb: self.sys.used_swap() / mb,
@@ -420,6 +459,20 @@ pub fn machine_info(name: &str) -> MachineInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_pressure_from_sysctl() {
+        assert_eq!(
+            parse_memorystatus("1\n96\n"),
+            (Some(MemLevel::Normal), Some(96))
+        );
+        assert_eq!(
+            parse_memorystatus("4\n3\n"),
+            (Some(MemLevel::Critical), Some(3))
+        );
+        assert_eq!(parse_memorystatus("7\n101\n"), (None, None));
+        assert_eq!(parse_memorystatus(""), (None, None));
+    }
 
     #[test]
     fn power_source_from_pmset() {
