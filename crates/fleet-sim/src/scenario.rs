@@ -1,0 +1,325 @@
+//! Built-in synthetic scenarios.
+
+use crate::engine::{Sim, SimConfig};
+use crate::fleet::FleetModel;
+use crate::history::{AvailEvent, AvailKind, DurationSample};
+use crate::prng::synth_sha;
+use crate::workload::{command, EntryInput, JobInput, Truth, Workload};
+use fleet_proto::{Accel, Arch, JobKind, Verdict};
+
+/// A scenario: a fleet, a workload, and what must hold afterwards.
+pub struct Scenario {
+    pub name: &'static str,
+    pub about: &'static str,
+    pub fleet: FleetModel,
+    pub workload: Workload,
+    pub config: SimConfig,
+    /// Returns what did not hold; empty means the scenario passed.
+    pub check: fn(&Sim) -> Vec<String>,
+}
+
+impl Scenario {
+    pub const NAMES: [&'static str; 4] = ["mac-busy", "queue-culprit", "faults", "availability"];
+
+    pub fn by_name(name: &str, seed: u64) -> Option<Scenario> {
+        let mut s = match name {
+            "mac-busy" => mac_busy(),
+            "queue-culprit" => queue_culprit(),
+            "faults" => faults(),
+            "availability" => availability(),
+            _ => return None,
+        };
+        s.config.seed = seed;
+        Some(s)
+    }
+
+    /// Runs the scenario to its end.
+    pub fn run(&self) -> Sim {
+        let mut sim = Sim::new(&self.fleet, self.workload.clone(), self.config.clone());
+        sim.run();
+        sim
+    }
+}
+
+/// Makes `names` known to both the ground truth and the scheduler's
+/// history: `secs` on the Mac under HVF and on the desktop under KVM.
+fn known(w: &mut Workload, names: &[String], secs: f64) {
+    for n in names {
+        for (arch, class, accel) in [
+            (Arch::Aarch64, "mac", Accel::Hvf),
+            (Arch::X86_64, "desktop", Accel::Kvm),
+        ] {
+            w.truth.set(n, arch, class, accel, secs);
+            w.samples.push(DurationSample {
+                command: n.clone(),
+                arch,
+                accel,
+                class: class.to_string(),
+                seconds: secs,
+                ok: true,
+            });
+        }
+    }
+}
+
+fn names(prefix: &str, n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("{prefix}-{i:02}")).collect()
+}
+
+fn job(name: &str, arrival: i64, kind: JobKind, arches: &[Arch], cmds: &[String]) -> JobInput {
+    let refs: Vec<&str> = cmds.iter().map(String::as_str).collect();
+    JobInput::new(name, arrival, kind, arches, &refs)
+}
+
+/// How long the Mac is held in [`mac_busy`], seconds.
+pub const MAC_HOLD_S: f64 = 3.0 * 3600.0;
+/// When the nine lane runs of [`mac_busy`] arrive, seconds.
+pub const MAC_BUSY_ARRIVAL_S: i64 = 600;
+
+/// The 2026-12-21 situation of design section 1: nine aarch64 lane runs
+/// arrive while every guest slot of the Mac is taken for hours and both
+/// Pis and the laptop are idle. The old farm let all nine wait for the
+/// Mac; here they must spread to the Pis.
+fn mac_busy() -> Scenario {
+    let mut w = Workload {
+        truth: Truth::new(30.0),
+        ..Default::default()
+    };
+    let hold = names("hold", 12);
+    known(&mut w, &hold, MAC_HOLD_S);
+    let tests = names("t", 6);
+    known(&mut w, &tests, 200.0);
+    let holder = job(
+        "mac-holder",
+        0,
+        JobKind::QueueBatch,
+        &[Arch::Aarch64],
+        &hold,
+    );
+    // The Mac already has the holder's images: it starts there at once.
+    w.warm
+        .push(("mac".to_string(), holder.sha.clone(), Arch::Aarch64));
+    w.jobs.push(holder);
+    for i in 1..=9 {
+        w.jobs.push(job(
+            &format!("run-{i}"),
+            MAC_BUSY_ARRIVAL_S,
+            JobKind::LaneRun,
+            &[Arch::Aarch64],
+            &tests,
+        ));
+    }
+    Scenario {
+        name: "mac-busy",
+        about: "9 aarch64 lane runs arrive while the Mac is full; they must spread to the Pis",
+        fleet: FleetModel::default(),
+        workload: w,
+        config: SimConfig::default(),
+        check: check_mac_busy,
+    }
+}
+
+fn check_mac_busy(sim: &Sim) -> Vec<String> {
+    let mut bad = Vec::new();
+    let jobs = sim.jobs();
+    let Some(holder) = jobs.iter().find(|j| j.name == "mac-holder") else {
+        return vec!["no holder job".to_string()];
+    };
+    if holder.shards_on.get("mac") != Some(&12) {
+        bad.push(format!(
+            "the holder should fill the Mac, ran on {:?}",
+            holder.shards_on
+        ));
+    }
+    let freed = holder.finished.unwrap_or(i64::MAX);
+    let runs: Vec<_> = jobs.iter().filter(|j| j.name.starts_with("run-")).collect();
+    let on = |m: &str| -> u32 { runs.iter().filter_map(|j| j.shards_on.get(m)).sum() };
+    if on("pi1") == 0 || on("pi2") == 0 {
+        bad.push(format!(
+            "both Pis should take runs: pi1 {} pi2 {}",
+            on("pi1"),
+            on("pi2")
+        ));
+    }
+    if on("laptop") != 0 {
+        bad.push("the laptop cannot run aarch64 guests".to_string());
+    }
+    for j in &runs {
+        if j.verdict != Some(Verdict::Pass) {
+            bad.push(format!("{} ended {:?} ({:?})", j.name, j.verdict, j.note));
+        }
+        // The old farm: every run waits until the Mac is free.
+        match j.first_start {
+            Some(t) if t < freed => {}
+            other => bad.push(format!(
+                "{} waited for the Mac (first shard at {other:?})",
+                j.name
+            )),
+        }
+    }
+    let v = sim.verdict_report();
+    if !v.ok() {
+        bad.push(format!(
+            "verdicts contradict the truth: {:?} {:?}",
+            v.false_pass, v.false_fail
+        ));
+    }
+    bad
+}
+
+/// Eight lanes arrive at the queue; one is bad. The queue must find it by
+/// splitting, strike it out, and merge the other seven.
+fn queue_culprit() -> Scenario {
+    let mut w = Workload {
+        truth: Truth::new(30.0),
+        ..Default::default()
+    };
+    let cmds = names("q", 12);
+    known(&mut w, &cmds, 60.0);
+    for arch in Arch::ALL {
+        w.queue_commands
+            .insert(arch, cmds.iter().map(|c| command(c)).collect());
+    }
+    for i in 1..=8 {
+        let lane = format!("lane{i}");
+        w.entries.push(EntryInput {
+            sha: synth_sha(&lane),
+            lane,
+            arrival: i,
+            bad: i == 5,
+            recorded_merge: None,
+        });
+    }
+    Scenario {
+        name: "queue-culprit",
+        about: "8 lanes, one bad: the culprit is struck out, the other 7 merge",
+        fleet: FleetModel::default(),
+        workload: w,
+        config: SimConfig::default(),
+        check: check_queue_culprit,
+    }
+}
+
+fn check_queue_culprit(sim: &Sim) -> Vec<String> {
+    let q = sim.queue_report();
+    let mut bad = Vec::new();
+    if q.merged != 7 {
+        bad.push(format!("7 lanes should merge, {} did", q.merged));
+    }
+    if q.culprits != ["lane5"] {
+        bad.push(format!(
+            "the culprit should be lane5, found {:?}",
+            q.culprits
+        ));
+    }
+    if !q.bad_merged.is_empty() || !q.good_struck.is_empty() {
+        bad.push(format!(
+            "wrong outcomes: bad merged {:?}, good struck {:?}",
+            q.bad_merged, q.good_struck
+        ));
+    }
+    if q.paused {
+        bad.push(format!("the queue paused: {:?}", q.pause_reason));
+    }
+    if !sim.verdict_report().ok() {
+        bad.push("a batch verdict contradicts the truth".to_string());
+    }
+    bad
+}
+
+/// Six two-architecture jobs for fault injection (`--inject`).
+fn faults() -> Scenario {
+    let mut w = Workload {
+        truth: Truth::new(30.0),
+        ..Default::default()
+    };
+    let cmds = names("f", 10);
+    known(&mut w, &cmds, 120.0);
+    for i in 1..=6 {
+        w.jobs.push(job(
+            &format!("job-{i}"),
+            i * 30,
+            JobKind::LaneRun,
+            &Arch::ALL,
+            &cmds,
+        ));
+    }
+    Scenario {
+        name: "faults",
+        about:
+            "6 jobs on both architectures; inject faults and no verdict may contradict the truth",
+        fleet: FleetModel::default(),
+        workload: w,
+        config: SimConfig::default(),
+        check: |sim| {
+            let v = sim.verdict_report();
+            let mut bad = Vec::new();
+            if !v.ok() {
+                bad.push(format!(
+                    "false PASS {:?}, false FAIL {:?}",
+                    v.false_pass, v.false_fail
+                ));
+            }
+            if v.unfinished > 0 {
+                bad.push(format!("{} job(s) never got a verdict", v.unfinished));
+            }
+            bad
+        },
+    }
+}
+
+/// Jobs keep arriving while the Mac stalls, the desktop has an outage, the
+/// laptop is away for a device job and a perf job holds pi1 quiet.
+fn availability() -> Scenario {
+    let mut w = Workload {
+        truth: Truth::new(30.0),
+        ..Default::default()
+    };
+    let cmds = names("a", 8);
+    known(&mut w, &cmds, 150.0);
+    for i in 0..12 {
+        w.jobs.push(job(
+            &format!("job-{:02}", i + 1),
+            i * 600,
+            JobKind::LaneRun,
+            &Arch::ALL,
+            &cmds,
+        ));
+    }
+    let ev = |machine: &str, kind, start_s, duration_s| AvailEvent {
+        machine: machine.to_string(),
+        kind,
+        start_s,
+        duration_s,
+    };
+    w.availability = vec![
+        ev("mac", AvailKind::Stall, 900, 1800),
+        ev("desktop", AvailKind::Outage, 2400, 900),
+        ev("laptop", AvailKind::Away, 1200, 2400),
+        ev("pi1", AvailKind::Quiet, 300, 3600),
+    ];
+    Scenario {
+        name: "availability",
+        about: "a Mac stall, a desktop outage, the laptop away and a quiet lease on pi1",
+        fleet: FleetModel::default(),
+        workload: w,
+        config: SimConfig::default(),
+        check: |sim| {
+            let v = sim.verdict_report();
+            let mut bad = Vec::new();
+            if !v.ok() {
+                bad.push(format!(
+                    "false PASS {:?}, false FAIL {:?}",
+                    v.false_pass, v.false_fail
+                ));
+            }
+            if v.pass != v.jobs {
+                bad.push(format!(
+                    "{} of {} jobs passed; every job should survive the events",
+                    v.pass, v.jobs
+                ));
+            }
+            bad
+        },
+    }
+}
