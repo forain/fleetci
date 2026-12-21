@@ -182,7 +182,10 @@ async fn human_tables_against_the_real_server() {
     let mut lines = out.lines();
     assert_eq!(
         lines.next().unwrap(),
-        "fleet: 1/2 machines online, 1 task running, server 0.1.0 (proto 1)"
+        format!(
+            "fleet: 1/2 machines online, 1 task running, server {} (proto 1)",
+            env!("CARGO_PKG_VERSION")
+        )
     );
     assert_eq!(lines.next().unwrap(), "alerts:");
     assert_eq!(lines.next().unwrap(), "  ! mac: lowdisk: 10 GB free");

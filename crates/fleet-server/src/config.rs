@@ -34,6 +34,12 @@ pub struct ServerConfig {
     /// mTLS WebSocket listener for workers. Same rule as `api_bind`.
     #[serde(default = "default_worker_bind")]
     pub worker_bind: SocketAddr,
+    /// More addresses for the worker listener, one per LAN interface the
+    /// workers arrive on. Unlike `worker_bind`, an address that cannot be
+    /// bound yet (an interface that is still down) is retried, not fatal.
+    /// Never an unspecified address: the listener is for the LAN only.
+    #[serde(default)]
+    pub worker_bind_extra: Vec<SocketAddr>,
     /// SQLite database file.
     pub db_path: PathBuf,
     /// Certificates of the worker listener. Optional only with
@@ -337,6 +343,7 @@ impl ServerConfig {
         Self {
             api_bind: default_api_bind(),
             worker_bind: default_worker_bind(),
+            worker_bind_extra: Vec::new(),
             db_path: db_path.into(),
             tls: None,
             tokens: Vec::new(),

@@ -48,7 +48,28 @@ impl Running {
 pub async fn start(core: Arc<Core>, security: WorkerSecurity) -> Result<Running> {
     let api_bind = core.config().api_bind;
     let worker_bind = core.config().worker_bind;
-    let (worker_addr, worker_task) = serve_workers(core.clone(), worker_bind, security).await?;
+    let (worker_addr, worker_task) =
+        serve_workers(core.clone(), worker_bind, security.clone()).await?;
+    let mut extra_tasks = Vec::new();
+    for bind in core.config().worker_bind_extra.clone() {
+        if bind.ip().is_unspecified() {
+            anyhow::bail!("worker_bind_extra must name an interface address, not {bind}");
+        }
+        let (core, security) = (core.clone(), security.clone());
+        extra_tasks.push(tokio::spawn(async move {
+            // The interface may come up after the server: keep trying.
+            loop {
+                match serve_workers(core.clone(), bind, security.clone()).await {
+                    Ok((addr, task)) => {
+                        tracing::info!(%addr, "extra worker listener is up");
+                        let _ = task.await;
+                    }
+                    Err(e) => tracing::warn!("extra worker listener on {bind}: {e:#}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        }));
+    }
 
     let listener = TcpListener::bind(api_bind)
         .await
@@ -77,6 +98,10 @@ pub async fn start(core: Arc<Core>, security: WorkerSecurity) -> Result<Running>
         core,
         api_addr,
         worker_addr,
-        tasks: vec![worker_task, api_task, tick_task],
+        tasks: {
+            let mut t = vec![worker_task, api_task, tick_task];
+            t.extend(extra_tasks);
+            t
+        },
     })
 }
