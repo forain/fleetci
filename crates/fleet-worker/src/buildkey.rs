@@ -174,6 +174,10 @@ pub fn input_of(path: &str, never_top: &[String]) -> Option<String> {
     }
 }
 
+/// File in a sibling directory that is not a checkout: its text is the
+/// digest the directory stands for (what a checkout in that state gives).
+pub const SIBLING_MARKER: &str = ".fleet-sibling";
+
 /// The names of the sibling checkouts the build of `sha` reads.
 fn used_siblings(req: &KeyRequest<'_>) -> Result<BTreeSet<String>, KeyError> {
     let mut names: BTreeSet<String> = req.sibling_floor.iter().cloned().collect();
@@ -303,8 +307,17 @@ pub fn compute(req: &KeyRequest<'_>) -> Result<(BuildKey, Vec<KeyInput>), KeyErr
         .map_err(|err| e(format!("siblings directory: {}", err.kind())))?;
     for name in used_siblings(req)? {
         let dir = req.siblings_dir.join(&name);
-        // Not a checkout on this host: the build cannot read it either.
         if !dir.join(".git").exists() {
+            // A host may hold a sibling as a staged copy (a prebuilt tree,
+            // an export) instead of a checkout. The copy says which state
+            // of the sibling it stands for; it moves the key like a HEAD.
+            if let Ok(text) = std::fs::read_to_string(dir.join(SIBLING_MARKER)) {
+                let digest = text.trim();
+                if !digest.is_empty() {
+                    inputs.insert(format!("sibling:{name}"), digest.to_string());
+                }
+            }
+            // Otherwise it is no checkout here: the build cannot read it either.
             continue;
         }
         let head =

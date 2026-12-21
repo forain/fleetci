@@ -905,6 +905,40 @@ async fn a_build_whose_key_differs_from_the_plan_names_the_inputs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_staged_sibling_copy_stands_for_the_state_it_names() {
+    let mut h = Host::desk().await;
+    let planned = h.plan().await;
+    // The checkout becomes a plain copy that names the HEAD it was made from.
+    let brush = h.base.join("siblings/brush");
+    let head = git(&brush, &["rev-parse", "HEAD"]);
+    std::fs::remove_dir_all(brush.join(".git")).unwrap();
+    write(
+        &brush.join(fleet_worker::buildkey::SIBLING_MARKER),
+        &format!("{}\n", head.trim()),
+        false,
+    );
+    let d = h.plan().await;
+    assert_eq!(
+        d.result.key, planned.result.key,
+        "the same key as a checkout"
+    );
+    // A copy of another state moves the key; a copy that names nothing is no input.
+    write(
+        &brush.join(fleet_worker::buildkey::SIBLING_MARKER),
+        "0000\n",
+        false,
+    );
+    let d = h.plan().await;
+    assert_ne!(d.result.key, planned.result.key);
+    let diff =
+        fleet_worker::buildkey::diff_inputs(&d.result.key_inputs, &planned.result.key_inputs);
+    assert!(
+        diff.iter().any(|l| l.starts_with("sibling:brush: ")),
+        "{diff:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_builds_store_nothing() {
     let mut h = Host::desk().await;
     for (fault, rc) in [("fail", 101), ("nolist", 96), ("stalekernel", 96)] {
