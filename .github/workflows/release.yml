@@ -1,22 +1,51 @@
-# Builds the server, worker, CLI and simulator for Linux (static, musl) and
-# macOS on amd64 and arm64, and attaches them to a GitHub release.
-# Triggered by pushing a tag `v*`, or by hand for an existing tag.
+# Publishes a release when the version in Cargo.toml on main has none yet:
+# tests, then the server, worker, CLI and simulator for Linux (static, musl)
+# and macOS on amd64 and arm64. To release, raise `version` and push to main;
+# the tag `v<version>` is made here. Can also be started by hand.
 name: release
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: [Cargo.toml, .github/workflows/release.yml]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing tag to build and release"
-        required: true
 permissions:
   contents: write
+concurrency:
+  group: release
 env:
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
   BINS: fleet-server fleet-worker fleet fleet-sim
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [ -n "$v" ] || { echo "no version in Cargo.toml"; exit 1; }
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          if [ "$(gh release view "v$v" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
+            echo "v$v is published already"; echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$v will be released"; echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+  test:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --workspace --locked
   build:
+    needs: [version, test]
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -28,8 +57,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
       - name: Install zig and cargo-zigbuild
         if: matrix.zig
@@ -55,7 +82,7 @@ jobs:
           d=fleetci-$TAG-${{ matrix.name }}
           mkdir "$d"
           for b in $BINS; do cp target/${{ matrix.target }}/release/$b "$d/"; done
-          cp -r deploy "$d/deploy"
+          cp -r deploy LICENSE README.md "$d/"
           tar czf "$d.tar.gz" "$d"
           shasum -a 256 "$d.tar.gz" > "$d.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
@@ -66,16 +93,21 @@ jobs:
             fleetci-*.tar.gz.sha256
           if-no-files-found: error
   release:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
       - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
+          sha256sum -c fleetci-*.sha256
+          [ "$(ls fleetci-*.tar.gz | wc -l)" = 4 ]
+          # A draft until every file is there.
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber fleetci-*.tar.gz fleetci-*.tar.gz.sha256
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest
