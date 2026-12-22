@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! <root>/<arch>/<board or "-">/<key>/files/...   the artifact's files
+//!                                    index/...    block indexes of the large files
 //!                                    record.json  its ArtifactRecord
 //!                                    .used        touched on every use (LRU)
 //!                                    .complete    written last
@@ -22,6 +23,7 @@
 
 use crate::buildkey::sha256_file;
 use crate::guard::{FsGuard, GuardError, Manifest};
+use fleet_delta::{load_index, save_index};
 use fleet_proto::{Arch, ArtifactRecord, BuildKey};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -30,6 +32,7 @@ const COMPLETE: &str = ".complete";
 const USED: &str = ".used";
 const RECORD: &str = "record.json";
 const FILES: &str = "files";
+const INDEX: &str = "index";
 const MANIFEST: &str = ".manifest.json";
 const PINS: &str = ".pins";
 const PARTIAL: &str = ".partial";
@@ -152,6 +155,86 @@ impl Drop for Pin {
     }
 }
 
+/// Directory, pin prefix, key, size, last use.
+type Entry = (PathBuf, String, BuildKey, u64, SystemTime);
+
+fn store_index(guard: &FsGuard, file: &Path, index: &fleet_delta::Index) -> Result<(), CacheError> {
+    let file = guard.check_write(file)?;
+    save_index(&file, index).map_err(|e| CacheError::Io("write block index", e))
+}
+
+/// A cached file that may lend blocks to another one.
+#[derive(Clone, Debug)]
+pub struct BaseFile {
+    pub path: PathBuf,
+    index: PathBuf,
+    size: u64,
+    sha256: String,
+}
+
+/// Complete cache entries, pinned while a transfer reads from them.
+pub struct BaseSets {
+    guard: FsGuard,
+    sets: Vec<(PathBuf, ArtifactRecord, Pin)>,
+}
+
+impl BaseSets {
+    /// Where to look for the blocks of `path`: the same file of every set,
+    /// then the other large files of the last used set.
+    pub fn candidates(&self, path: &str) -> Vec<BaseFile> {
+        let same = self
+            .sets
+            .iter()
+            .flat_map(|s| s.1.files.iter().map(move |f| (&s.0, f)))
+            .filter(|(_, f)| f.path == path);
+        let others = self
+            .sets
+            .first()
+            .into_iter()
+            .flat_map(|s| s.1.files.iter().map(move |f| (&s.0, f)))
+            .filter(|(_, f)| f.path != path);
+        same.chain(others)
+            .filter(|(_, f)| f.size >= fleet_delta::MIN_LEN)
+            .filter_map(|(dir, f)| {
+                let rel = safe_rel(&f.path).ok()?;
+                Some(BaseFile {
+                    path: dir.join(FILES).join(rel),
+                    index: dir.join(INDEX).join(rel),
+                    size: f.size,
+                    sha256: f.sha256.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The index of a base; with `compute`, a missing one is made. A file
+    /// that is not what its record says is no base.
+    pub fn index(&self, b: &BaseFile, compute: bool) -> Option<fleet_delta::Index> {
+        if let Some(i) = load_index(&b.index, b.size, &b.sha256) {
+            return Some(i);
+        }
+        if !compute {
+            return None;
+        }
+        let i = fleet_delta::hash_file(&b.path).ok()?.index;
+        if !i.is_of(b.size, &b.sha256) {
+            return None;
+        }
+        if let Err(e) = store_index(&self.guard, &b.index, &i) {
+            tracing::warn!("block index not stored: {e}");
+        }
+        Some(i)
+    }
+
+    /// Forgets the index of a base after a mismatch: before it serves
+    /// again, the file is read and checked against its record.
+    pub fn distrust(&self, b: &BaseFile) {
+        if let Ok(p) = self.guard.check_write(&b.index) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// What an eviction pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evicted {
@@ -205,6 +288,11 @@ impl Cache {
 
     pub fn files_dir(&self, id: &ArtifactId) -> PathBuf {
         self.entry_dir(id).join(FILES)
+    }
+
+    /// Where the block indexes of the large files are.
+    pub fn index_dir(&self, id: &ArtifactId) -> PathBuf {
+        self.entry_dir(id).join(INDEX)
     }
 
     /// Where a download of `id` keeps its partial files between attempts.
@@ -307,6 +395,26 @@ impl Cache {
     /// Checks every file of a complete entry against its record: presence,
     /// size and sha256. Also checks that the record is the one of `id`.
     pub fn verify(&self, id: &ArtifactId, rec: &ArtifactRecord) -> Result<(), CacheError> {
+        self.check(None, id, rec)
+    }
+
+    /// Like [`Cache::verify`]; the same read also gives every large file
+    /// that has none its block index, for delta transfers.
+    pub fn verify_and_index(
+        &self,
+        guard: &FsGuard,
+        id: &ArtifactId,
+        rec: &ArtifactRecord,
+    ) -> Result<(), CacheError> {
+        self.check(Some(guard), id, rec)
+    }
+
+    fn check(
+        &self,
+        guard: Option<&FsGuard>,
+        id: &ArtifactId,
+        rec: &ArtifactRecord,
+    ) -> Result<(), CacheError> {
         if rec.key != id.key || rec.arch != id.arch || rec.board != id.board {
             return Err(CacheError::Mismatch(format!(
                 "the record in the cache is for {}/{}/{}, not for {id}",
@@ -323,8 +431,27 @@ impl Cache {
         let files = self.files_dir(id);
         for f in &rec.files {
             let rel = safe_rel(&f.path).map_err(CacheError::Bad)?;
-            let (sha, size) = sha256_file(&files.join(rel))
-                .map_err(|e| CacheError::Mismatch(format!("{}: {}", f.path, e.kind())))?;
+            let index_file = self.index_dir(id).join(rel);
+            let to_index = guard.filter(|_| {
+                f.size >= fleet_delta::MIN_LEN
+                    && load_index(&index_file, f.size, &f.sha256).is_none()
+            });
+            let unreadable =
+                |e: std::io::Error| CacheError::Mismatch(format!("{}: {}", f.path, e.kind()));
+            let (sha, size) = match to_index {
+                None => sha256_file(&files.join(rel)).map_err(unreadable)?,
+                Some(guard) => {
+                    let h = fleet_delta::hash_file(&files.join(rel)).map_err(unreadable)?;
+                    if h.index.is_of(f.size, &f.sha256) {
+                        // Only a help for later transfers: a full disk or
+                        // the like does not fail the check.
+                        if let Err(e) = store_index(guard, &index_file, &h.index) {
+                            tracing::warn!("block index not stored: {e}");
+                        }
+                    }
+                    (h.sha256, h.len)
+                }
+            };
             if size != f.size || sha != f.sha256 {
                 return Err(CacheError::Mismatch(format!(
                     "{}: sha256 {}.. size {size}, the record says {}.. size {}",
@@ -336,6 +463,33 @@ impl Cache {
             }
         }
         Ok(())
+    }
+
+    /// The complete image sets that can lend blocks to `id`: same arch and
+    /// board, last used first. They stay pinned as long as the result lives.
+    pub fn bases(&self, guard: &FsGuard, id: &ArtifactId) -> Result<BaseSets, CacheError> {
+        // Under the lock no eviction runs between the look and the pin.
+        let _l = self.lock(guard)?;
+        let mut sets = Vec::new();
+        for (dir, _, key, _, used) in self.entries_of(id.arch, id.board_seg(), false) {
+            let Ok(other) = ArtifactId::new(&key, id.arch, id.board.as_deref()) else {
+                continue;
+            };
+            if other == *id || !dir.join(COMPLETE).is_file() {
+                continue;
+            }
+            let rec = std::fs::read(dir.join(RECORD))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<ArtifactRecord>(&b).ok());
+            if let Some(rec) = rec {
+                sets.push((used, dir, rec, self.pin(guard, &other)?));
+            }
+        }
+        sets.sort_by_key(|s| std::cmp::Reverse(s.0));
+        Ok(BaseSets {
+            guard: guard.clone(),
+            sets: sets.into_iter().map(|(_, d, r, p)| (d, r, p)).collect(),
+        })
     }
 
     /// A fresh staging directory (with `files/` inside) for an artifact
@@ -417,42 +571,39 @@ impl Cache {
         self.save_manifest(&m)
     }
 
-    /// Total size and the complete entries, least recently used first.
-    fn entries(&self) -> Vec<(PathBuf, String, BuildKey, u64, SystemTime)> {
+    /// The entries, least recently used first.
+    fn entries(&self) -> Vec<Entry> {
         let mut out = Vec::new();
         for arch in Arch::ALL {
             let Ok(boards) = std::fs::read_dir(self.root.join(arch.as_str())) else {
                 continue;
             };
             for b in boards.flatten() {
-                let Ok(keys) = std::fs::read_dir(b.path()) else {
-                    continue;
-                };
-                for k in keys.flatten() {
-                    let dir = k.path();
-                    let key = k.file_name().to_string_lossy().into_owned();
-                    let used = std::fs::metadata(dir.join(USED))
-                        .or_else(|_| std::fs::metadata(&dir))
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
-                    let prefix = format!(
-                        "{}_{}_{}.",
-                        arch.as_str(),
-                        b.file_name().to_string_lossy(),
-                        key
-                    );
-                    out.push((
-                        dir.clone(),
-                        prefix,
-                        BuildKey::new(key),
-                        dir_size(&dir),
-                        used,
-                    ));
-                }
+                out.extend(self.entries_of(arch, &b.file_name().to_string_lossy(), true));
             }
         }
         out.sort_by_key(|e| e.4);
         out
+    }
+
+    /// The entries of one arch and board; their size only on request.
+    fn entries_of(&self, arch: Arch, board: &str, sized: bool) -> Vec<Entry> {
+        let Ok(keys) = std::fs::read_dir(self.root.join(arch.as_str()).join(board)) else {
+            return Vec::new();
+        };
+        keys.flatten()
+            .map(|k| {
+                let dir = k.path();
+                let key = k.file_name().to_string_lossy().into_owned();
+                let used = std::fs::metadata(dir.join(USED))
+                    .or_else(|_| std::fs::metadata(&dir))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let prefix = format!("{}_{board}_{key}.", arch.as_str());
+                let size = if sized { dir_size(&dir) } else { 0 };
+                (dir, prefix, BuildKey::new(key), size, used)
+            })
+            .collect()
     }
 
     /// Bytes the cache holds, downloads in progress included.
@@ -500,7 +651,7 @@ impl Cache {
         let target = target.unwrap_or(self.limit_bytes);
         let live = self.live_pins();
         // Downloads nobody works on go before complete artifacts.
-        let mut victims: Vec<(PathBuf, String, BuildKey, u64, SystemTime)> = Vec::new();
+        let mut victims: Vec<Entry> = Vec::new();
         for arch in Arch::ALL {
             let base = self.root.join(PARTIAL).join(arch.as_str());
             let Ok(boards) = std::fs::read_dir(&base) else {
@@ -704,6 +855,58 @@ mod tests {
         cache.evict(&guard, &[key('b')], Some(0)).unwrap();
         assert!(cache.lookup(&ids[0]).is_none());
         assert!(cache.lookup(&ids[1]).is_some());
+    }
+
+    #[test]
+    fn bases_are_of_the_same_kind_pinned_and_indexed() {
+        let (_t, guard, cache) = setup();
+        let id = |c, board| ArtifactId::new(&key(c), Arch::Aarch64, board).unwrap();
+        let data = vec![7u8; 2 << 20];
+        for (i, d) in [id('a', None), id('b', None), id('c', Some("rpi5"))]
+            .iter()
+            .enumerate()
+        {
+            put(&cache, &guard, d, &data);
+            let when = SystemTime::now() - std::time::Duration::from_secs(1000 - 100 * i as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(cache.entry_dir(d).join(USED))
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let sets = cache.bases(&guard, &id('d', None)).unwrap();
+        let c = sets.candidates("disk.img");
+        let files = |c: char| cache.files_dir(&id(c, None)).join("disk.img");
+        assert_eq!(
+            c.iter().map(|b| b.path.clone()).collect::<Vec<_>>(),
+            [files('b'), files('a')],
+            "last used first, no other board"
+        );
+        // Another file of the last used set may hold the blocks as well.
+        assert_eq!(sets.candidates("other.img").len(), 1);
+        // While they are bases they stay.
+        cache.evict(&guard, &[], Some(0)).unwrap();
+        assert!(files('a').exists() && files('b').exists());
+        assert!(!cache.files_dir(&id('c', Some("rpi5"))).exists());
+
+        // The index is made once and kept; not for a damaged file.
+        assert!(sets.index(&c[0], false).is_none());
+        assert!(sets.index(&c[0], true).is_some());
+        assert!(sets.index(&c[0], false).is_some());
+        sets.distrust(&c[0]);
+        assert!(sets.index(&c[0], false).is_none());
+        std::fs::write(files('b'), vec![8u8; 2 << 20]).unwrap();
+        assert!(sets.index(&c[0], true).is_none());
+        // A verification leaves one behind.
+        let a = id('a', None);
+        cache
+            .verify_and_index(&guard, &a, &cache.lookup(&a).unwrap())
+            .unwrap();
+        assert!(sets.index(&c[1], false).is_some());
+        drop(sets);
+        cache.evict(&guard, &[], Some(0)).unwrap();
+        assert!(!files('a').exists() && !files('b').exists());
     }
 
     #[test]

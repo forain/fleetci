@@ -7,20 +7,27 @@
 //! ```text
 //! HEAD|GET|PUT /worker/v1/artifacts/{key}/{arch}/{board or "-"}/files/{path}
 //!     GET|PUT  /worker/v1/artifacts/{key}/{arch}/{board or "-"}/record
+//!     GET      .../{board or "-"}/index/{path}    block index of a stored file
+//!     POST     .../{board or "-"}/blocks/{path}   the bytes of named blocks
+//!     POST     .../{board or "-"}/offer/{path}    index of a file to upload;
+//!                                                 the answer names what lacks
+//!     PUT      .../{board or "-"}/delta/{path}    those blocks
 //! ```
 //!
 //! `HEAD` answers the stored length of a file, `PUT` with `Content-Range`
 //! appends from that length and `GET` with `Range` reads from an offset,
 //! so both directions resume a half-transferred file. The record is put
-//! once every file is up.
+//! once every file is up. The last four serve transfers of only the blocks
+//! the other side lacks ([`crate::delta`]); a server without them answers
+//! 404 and gets and sends whole files.
 //!
 //! The client sits behind [`ArtifactStore`]; [`MemoryStore`] is the store
 //! of the tests. [`upload`] and [`download`] are the two transfers. A
 //! download verifies the sha256 of every file against the record.
 
-use crate::buildkey::sha256_file;
-use crate::cache::{safe_rel, ArtifactId};
-use fleet_proto::ArtifactRecord;
+use crate::cache::{safe_rel, ArtifactId, BaseSets};
+use fleet_delta::{Offer, Range, Stats};
+use fleet_proto::{ArtifactFile, ArtifactRecord};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -73,6 +80,42 @@ pub trait ArtifactStore: Send + Sync {
     ) -> Result<u64, StoreError>;
     fn put_record(&self, id: &ArtifactId, rec: &ArtifactRecord) -> Result<(), StoreError>;
     fn get_record(&self, id: &ArtifactId) -> Result<Option<ArtifactRecord>, StoreError>;
+
+    /// The encoded block index of a stored file.
+    fn get_index(&self, _id: &ArtifactId, _path: &str) -> Result<Vec<u8>, StoreError> {
+        Err(no_delta())
+    }
+    /// Writes the bytes of `ranges` of a file of `size` bytes into `out`,
+    /// one after the other. At most one request's worth of ranges.
+    fn get_blocks(
+        &self,
+        _id: &ArtifactId,
+        _path: &str,
+        _ranges: &[Range],
+        _size: u64,
+        _out: &mut dyn Write,
+    ) -> Result<u64, StoreError> {
+        Err(no_delta())
+    }
+    /// Offers a file by its encoded index; the store says what it lacks.
+    fn offer(&self, _id: &ArtifactId, _path: &str, _index: &[u8]) -> Result<Offer, StoreError> {
+        Err(no_delta())
+    }
+    /// Sends the framed blocks of an offered file, `len` bytes in all. The
+    /// store builds the file and checks its sha256.
+    fn put_delta(
+        &self,
+        _id: &ArtifactId,
+        _path: &str,
+        _body: &mut dyn Read,
+        _len: u64,
+    ) -> Result<Stats, StoreError> {
+        Err(no_delta())
+    }
+}
+
+fn no_delta() -> StoreError {
+    StoreError::Status(404, "no such endpoint".into())
 }
 
 /// An in-memory store with fault injection, for tests.
@@ -231,56 +274,130 @@ pub fn upload(
     rec: &ArtifactRecord,
     log: &mut dyn FnMut(String),
 ) -> Result<(), StoreError> {
-    use std::io::Seek;
-    for f in &rec.files {
-        let rel = safe_rel(&f.path).map_err(StoreError::Bad)?;
-        let local = files_dir.join(rel);
-        let mut tries = 0;
-        loop {
+    upload_with(store, id, files_dir, None, rec, log)
+}
+
+/// [`upload`] with the directory of the files' block indexes, which are
+/// computed where they are missing.
+pub fn upload_with(
+    store: &dyn ArtifactStore,
+    id: &ArtifactId,
+    files_dir: &Path,
+    index_dir: Option<&Path>,
+    rec: &ArtifactRecord,
+    log: &mut dyn FnMut(String),
+) -> Result<(), StoreError> {
+    let mut delta = true;
+    loop {
+        // Whether the store holds bytes this call has not sent whole.
+        let mut mixed = false;
+        for f in &rec.files {
+            let rel = safe_rel(&f.path).map_err(StoreError::Bad)?;
+            let local = files_dir.join(rel);
             let have = store.stored_len(id, &f.path)?.unwrap_or(0);
-            if have == f.size {
-                break;
+            mixed |= have > 0;
+            if delta && have < f.size {
+                let index = index_dir.map(|d| d.join(rel));
+                mixed |= crate::delta::push(store, id, f, &local, index.as_deref(), log)?;
             }
-            if have > f.size {
-                return Err(StoreError::Bad(format!(
-                    "{}: the store holds {have} bytes, the file has {}",
-                    f.path, f.size
-                )));
+            upload_whole(store, id, f, &local, log)?;
+        }
+        match store.put_record(id, rec) {
+            // The store has thrown a badly assembled file away.
+            Err(StoreError::Status(422, e)) if delta && mixed => {
+                log(format!("upload: {e}; sending what lacks whole"));
+                delta = false;
             }
-            if have > 0 {
-                log(format!(
-                    "upload {}: resuming at byte {have} of {}",
-                    f.path, f.size
-                ));
-            }
-            let mut file = std::fs::File::open(&local)
-                .map_err(|e| StoreError::Local(format!("{}: {}", f.path, e.kind())))?;
-            file.seek(std::io::SeekFrom::Start(have))
-                .map_err(|e| StoreError::Local(format!("{}: {}", f.path, e.kind())))?;
-            let mut body = file.take(f.size - have);
-            match store.put_range(id, &f.path, have, f.size, &mut body) {
-                Ok(()) => {}
-                Err(StoreError::Transport(e)) if tries + 1 < TRIES => {
-                    tries += 1;
-                    log(format!("upload {}: {e}; trying again", f.path));
-                }
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e),
+            Ok(()) => break,
         }
     }
-    store.put_record(id, rec)?;
     log(format!("uploaded {} file(s) of {id}", rec.files.len()));
     Ok(())
 }
 
-/// Downloads the artifact `id` into `dest/files`, resuming partial files
-/// left there by an earlier attempt, and verifies every sha256. Returns
-/// the record. A file that does not match is deleted, so the next attempt
-/// starts it again.
+/// Appends to the stored file until it is complete.
+fn upload_whole(
+    store: &dyn ArtifactStore,
+    id: &ArtifactId,
+    f: &ArtifactFile,
+    local: &Path,
+    log: &mut dyn FnMut(String),
+) -> Result<(), StoreError> {
+    use std::io::Seek;
+    let started = std::time::Instant::now();
+    let mut first = None;
+    let mut tries = 0;
+    loop {
+        let have = store.stored_len(id, &f.path)?.unwrap_or(0);
+        let first = *first.get_or_insert(have);
+        if have == f.size {
+            if first < have {
+                let sent = Stats {
+                    received: have - first,
+                    ..Stats::default()
+                };
+                log(format!(
+                    "upload {}: {}",
+                    f.path,
+                    fleet_delta::summary(
+                        f.size,
+                        crate::delta::disk_used(local),
+                        &sent,
+                        started.elapsed()
+                    )
+                ));
+            }
+            return Ok(());
+        }
+        if have > f.size {
+            return Err(StoreError::Bad(format!(
+                "{}: the store holds {have} bytes, the file has {}",
+                f.path, f.size
+            )));
+        }
+        if have > 0 {
+            log(format!(
+                "upload {}: resuming at byte {have} of {}",
+                f.path, f.size
+            ));
+        }
+        let mut file = std::fs::File::open(local)
+            .map_err(|e| StoreError::Local(format!("{}: {}", f.path, e.kind())))?;
+        file.seek(std::io::SeekFrom::Start(have))
+            .map_err(|e| StoreError::Local(format!("{}: {}", f.path, e.kind())))?;
+        let mut body = file.take(f.size - have);
+        match store.put_range(id, &f.path, have, f.size, &mut body) {
+            Ok(()) => {}
+            Err(StoreError::Transport(e)) if tries + 1 < TRIES => {
+                tries += 1;
+                log(format!("upload {}: {e}; trying again", f.path));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// [`download_with`] without any base: whole files.
 pub fn download(
     store: &dyn ArtifactStore,
     id: &ArtifactId,
     dest: &Path,
+    log: &mut dyn FnMut(String),
+) -> Result<ArtifactRecord, StoreError> {
+    download_with(store, id, dest, None, log)
+}
+
+/// Downloads the artifact `id` into `dest/files`, resuming partial files
+/// left there by an earlier attempt, and verifies every sha256. Blocks that
+/// `bases` hold are taken from there. The block indexes of large files go
+/// to `dest/index`. Returns the record. A file that does not match is
+/// deleted, so the next attempt starts it again.
+pub fn download_with(
+    store: &dyn ArtifactStore,
+    id: &ArtifactId,
+    dest: &Path,
+    bases: Option<&BaseSets>,
     log: &mut dyn FnMut(String),
 ) -> Result<ArtifactRecord, StoreError> {
     let rec = store
@@ -300,69 +417,124 @@ pub fn download(
     for f in &rec.files {
         let rel = safe_rel(&f.path).map_err(StoreError::Bad)?;
         let local = dest.join("files").join(rel);
+        let index_file = dest.join("index").join(rel);
         if let Some(p) = local.parent() {
             std::fs::create_dir_all(p).map_err(|e| local_err(&f.path, e))?;
         }
-        let mut tries = 0;
+        let started = std::time::Instant::now();
+        let mut stats = Stats::default();
+        let mut bases = bases;
         loop {
-            let have = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
-            if have > f.size {
-                std::fs::remove_file(&local).map_err(|e| local_err(&f.path, e))?;
-                continue;
+            // Bytes this call has not received itself may be the reason of
+            // a mismatch; then the file is fetched once more, whole.
+            let leftover = std::fs::metadata(&local).is_ok_and(|m| m.len() > 0);
+            let mut used = Vec::new();
+            if let Some(b) = bases {
+                crate::delta::fetch(
+                    store,
+                    id,
+                    f,
+                    &local,
+                    &index_file,
+                    b,
+                    &mut used,
+                    &mut stats,
+                    log,
+                )?;
             }
-            if have == f.size {
+            stats.received += download_whole(store, id, f, &local, log)?;
+            let h = fleet_delta::hash_file(&local).map_err(|e| local_err(&f.path, e))?;
+            if h.index.is_of(f.size, &f.sha256) {
+                fleet_delta::save_index(&index_file, &h.index)
+                    .map_err(|e| local_err(&f.path, e))?;
+                log(format!(
+                    "fetch {}: {}",
+                    f.path,
+                    fleet_delta::summary(f.size, h.index.used_bytes(), &stats, started.elapsed())
+                ));
                 break;
             }
-            if have > 0 {
-                log(format!(
-                    "fetch {}: resuming at byte {have} of {}",
-                    f.path, f.size
-                ));
-            }
-            // Images are mostly holes: zeros are not written.
-            let mut out = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&local)
-                .and_then(crate::sparse::SparseWriter::append)
-                .map_err(|e| local_err(&f.path, e))?;
-            let got = store.get_range(id, &f.path, have, &mut out);
-            let now = out.len();
-            out.finish().map_err(|e| local_err(&f.path, e))?;
-            drop(out);
-            match got {
-                Ok(_) => {
-                    if now < f.size {
-                        tries += 1;
-                        if tries >= TRIES {
-                            return Err(StoreError::Transport(format!(
-                                "{}: only {now} of {} bytes arrived",
-                                f.path, f.size
-                            )));
-                        }
-                    }
-                }
-                Err(StoreError::Transport(e)) if tries + 1 < TRIES => {
-                    tries += 1;
-                    log(format!("fetch {}: {e}; trying again", f.path));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let (sha, _) = sha256_file(&local).map_err(|e| local_err(&f.path, e))?;
-        if sha != f.sha256 {
             let _ = std::fs::remove_file(&local);
-            return Err(StoreError::Mismatch(format!(
+            let what = format!(
                 "{}: downloaded sha256 {}.., the record says {}..",
                 f.path,
-                &sha[..12],
+                &h.sha256[..12],
                 f.sha256.chars().take(12).collect::<String>()
-            )));
+            );
+            if !leftover && used.is_empty() {
+                return Err(StoreError::Mismatch(what));
+            }
+            log(format!("fetch {what}; fetching it whole"));
+            if let Some(b) = bases.take() {
+                used.iter().for_each(|u| b.distrust(u));
+            }
         }
     }
     log(format!("fetched {} file(s) of {id}", rec.files.len()));
     Ok(rec)
+}
+
+/// Appends to `local` until it is complete. Returns the bytes received.
+fn download_whole(
+    store: &dyn ArtifactStore,
+    id: &ArtifactId,
+    f: &ArtifactFile,
+    local: &Path,
+    log: &mut dyn FnMut(String),
+) -> Result<u64, StoreError> {
+    let local_err = |p: &str, e: std::io::Error| StoreError::Local(format!("{p}: {e}"));
+    let mut tries = 0;
+    let mut received = 0;
+    loop {
+        let have = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        if have > f.size {
+            std::fs::remove_file(local).map_err(|e| local_err(&f.path, e))?;
+            continue;
+        }
+        if have == f.size && local.exists() {
+            return Ok(received);
+        }
+        if have > 0 {
+            log(format!(
+                "fetch {}: resuming at byte {have} of {}",
+                f.path, f.size
+            ));
+        }
+        // Images are mostly holes: zeros are not written.
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(local)
+            .and_then(crate::sparse::SparseWriter::append)
+            .map_err(|e| local_err(&f.path, e))?;
+        if f.size == 0 {
+            return Ok(0);
+        }
+        let got = store.get_range(id, &f.path, have, &mut out);
+        let now = out.len();
+        out.finish().map_err(|e| local_err(&f.path, e))?;
+        drop(out);
+        received += now - have;
+        match got {
+            Ok(_) => {
+                if now < f.size {
+                    tries += 1;
+                    if tries >= TRIES {
+                        return Err(StoreError::Transport(format!(
+                            "{}: only {now} of {} bytes arrived",
+                            f.path, f.size
+                        )));
+                    }
+                }
+            }
+            Err(StoreError::Transport(e)) if tries + 1 < TRIES => {
+                tries += 1;
+                log(format!("fetch {}: {e}; trying again", f.path));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Where the HTTP store lives and how to reach it.
@@ -502,12 +674,16 @@ impl HttpStore {
     }
 
     fn file_path(id: &ArtifactId, path: &str) -> Result<String, StoreError> {
+        Self::path_under(id, "files", path)
+    }
+
+    fn path_under(id: &ArtifactId, what: &str, path: &str) -> Result<String, StoreError> {
         let rel = safe_rel(path).map_err(StoreError::Bad)?;
         let segs: Vec<String> = rel
             .components()
             .map(|c| pct(&c.as_os_str().to_string_lossy()))
             .collect();
-        Ok(format!("{}/files/{}", Self::base_path(id), segs.join("/")))
+        Ok(format!("{}/{what}/{}", Self::base_path(id), segs.join("/")))
     }
 
     fn base_path(id: &ArtifactId) -> String {
@@ -526,6 +702,20 @@ impl HttpStore {
         headers: &[(&str, String)],
         body: Option<(&mut dyn Read, u64)>,
     ) -> Result<Response, StoreError> {
+        self.request_with(method, path, headers, body, false)
+    }
+
+    /// With `expect`, the body is sent only after the server has asked for
+    /// it. A server that refuses at once would otherwise close the
+    /// connection under a long body, and its answer would be lost.
+    fn request_with(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Option<(&mut dyn Read, u64)>,
+        expect: bool,
+    ) -> Result<Response, StoreError> {
         let t = |e: std::io::Error| StoreError::Transport(format!("{method}: {}", e.kind()));
         let mut conn = self.connect()?;
         let mut head = format!(
@@ -538,55 +728,37 @@ impl HttpStore {
         if let Some((_, len)) = &body {
             head.push_str(&format!("Content-Length: {len}\r\n"));
         }
+        if expect {
+            head.push_str("Expect: 100-continue\r\n");
+        }
         head.push_str("\r\n");
         conn.write_all(head.as_bytes()).map_err(t)?;
-        if let Some((r, len)) = body {
-            let sent = std::io::copy(&mut r.take(len), &mut conn).map_err(t)?;
-            if sent != len {
-                return Err(StoreError::Local(format!(
-                    "body ended after {sent} of {len} bytes"
-                )));
-            }
-        }
         conn.flush().map_err(t)?;
         let mut conn = std::io::BufReader::new(conn);
-        let mut line = String::new();
-        let read_line = |conn: &mut std::io::BufReader<Box<dyn Conn>>, line: &mut String| {
-            use std::io::BufRead;
-            line.clear();
-            conn.read_line(line).map_err(t).and_then(|n| {
-                if n == 0 {
-                    Err(StoreError::Transport(
-                        "connection closed before the response".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            })
-        };
-        read_line(&mut conn, &mut line)?;
-        let status: u16 = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| StoreError::Transport("malformed status line".into()))?;
-        let mut content_length = None;
-        let mut chunked = false;
-        loop {
-            read_line(&mut conn, &mut line)?;
-            let l = line.trim_end();
-            if l.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = l.split_once(':') {
-                let v = v.trim();
-                if k.eq_ignore_ascii_case("content-length") {
-                    content_length = v.parse().ok();
-                } else if k.eq_ignore_ascii_case("transfer-encoding") {
-                    chunked = v.to_ascii_lowercase().contains("chunked");
-                }
+        let mut early = None;
+        if expect {
+            let h = read_head(&mut conn, method)?;
+            if h.0 != 100 {
+                early = Some(h);
             }
         }
+        let (status, content_length, chunked) = match early {
+            // Refused before the body was sent.
+            Some(h) => h,
+            None => {
+                if let Some((r, len)) = body {
+                    let conn = conn.get_mut();
+                    let sent = std::io::copy(&mut r.take(len), conn).map_err(t)?;
+                    if sent != len {
+                        return Err(StoreError::Local(format!(
+                            "body ended after {sent} of {len} bytes"
+                        )));
+                    }
+                    conn.flush().map_err(t)?;
+                }
+                read_head(&mut conn, method)?
+            }
+        };
         Ok(Response {
             status,
             content_length,
@@ -594,6 +766,49 @@ impl HttpStore {
             conn,
         })
     }
+}
+
+/// Reads a status line and the headers: status, `Content-Length`, chunked.
+fn read_head(
+    conn: &mut std::io::BufReader<Box<dyn Conn>>,
+    method: &str,
+) -> Result<(u16, Option<u64>, bool), StoreError> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    let mut read_line = |line: &mut String| {
+        line.clear();
+        match conn.read_line(line) {
+            Ok(0) => Err(StoreError::Transport(
+                "connection closed before the response".into(),
+            )),
+            Ok(_) => Ok(()),
+            Err(e) => Err(StoreError::Transport(format!("{method}: {}", e.kind()))),
+        }
+    };
+    read_line(&mut line)?;
+    let status: u16 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| StoreError::Transport("malformed status line".into()))?;
+    let mut content_length = None;
+    let mut chunked = false;
+    loop {
+        read_line(&mut line)?;
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse().ok();
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = v.to_ascii_lowercase().contains("chunked");
+            }
+        }
+    }
+    Ok((status, content_length, chunked))
 }
 
 impl HttpStore {
@@ -672,6 +887,26 @@ impl Response {
             copy(&mut self.conn, self.content_length, &mut n)?;
         }
         Ok(n)
+    }
+
+    /// The whole body, if it has at most `limit` bytes.
+    fn bytes(self, limit: u64) -> Result<Vec<u8>, StoreError> {
+        struct Capped(Vec<u8>, u64);
+        impl Write for Capped {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                if (self.0.len() + b.len()) as u64 > self.1 {
+                    return Err(std::io::Error::other("the answer is too long"));
+                }
+                self.0.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut v = Capped(Vec::new(), limit);
+        self.body_to(&mut v)?;
+        Ok(v.0)
     }
 
     fn text(self) -> String {
@@ -761,6 +996,95 @@ impl ArtifactStore for HttpStore {
             200..=299 => Ok(()),
             s => Err(StoreError::Status(s, r.text())),
         }
+    }
+
+    fn get_index(&self, id: &ArtifactId, path: &str) -> Result<Vec<u8>, StoreError> {
+        let url = Self::path_under(id, "index", path)?;
+        patiently(self.wait, || {
+            let r = self.request("GET", &url, &[], None)?;
+            match r.status {
+                200 => r.bytes(fleet_delta::MAX_INDEX_BYTES),
+                s => Err(StoreError::Status(s, r.text())),
+            }
+        })
+    }
+
+    fn get_blocks(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        ranges: &[Range],
+        size: u64,
+        out: &mut dyn Write,
+    ) -> Result<u64, StoreError> {
+        let body = fleet_delta::encode_ranges(ranges);
+        let len = body.len() as u64;
+        let r = self.request(
+            "POST",
+            &Self::path_under(id, "blocks", path)?,
+            &[("Content-Type", "application/octet-stream".to_string())],
+            Some((&mut &body[..], len)),
+        )?;
+        match r.status {
+            200 if r.content_length == Some(fleet_delta::total_bytes(ranges, size)) => {
+                r.body_to(out)
+            }
+            200 => Err(StoreError::Bad(
+                "the store sends another number of bytes than asked for".into(),
+            )),
+            s => Err(StoreError::Status(s, r.text())),
+        }
+    }
+
+    fn offer(&self, id: &ArtifactId, path: &str, index: &[u8]) -> Result<Offer, StoreError> {
+        let url = Self::path_under(id, "offer", path)?;
+        patiently(self.wait, || {
+            let r = self.request_with(
+                "POST",
+                &url,
+                &[("Content-Type", "application/octet-stream".to_string())],
+                Some((&mut &index[..], index.len() as u64)),
+                true,
+            )?;
+            match r.status {
+                200 => {
+                    Offer::decode(&r.bytes(fleet_delta::MAX_INDEX_BYTES)?).map_err(StoreError::Bad)
+                }
+                s => Err(StoreError::Status(s, r.text())),
+            }
+        })
+    }
+
+    fn put_delta(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        body: &mut dyn Read,
+        len: u64,
+    ) -> Result<Stats, StoreError> {
+        let r = self.request_with(
+            "PUT",
+            &Self::path_under(id, "delta", path)?,
+            &[("Content-Type", "application/octet-stream".to_string())],
+            Some((body, len)),
+            true,
+        )?;
+        if r.status != 200 {
+            return Err(StoreError::Status(r.status, r.text()));
+        }
+        #[derive(serde::Deserialize)]
+        struct Done {
+            received: u64,
+            shared: u64,
+            copied: u64,
+        }
+        let d: Done = serde_json::from_slice(&r.bytes(64 * 1024)?)
+            .map_err(|e| StoreError::Bad(format!("the store's answer does not parse: {e}")))?;
+        Ok(Stats {
+            received: d.received,
+            shared: d.shared,
+            copied: d.copied,
+        })
     }
 
     fn get_record(&self, id: &ArtifactId) -> Result<Option<ArtifactRecord>, StoreError> {

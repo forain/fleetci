@@ -132,6 +132,25 @@ pub fn copy(from: &Path, to: &Path) -> std::io::Result<u64> {
 mod tests {
     use super::*;
 
+    /// Runs its real check where FLEET_REFLINK_DIR names a directory on a
+    /// filesystem that shares extents.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_copy_on_a_reflink_filesystem_is_a_clone() {
+        let t = match std::env::var_os("FLEET_REFLINK_DIR") {
+            Some(d) => tempfile::tempdir_in(d).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
+        let (a, b) = (t.path().join("a.img"), t.path().join("b.img"));
+        std::fs::write(&a, vec![5u8; 20 << 20]).unwrap();
+        if !reflink(&File::open(&a).unwrap(), &File::create(&b).unwrap()) {
+            eprintln!("skipped: this filesystem does not share extents");
+            return;
+        }
+        assert_eq!(copy(&a, &b).unwrap(), 20 << 20);
+        assert_eq!(std::fs::read(&b).unwrap(), vec![5u8; 20 << 20]);
+    }
+
     #[test]
     fn zeros_become_holes_and_the_bytes_survive() {
         let t = tempfile::tempdir().unwrap();

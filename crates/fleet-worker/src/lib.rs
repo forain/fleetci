@@ -38,6 +38,7 @@ pub mod backoff;
 pub mod buildkey;
 pub mod cache;
 pub mod config;
+pub mod delta;
 pub mod exec;
 pub mod guard;
 pub mod health;

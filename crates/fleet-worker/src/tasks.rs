@@ -18,7 +18,7 @@
 //! [`LedgerObserver`](crate::ledger::LedgerObserver) that turns harness
 //! output into ledger rows and merges the report into the task result.
 
-use crate::buildkey::{self, sha256_file, KeyRequest};
+use crate::buildkey::{self, KeyRequest};
 use crate::cache::{ArtifactId, Cache, CacheError, Short12};
 use crate::guard::{expand_home, FsGuard};
 use crate::ledger::{self, LedgerObserver, LedgerParser, RunEnd};
@@ -1368,7 +1368,7 @@ impl Runner {
             .map_err(cache_fail)?;
         if let Some(rec) = self.cache.lookup(&id) {
             let lacks = self.missing_tree_files(&rec);
-            match self.cache.verify(&id, &rec) {
+            match self.cache.verify_and_index(&self.guard, &id, &rec) {
                 Ok(()) if !lacks.is_empty() => {
                     // Stored before these files belonged to an artifact (or
                     // by another host's list): incomplete here.
@@ -1520,11 +1520,14 @@ impl Runner {
         for rel in &rels {
             let to = staged.join("files").join(rel);
             copy_file(&tree.join(rel), &to).map_err(|e| io_fail("store artifact", e))?;
-            let (sha256, size) = sha256_file(&to).map_err(|e| io_fail("store artifact", e))?;
+            // One read for the sha256 and for the index the upload offers.
+            let h = fleet_delta::hash_file(&to).map_err(|e| io_fail("store artifact", e))?;
+            fleet_delta::save_index(&staged.join("index").join(rel), &h.index)
+                .map_err(|e| io_fail("store artifact", e))?;
             recs.push(ArtifactFile {
                 path: rel.clone(),
-                size,
-                sha256,
+                size: h.len,
+                sha256: h.sha256,
             });
         }
         let rec = ArtifactRecord {
@@ -1553,10 +1556,11 @@ impl Runner {
     fn built(&mut self, id: &ArtifactId, rec: ArtifactRecord) -> Result<i32, Fail> {
         if self.tf.spec.upload {
             let store = self.store()?;
-            store::upload(
+            store::upload_with(
                 store.as_ref(),
                 id,
                 &self.cache.files_dir(id),
+                Some(&self.cache.index_dir(id)),
                 &rec,
                 &mut |l| say(l),
             )
@@ -1596,7 +1600,7 @@ impl Runner {
             .lock_artifact(&self.guard, &id)
             .map_err(cache_fail)?;
         if let Some(rec) = self.cache.lookup(&id) {
-            if self.cache.verify(&id, &rec).is_ok() {
+            if self.cache.verify_and_index(&self.guard, &id, &rec).is_ok() {
                 say(format!("fetch: {id} is already here"));
                 self.report.artifact = Some(rec);
                 return Ok(0);
@@ -1607,7 +1611,9 @@ impl Runner {
         let partial = self.cache.partial(&self.guard, &id).map_err(cache_fail)?;
         let rec = {
             let store = self.store()?;
-            store::download(store.as_ref(), &id, &partial, &mut |l| say(l))
+            // Pinned until the download is done.
+            let bases = self.cache.bases(&self.guard, &id).map_err(cache_fail)?;
+            store::download_with(store.as_ref(), &id, &partial, Some(&bases), &mut |l| say(l))
                 .map_err(|e| store_fail("fetch", e))?
         };
         self.cache
@@ -1648,7 +1654,9 @@ impl Runner {
             .cache
             .lookup(&id)
             .ok_or_else(|| other(format!("no artifact {id} on this host")))?;
-        self.cache.verify(&id, &rec).map_err(cache_fail)?;
+        self.cache
+            .verify_and_index(&self.guard, &id, &rec)
+            .map_err(cache_fail)?;
         let (_, _, strict, _) = self.board_cfg()?;
         let names: Vec<String> = strict.iter().map(|p| subst(p, self.arch()).0).collect();
         let files: Vec<ArtifactFile> = rec
@@ -1782,7 +1790,9 @@ impl Runner {
             ));
         }
         // Every image file, before anything boots.
-        self.cache.verify(&id, &rec).map_err(cache_fail)?;
+        self.cache
+            .verify_and_index(&self.guard, &id, &rec)
+            .map_err(cache_fail)?;
         // A command that builds a variant of the tree reads the built tree:
         // without those files it would fail as if the commit were broken.
         if self.tf.spec.commands.iter().any(|c| c.needs_cargo) {
@@ -2105,6 +2115,36 @@ impl ArtifactStore for Borrowed<'_> {
     fn get_record(&self, id: &ArtifactId) -> Result<Option<ArtifactRecord>, StoreError> {
         self.0.get_record(id)
     }
+    fn get_index(&self, id: &ArtifactId, path: &str) -> Result<Vec<u8>, StoreError> {
+        self.0.get_index(id, path)
+    }
+    fn get_blocks(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        ranges: &[fleet_delta::Range],
+        size: u64,
+        out: &mut dyn Write,
+    ) -> Result<u64, StoreError> {
+        self.0.get_blocks(id, path, ranges, size, out)
+    }
+    fn offer(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        index: &[u8],
+    ) -> Result<fleet_delta::Offer, StoreError> {
+        self.0.offer(id, path, index)
+    }
+    fn put_delta(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        body: &mut dyn std::io::Read,
+        len: u64,
+    ) -> Result<fleet_delta::Stats, StoreError> {
+        self.0.put_delta(id, path, body, len)
+    }
 }
 
 /// A manifest upload sends files only: the image set's record on the
@@ -2138,6 +2178,36 @@ impl ArtifactStore for SkipRecord<'_> {
     }
     fn get_record(&self, id: &ArtifactId) -> Result<Option<ArtifactRecord>, StoreError> {
         self.0.get_record(id)
+    }
+    fn get_index(&self, id: &ArtifactId, path: &str) -> Result<Vec<u8>, StoreError> {
+        self.0.get_index(id, path)
+    }
+    fn get_blocks(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        ranges: &[fleet_delta::Range],
+        size: u64,
+        out: &mut dyn Write,
+    ) -> Result<u64, StoreError> {
+        self.0.get_blocks(id, path, ranges, size, out)
+    }
+    fn offer(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        index: &[u8],
+    ) -> Result<fleet_delta::Offer, StoreError> {
+        self.0.offer(id, path, index)
+    }
+    fn put_delta(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        body: &mut dyn std::io::Read,
+        len: u64,
+    ) -> Result<fleet_delta::Stats, StoreError> {
+        self.0.put_delta(id, path, body, len)
     }
 }
 
