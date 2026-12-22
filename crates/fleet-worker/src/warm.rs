@@ -93,12 +93,17 @@ fn quiet(cmd: &mut Command) -> Result<(), String> {
 
 /// Copies a tree without copying its data, or fails.
 fn clone_tree(from: &Path, to: &Path) -> Result<(), String> {
-    let mut c = Command::new("cp");
-    if cfg!(target_os = "macos") {
+    // macOS: the system's own cp. A GNU cp earlier in PATH (coreutils) has no
+    // option for clonefile.
+    let mut c = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/bin/cp");
         c.args(["-c", "-R", "-p"]);
+        c
     } else {
+        let mut c = Command::new("cp");
         c.args(["-a", "--reflink=always"]);
-    }
+        c
+    };
     quiet(c.arg(from).arg(to))
 }
 
