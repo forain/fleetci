@@ -153,13 +153,22 @@ async fn a_worker_uploads_resumes_and_only_a_receiving_host_downloads() {
         .await
         .ok();
     }
-    let have = {
+    // The server may still be writing what arrived before the connection broke.
+    let stored = || {
         let mac = mac.clone();
-        blocking(move || mac.stored_len(&id(KEY), "disk.img"))
-            .await
-            .unwrap()
-            .unwrap_or(0)
+        async move {
+            blocking(move || mac.stored_len(&id(KEY), "disk.img"))
+                .await
+                .unwrap()
+                .unwrap_or(0)
+        }
     };
+    eventually("some of the broken upload is stored", || {
+        let len = stored();
+        async move { len.await > 0 }
+    })
+    .await;
+    let have = stored().await;
     assert!(
         have > 0 && have <= half,
         "the store kept what arrived: {have}"
