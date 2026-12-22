@@ -49,6 +49,13 @@ pub struct SchedConfig {
     /// Times a command may be planned without giving a final status before
     /// the ledger reports an infra error instead of asking again.
     pub max_replans: u32,
+    /// A shard that has to run alone keeps new work off its host once the
+    /// host would be empty within this many seconds. Until then the host
+    /// goes on taking work, so a long build does not idle it.
+    pub quiet_drain_max_s: f64,
+    /// ... but a job older than this many seconds waits no longer for such
+    /// a moment and keeps new work off the host at once.
+    pub quiet_patience_s: i64,
     /// Image transfer time assumed for a receiving host without its own number.
     pub default_transfer_s: f64,
     /// A running task is assumed to need at least this much longer.
@@ -207,6 +214,8 @@ impl Default for SchedConfig {
             infra_max_total: 3,
             flaky_max_reruns: 2,
             max_replans: 3,
+            quiet_drain_max_s: 900.0,
+            quiet_patience_s: 3600,
             default_transfer_s: 60.0,
             min_remaining_s: 30.0,
             backfill_max_slowdown: None,

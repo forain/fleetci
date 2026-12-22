@@ -10,9 +10,9 @@ use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::LedgerSummary;
 use fleet_proto::{
-    Arch, CommandResult, CommandStatus, InfraCause, Job, JobId, JobState, KeyInput, MachineId,
-    MachineState, PlannedCommand, ServerMsg, TaskId, TaskKind, TaskOutcome, TaskResult, TaskState,
-    Ts, Verdict, WorkerMsg,
+    Arch, CommandResult, CommandStatus, Exclusive, InfraCause, Job, JobId, JobState, KeyInput,
+    MachineId, MachineState, PlannedCommand, ServerMsg, TaskId, TaskKind, TaskOutcome, TaskResult,
+    TaskState, Ts, Verdict, WorkerMsg,
 };
 use fleet_sched::estimate::task_history_name;
 use fleet_sched::ledger::{CommandVerdict, LedgerOutcome, ShardReport};
@@ -877,14 +877,18 @@ impl Core {
         let strict = only.is_some();
         let pin = only.or(pin);
         let classes = self.shard_classes(eng, arch, pin.as_ref()).await;
-        let cut: std::result::Result<Vec<fleet_sched::Shard>, String> = if classes.is_empty() {
-            Err(format!("no registered tester host for {}", arch.as_str()))
-        } else {
-            let est = Estimator::new(&eng.history, &eng.speeds, &self.cfg.admission);
+        // Commands that run alone go first: a host that just built the
+        // images is still idle and need not drain for them.
+        let (alone, others): (Vec<_>, Vec<_>) = commands
+            .iter()
+            .cloned()
+            .partition(|c| self.cfg.tasks.runs_alone(c));
+        let est = Estimator::new(&eng.history, &eng.speeds, &self.cfg.admission);
+        let cut_one = |commands: &[PlannedCommand]| {
             if pin.is_some() {
                 // A re-run on a named host: its class only; what the class
                 // may not run falls back to the normal cut.
-                match plan_shards(&commands, &classes[0], &eng.skips, &est) {
+                match plan_shards(commands, &classes[0], &eng.skips, &est) {
                     Ok(p) if p.excluded.is_empty() => Ok(p.shards),
                     Ok(p) if strict => {
                         let names: Vec<String> = p
@@ -903,11 +907,22 @@ impl Core {
                     Err(e) => Err(e.to_string()),
                 }
             } else {
-                plan_shards_for_classes(&commands, &classes, &eng.skips, &est)
-                    .map(|cs| cs.into_iter().flat_map(|c| c.shards).collect())
+                plan_shards_for_classes(commands, &classes, &eng.skips, &est)
+                    .map(|cs| cs.into_iter().flat_map(|c| c.shards).collect::<Vec<_>>())
                     .map_err(|e| e.to_string())
             }
         };
+        let cut: std::result::Result<Vec<(bool, fleet_sched::Shard)>, String> =
+            if classes.is_empty() {
+                Err(format!("no registered tester host for {}", arch.as_str()))
+            } else {
+                [(true, alone), (false, others)]
+                    .into_iter()
+                    .filter(|(_, c)| !c.is_empty())
+                    .map(|(alone, c)| Ok(cut_one(&c)?.into_iter().map(move |s| (alone, s))))
+                    .collect::<std::result::Result<Vec<_>, String>>()
+                    .map(|v| v.into_iter().flatten().collect())
+            };
         let shards = match cut {
             Ok(s) => s,
             Err(e) if e == "pinned-host-excluded" => {
@@ -922,13 +937,16 @@ impl Core {
                     .await;
             }
         };
-        for s in shards {
+        for (alone, s) in shards {
             let Some(job) = eng.jobs.get_mut(job_id) else {
                 return Ok(());
             };
             let mut t = self.new_task(job, TaskKind::TestShard, leg_name, now);
             t.spec.commands = s.commands;
             t.spec.requirements.pin = pin.clone();
+            if alone {
+                t.spec.requirements.exclusive = Exclusive::Quiet;
+            }
             t.meta.avoid = avoid.clone();
             t.meta.rerun = rerun;
             self.add_task(eng, t).await?;
@@ -1473,13 +1491,14 @@ impl Core {
                 avoid.push(r.machine.clone());
             }
         }
-        let mut reruns: BTreeMap<MachineId, Vec<PlannedCommand>> = BTreeMap::new();
+        // By host, commands that run alone apart from the others.
+        let mut reruns: BTreeMap<(MachineId, bool), Vec<PlannedCommand>> = BTreeMap::new();
         for n in v.rerun.iter().filter(|n| !in_flight.contains(n.as_str())) {
             if let (Some(CommandVerdict::NeedsRerun { failed_on, .. }), Some(c)) =
                 (v.commands.get(n), by_name.get(n.as_str()))
             {
                 reruns
-                    .entry(failed_on.clone())
+                    .entry((failed_on.clone(), self.cfg.tasks.runs_alone(c)))
                     .or_default()
                     .push((*c).clone());
             }
@@ -1532,8 +1551,8 @@ impl Core {
                 .await?;
         }
         if !reruns.is_empty() {
-            let hosts = self.flaky_hosts(eng, arch).await;
-            for (failed_on, cmds) in reruns {
+            for ((failed_on, alone), cmds) in reruns {
+                let hosts = self.flaky_hosts(eng, arch, alone).await;
                 let choice = flaky_rerun_host(arch, &failed_on, &hosts, &self.cfg.admission);
                 self.emit_full(
                     "job.flaky-rerun",
@@ -1695,8 +1714,9 @@ impl Core {
         format!("; log: {short}")
     }
 
-    /// The machines a flaky re-run could go to, with whether they are free.
-    async fn flaky_hosts(&self, eng: &Engine, arch: Arch) -> Vec<FlakyHost> {
+    /// The machines a flaky re-run could go to, with whether they are free:
+    /// for one that runs `alone`, whether nothing runs there.
+    async fn flaky_hosts(&self, eng: &Engine, arch: Arch, alone: bool) -> Vec<FlakyHost> {
         let mut out = Vec::new();
         for v in self.machines().await {
             if !v.tags.contains(&tester_tag(arch)) || v.state != MachineState::Online {
@@ -1705,15 +1725,19 @@ impl Core {
             let Some(mc) = self.cfg.machine(&v.id) else {
                 continue;
             };
-            let guests: u32 = eng
-                .all_tasks()
-                .filter(|t| t.is_active() && t.machine.as_ref() == Some(&v.id))
-                .map(|t| t.spec.requirements.guests)
-                .sum();
+            let active = || {
+                eng.all_tasks()
+                    .filter(|t| t.is_active() && t.machine.as_ref() == Some(&v.id))
+            };
+            let guests: u32 = active().map(|t| t.spec.requirements.guests).sum();
             out.push(FlakyHost {
                 id: v.id.clone(),
                 class: mc.host_class(),
-                free: guests < v.policy.max_guests,
+                free: if alone {
+                    active().next().is_none()
+                } else {
+                    guests < v.policy.max_guests
+                },
             });
         }
         out

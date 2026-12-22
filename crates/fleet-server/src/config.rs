@@ -5,7 +5,9 @@
 //! paths. `deploy/server.example.toml` shows every field.
 
 use anyhow::{bail, Context, Result};
-use fleet_proto::{Arch, MachineId, MachinePolicy, MachineTag, ScrubConfig, ScrubPattern};
+use fleet_proto::{
+    Arch, MachineId, MachinePolicy, MachineTag, PlannedCommand, ScrubConfig, ScrubPattern,
+};
 use fleet_sched::{HostClass, SchedConfig, SkipLists, SkipScope};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -181,6 +183,10 @@ pub struct TaskDefaults {
     /// other command that skips itself on every machine that could run it
     /// ends its leg as an infra error.
     pub accepted_skips: Vec<AcceptedSkip>,
+    /// Commands whose result depends on timing, by exact name or by suite.
+    /// They are cut into shards of their own, and such a shard, a flaky
+    /// re-run included, runs while nothing else runs on its machine.
+    pub exclusive_commands: Vec<String>,
 }
 
 /// One entry of [`TaskDefaults::accepted_skips`].
@@ -200,6 +206,13 @@ pub struct AcceptedSkip {
 }
 
 impl TaskDefaults {
+    /// Whether the command has to run alone on its machine.
+    pub fn runs_alone(&self, c: &PlannedCommand) -> bool {
+        self.exclusive_commands
+            .iter()
+            .any(|e| e == &c.name || e == &c.suite)
+    }
+
     pub fn accepted_skip(&self, command: &str, arch: Arch) -> Option<&AcceptedSkip> {
         self.accepted_skips
             .iter()
@@ -224,6 +237,7 @@ impl Default for TaskDefaults {
             build_disk_mb: 20 * 1024,
             fetch_disk_mb: 7 * 1024,
             accepted_skips: Vec::new(),
+            exclusive_commands: Vec::new(),
         }
     }
 }

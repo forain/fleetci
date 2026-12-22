@@ -13,6 +13,7 @@ use fleet_server::config::{AcceptedSkip, ServerConfig};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 const X: &str = "host:x.py";
 
@@ -327,4 +328,128 @@ async fn jobs_from_before_still_load() {
     );
     let page = get(&f.core, &format!("/jobs/{}", job.id)).await;
     assert_eq!(page.status, StatusCode::OK);
+}
+
+/// The shards offered so far that hold `name`, with their machine.
+fn shards_with(f: &Fleet, name: &str) -> Vec<(String, TaskSpec)> {
+    f.offers()
+        .into_iter()
+        .filter(|(_, s)| s.kind == TaskKind::TestShard && s.commands.iter().any(|c| c.name == name))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_exclusive_command_runs_alone_and_the_other_machines_go_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |c| {
+        c.tasks.exclusive_commands = vec!["lat".into()];
+    })
+    .await;
+    f.set_plan(&["t1", "lat", "t2"]);
+    f.set_hook(|_, s, _| {
+        if s.commands.iter().any(|c| c.name == "lat") {
+            Do::Hold
+        } else {
+            Do::Send
+        }
+    });
+    let first = f.lane_run(SHA_A, &["aarch64"]).await;
+    let (host, lat) = f
+        .offer_where("the exclusive shard", |_, s| {
+            s.commands.iter().any(|c| c.name == "lat")
+        })
+        .await;
+    assert_eq!(lat.commands.len(), 1, "a shard of its own");
+    assert_eq!(lat.requirements.exclusive, Exclusive::Quiet);
+    let before = f.offers().iter().filter(|(m, _)| m == &host).count();
+
+    // Another job comes meanwhile. It ends, on the other machines.
+    f.set_plan(&["t1", "t2"]);
+    let second = f.lane_run(SHA_B, &["aarch64"]).await;
+    let done = f.finished(&second.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let used: Vec<String> = f
+        .offers_of(&second.id, TaskKind::TestShard)
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect();
+    assert!(!used.contains(&host), "{used:?} beside {host}");
+    let after = f.offers().iter().filter(|(m, _)| m == &host).count();
+    assert_eq!(before, after, "nothing was sent to {host} meanwhile");
+
+    f.release(&host, &lat.id);
+    let done = f.finished(&first.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    // The machine is open again, and no lease is left behind.
+    f.core.schedule().await.unwrap();
+    assert!(f.core.db().leases().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_machine_drains_for_an_exclusive_shard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |c| {
+        c.tasks.exclusive_commands = vec!["lat".into()];
+    })
+    .await;
+    // Only the desktop tests x86_64. One shard runs there already.
+    f.set_hook(|_, s, _| {
+        if s.kind == TaskKind::TestShard {
+            Do::Hold
+        } else {
+            Do::Send
+        }
+    });
+    f.set_plan(&["t1"]);
+    let busy = f.lane_run(SHA_A, &["x86_64"]).await;
+    let (_, running) = f
+        .offer_where("the first shard", |_, s| s.kind == TaskKind::TestShard)
+        .await;
+    f.set_plan(&["lat"]);
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    for _ in 0..400 {
+        if !f.core.db().leases().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let leases = f.core.db().leases().await.unwrap();
+    assert_eq!(leases.len(), 1, "the desktop is kept for it");
+    assert!(
+        shards_with(&f, "lat").is_empty(),
+        "not beside another shard"
+    );
+    f.release("desktop", &running.id);
+    f.finished(&busy.id).await;
+    let (_, lat) = f
+        .offer_where("the exclusive shard", |_, s| {
+            s.commands.iter().any(|c| c.name == "lat")
+        })
+        .await;
+    f.release("desktop", &lat.id);
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+}
+
+#[tokio::test]
+async fn a_flaky_rerun_of_an_exclusive_command_is_exclusive_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |c| {
+        // By suite: the fake plan puts every command into "boot".
+        c.tasks.exclusive_commands = vec!["boot".into()];
+    })
+    .await;
+    let failed = Arc::new(AtomicU32::new(0));
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard && failed.fetch_add(1, Ordering::SeqCst) == 0 {
+            r.commands[0].status = CommandStatus::Fail;
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    let shards = f.offers_of(&job.id, TaskKind::TestShard);
+    assert_eq!(shards.len(), 2);
+    assert!(shards
+        .iter()
+        .all(|(_, s)| s.requirements.exclusive == Exclusive::Quiet));
 }

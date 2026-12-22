@@ -18,7 +18,7 @@ use crate::hub::Core;
 use anyhow::{anyhow, Context, Result};
 use fleet_proto::{
     Arch, EntryState, Exclusive, GateCheck, JobId, JobKind, JobSpec, LedgerSummary,
-    PushCheckReport, PushDone, QueueAddRequest, QueueStatus, Sha, Verdict,
+    PushCheckReport, PushDone, QueueAddRequest, QueueStatus, Sha, TaskKind, Verdict,
 };
 use fleet_queue::{
     glob_match, Action, Event, LaneMerge, LaneRef, MergeOutcome, NewEntry, Queue, QueueError,
@@ -792,13 +792,18 @@ impl Core {
         } else {
             real_main
         };
-        // Timing benchmarks hold hosts: no speculation meanwhile (12.3).
-        let quiet = self
-            .db
-            .leases()
-            .await?
-            .iter()
-            .any(|l| l.kind == Exclusive::Quiet);
+        // Timing benchmarks hold hosts: no speculation meanwhile (12.3). A
+        // test shard that runs alone is over in minutes and does not count.
+        let quiet = {
+            let leases = self.db.leases().await?;
+            let eng = self.engine.lock().await;
+            leases.iter().any(|l| {
+                let shard = eng
+                    .task(&l.holder)
+                    .is_some_and(|t| t.spec.kind == TaskKind::TestShard);
+                l.kind == Exclusive::Quiet && !shard
+            })
+        };
         let depth_limit = if quiet {
             1
         } else {

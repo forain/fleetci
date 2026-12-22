@@ -172,6 +172,19 @@ pub fn eligible(
             holder: l.holder.clone(),
         });
     }
+    // The same while such a task runs there, lease or not: it may have
+    // started at once on an idle host.
+    let alone = |s: &fleet_proto::TaskSpec| s.requirements.exclusive != Exclusive::None;
+    if let Some(t) = host
+        .active
+        .iter()
+        .find(|t| alone(&t.spec) && t.spec.id != spec.id)
+    {
+        return Err(Ineligible::LeaseHeld {
+            kind: t.spec.requirements.exclusive,
+            holder: t.spec.id.clone(),
+        });
+    }
 
     let accel = if req.accel.is_empty() {
         None

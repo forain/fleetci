@@ -15,8 +15,8 @@ use super::{builder_tag, Engine, LEASE_S, REFUSAL_BACKOFF_S};
 use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{
-    Accel, JobId, MachineId, MachineState, ServerMsg, TaskId, TaskKind, TaskOutcome, TaskState, Ts,
-    Verdict,
+    Accel, Exclusive, JobId, MachineId, MachineState, ServerMsg, TaskId, TaskKind, TaskOutcome,
+    TaskState, Ts, Verdict,
 };
 use fleet_sched::{
     command_timeout_s, ActiveTask, Decision, Estimator, HeldLease, HostState, ImageSource,
@@ -71,6 +71,7 @@ impl Core {
                 break;
             }
         }
+        self.release_strays(eng).await?;
         // Second pass: shards bound to a host that still builds or fetches.
         if eng.all_tasks().any(is_bound) {
             let state = self.sched_state(eng, now, true).await?;
@@ -267,6 +268,45 @@ impl Core {
                 )
                 .await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Drops the leases of shards that run alone from every machine they no
+    /// longer wait for: they started elsewhere, wait for their images, or
+    /// the machine cannot take them any more. A machine is only kept empty
+    /// for a task that is about to run there.
+    async fn release_strays(&self, eng: &Engine) -> Result<()> {
+        for l in self.db.leases().await? {
+            let Some(t) = eng.task(&l.holder) else {
+                continue;
+            };
+            if t.spec.kind != TaskKind::TestShard
+                || t.spec.requirements.exclusive == Exclusive::None
+            {
+                continue;
+            }
+            let wanted = if t.is_active() {
+                t.machine.as_ref()
+            } else {
+                eng.waiting
+                    .get(&l.holder)
+                    .filter(|_| !is_bound(t))
+                    .and_then(|w| w.intended.as_ref())
+            };
+            if wanted == Some(&l.machine) {
+                continue;
+            }
+            self.db.drop_lease(&l.resource).await?;
+            self.emit_full(
+                "lease.released",
+                Some(&l.machine),
+                None,
+                Some(&l.holder),
+                "scheduler",
+                json!({"kind": l.kind}),
+            )
+            .await?;
         }
         Ok(())
     }

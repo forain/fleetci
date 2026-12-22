@@ -244,6 +244,8 @@ struct Candidate {
     avoided: bool,
     /// A build on an overflow builder.
     overflow: bool,
+    /// The host is not empty for long: it takes other work meanwhile.
+    far: bool,
 }
 
 /// Estimated seconds until an active task is done and frees its resources.
@@ -431,6 +433,15 @@ fn finishes_soon_enough(finish_s: f64, best_finish_s: f64, tolerance: f64) -> bo
     tolerance == f64::INFINITY || finish_s <= best_finish_s * tolerance
 }
 
+/// Whether the task starts only on an empty host. A shard whose images are
+/// not there yet does not: what starts first is their build or transfer,
+/// and that needs no quiet (and could not run on a host held for the shard).
+fn runs_alone(spec: &TaskSpec, image: ImageSource) -> bool {
+    let prepares = spec.kind == TaskKind::TestShard
+        && matches!(image, ImageSource::BuildHere | ImageSource::Transfer);
+    spec.requirements.exclusive != Exclusive::None && !prepares
+}
+
 fn evaluate(
     state: &SchedState,
     task: &QueuedTask,
@@ -469,6 +480,7 @@ fn evaluate(
         drain,
         avoided,
         overflow: el.overflow,
+        far: false,
     };
     let admitted = admit(spec, host, &w.adjust, cfg, state.now);
     if let Err(reason) = &admitted {
@@ -481,7 +493,7 @@ fn evaluate(
     let preemptible =
         |t: &ActiveTask| t.class == PriorityClass::Soak && task.class > PriorityClass::Soak;
 
-    if spec.requirements.exclusive != Exclusive::None {
+    if runs_alone(spec, el.image) {
         // The host must be empty: what runs drains first, soak is stopped.
         let busy = !host.active.is_empty() || !w.placed.is_empty();
         if !busy && admitted.is_ok() {
@@ -497,6 +509,16 @@ fn evaluate(
             }
         }
         preempt.sort();
+        // A shard is short and may come often: it does not empty a host
+        // that still has long work to do, unless it has waited long enough.
+        let patient = state.now - task.created < state.config.quiet_patience_s;
+        let far = spec.kind == TaskKind::TestShard && delay > cfg.quiet_drain_max_s && patient;
+        if far {
+            return Ok(Candidate {
+                far,
+                ..cand(delay, false, vec![], false)
+            });
+        }
         return Ok(cand(delay, false, preempt, true));
     }
 
@@ -593,6 +615,10 @@ fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
 ///    it waits for the better host;
 /// 4. a task above soak that only waits for soak tasks has them preempted;
 ///    a quiet or device task gets its lease and waits for the host to drain.
+///    A quiet test shard does so only when the host is empty soon
+///    (`quiet_drain_max_s`), so that it never idles a host for long; the
+///    host is closed for others from the lease to the end of the shard, and
+///    all other hosts go on.
 pub fn plan(state: &SchedState) -> Plan {
     let mut out = Plan::default();
     let mut works: Vec<Work<'_>> = state
@@ -668,6 +694,24 @@ pub fn plan(state: &SchedState) -> Plan {
             }
             cands.retain(|c| !c.avoided);
         }
+        // A host that is already draining for the task stays its host, unless
+        // another one can start it now: changing over would waste the drain.
+        let holds = |c: &Candidate| {
+            works[c.idx]
+                .host
+                .live_leases(state.now)
+                .any(|l| l.holder == spec.id)
+        };
+        if cands.iter().any(holds) {
+            for c in cands.iter().filter(|c| !c.now && !holds(c)) {
+                let finish_s = c.finish_s;
+                why.push((
+                    works[c.idx].host.id().clone(),
+                    WhyNot::LaterFinish { finish_s },
+                ));
+            }
+            cands.retain(|c| c.now || holds(c));
+        }
         // An overflow builder takes a build only when the regular builder
         // that would be done first cannot start it now, and the overflow
         // builder is done before every regular one, their wait included.
@@ -725,7 +769,7 @@ pub fn plan(state: &SchedState) -> Plan {
             let w = &mut works[c.idx];
             w.adjust.take(spec);
             w.placed.push((c.run_s, spec));
-            if spec.requirements.exclusive != Exclusive::None {
+            if runs_alone(spec, c.image) {
                 w.reserved_by = Some(spec.id.clone());
             }
             out.decisions.push(Decision::Place {
@@ -786,6 +830,10 @@ pub fn plan(state: &SchedState) -> Plan {
                 }
                 w.reserved_by = Some(spec.id.clone());
                 WhyNot::Draining {
+                    free_in_s: c.delay_s,
+                }
+            } else if c.far {
+                WhyNot::Busy {
                     free_in_s: c.delay_s,
                 }
             } else {
@@ -1466,6 +1514,107 @@ mod tests {
         let out = plan(&state(vec![lanes], vec![leg]));
         assert!(out.decisions.is_empty());
         assert!(matches!(why(&out, "leg", "pi1"), WhyNot::Busy { .. }));
+    }
+
+    /// A shard that has to run alone.
+    fn quiet(id: &str, arch: Arch) -> QueuedTask {
+        let mut t = task(id, arch, 1);
+        t.spec.requirements.exclusive = Exclusive::Quiet;
+        t
+    }
+
+    #[test]
+    fn a_quiet_shard_drains_one_host_and_the_others_go_on() {
+        let q = quiet("lat", Arch::X86_64);
+        let other = task("other", Arch::X86_64, 1);
+        let (mut d, mut l) = (desktop(), laptop());
+        for h in [&mut d, &mut l] {
+            have_key(h, &q);
+        }
+        run_on(&mut d, &task("r1", Arch::X86_64, 5), 0);
+        run_on(&mut l, &task("r2", Arch::X86_64, 10), 0);
+        // Both hosts are busy: one of them drains, the other takes the rest.
+        let p = plan(&state(
+            vec![d.clone(), l.clone()],
+            vec![q.clone(), other.clone()],
+        ));
+        assert!(p.decisions.contains(&Decision::Lease {
+            task: "lat".into(),
+            machine: "desktop".into(),
+            kind: Exclusive::Quiet
+        }));
+        assert_eq!(places(&p), [("other", "laptop")]);
+
+        // It stays with the host that drains for it, even if another would
+        // be empty sooner now, but not if another can start it at once.
+        d.leases.push(HeldLease {
+            kind: Exclusive::Quiet,
+            holder: "lat".into(),
+            expires: NOW + 600,
+        });
+        let mut soon = laptop();
+        have_key(&mut soon, &q);
+        run_on(&mut soon, &task("r3", Arch::X86_64, 1), 0);
+        let p = plan(&state(vec![d.clone(), soon], vec![q.clone()]));
+        assert!(p.decisions.is_empty(), "{:?}", p.decisions);
+        assert_eq!(
+            p.waiting_for("lat").unwrap().intended,
+            Some("desktop".into())
+        );
+        let mut idle = laptop();
+        have_key(&mut idle, &q);
+        let p = plan(&state(vec![d, idle], vec![q]));
+        assert_eq!(places(&p), [("lat", "laptop")]);
+    }
+
+    #[test]
+    fn nothing_joins_a_running_quiet_shard() {
+        let q = quiet("lat", Arch::X86_64);
+        let other = task("other", Arch::X86_64, 1);
+        let mut d = desktop();
+        have_key(&mut d, &other);
+        // Started at once on an idle host, so no lease was ever asked for.
+        run_on(&mut d, &q, 0);
+        let p = plan(&state(
+            vec![d],
+            vec![other.clone(), quiet("lat2", Arch::X86_64)],
+        ));
+        assert!(places(&p).is_empty());
+        assert!(matches!(
+            why(&p, "other", "desktop"),
+            WhyNot::Ineligible { reason: Ineligible::LeaseHeld { holder, .. } } if holder.as_str() == "lat"
+        ));
+    }
+
+    #[test]
+    fn a_quiet_shard_does_not_empty_a_host_with_long_work() {
+        let mut q = quiet("lat", Arch::X86_64);
+        let other = task("other", Arch::X86_64, 1);
+        let mut d = desktop();
+        have_key(&mut d, &q);
+        run_on(&mut d, &task("long", Arch::X86_64, 60), 0); // an hour
+        q.created = NOW - 60;
+        let p = plan(&state(vec![d.clone()], vec![q.clone(), other.clone()]));
+        assert_eq!(places(&p), [("other", "desktop")], "the host goes on");
+        assert_eq!(p.decisions.len(), 1, "no lease yet: {:?}", p.decisions);
+        assert!(matches!(why(&p, "lat", "desktop"), WhyNot::Busy { .. }));
+        // It has waited long enough: now the host is kept for it.
+        q.created = NOW - 2 * 3600;
+        let p = plan(&state(vec![d], vec![q, other]));
+        assert!(places(&p).is_empty());
+        assert!(matches!(&p.decisions[..], [Decision::Lease { .. }]));
+    }
+
+    #[test]
+    fn images_are_prepared_before_a_host_is_kept_quiet() {
+        let q = quiet("lat", Arch::X86_64);
+        let other = task("other", Arch::X86_64, 1);
+        let mut d = desktop();
+        run_on(&mut d, &task("r1", Arch::X86_64, 5), 0);
+        let p = plan(&state(vec![d], vec![q, other]));
+        // Placing it starts the build of its images; the host stays open.
+        assert_eq!(places(&p), [("lat", "desktop"), ("other", "desktop")]);
+        assert_eq!(p.decisions.len(), 2);
     }
 
     #[test]
