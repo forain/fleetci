@@ -1675,7 +1675,14 @@ impl Core {
             planned: leg.planned.len() as u32,
             ..Default::default()
         };
-        for cv in v.commands.values() {
+        let taken: BTreeSet<&str> = shards
+            .iter()
+            .filter(|t| t.meta.taken_from.is_some())
+            .flat_map(|t| t.spec.commands.iter().map(|c| c.name.as_str()))
+            .collect();
+        for (name, cv) in &v.commands {
+            let passed = matches!(cv, CommandVerdict::Ok | CommandVerdict::FlakyOk { .. });
+            summary.taken_over += u32::from(passed && taken.contains(name.as_str()));
             match cv {
                 CommandVerdict::Ok => summary.ok += 1,
                 CommandVerdict::FlakyOk { .. } => summary.flaky_ok += 1,
@@ -2098,12 +2105,30 @@ impl Core {
         let Some(job) = eng.jobs.get_mut(job_id) else {
             return Ok(());
         };
-        let Some(leg) = job.legs.get_mut(leg_name) else {
+        let Some(leg) = job.legs.get(leg_name) else {
             return Ok(());
         };
         if leg.state == LegState::Done {
             return Ok(());
         }
+        let taken = Self::taken_over(job, leg);
+        let note = match &leg.same_as {
+            None if !taken.is_empty() => {
+                let n: usize = taken.iter().map(|t| t.commands.len()).sum();
+                let from: Vec<String> = taken
+                    .iter()
+                    .map(|t| format!("{} from {}", t.commands.len(), t.from))
+                    .collect();
+                let text = format!(
+                    "{n} of {} results taken over, not run here: {}",
+                    leg.planned.len(),
+                    from.join(", ")
+                );
+                Some(note.map_or(text.clone(), |n| format!("{n}; {text}")))
+            }
+            _ => note,
+        };
+        let leg = job.legs.get_mut(leg_name).expect("just read");
         leg.state = LegState::Done;
         leg.verdict = Some(verdict);
         if let Some(n) = note {

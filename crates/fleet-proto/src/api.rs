@@ -33,6 +33,16 @@ pub struct LegView {
     /// What the batch's base said about the leg's failures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_base: Vec<BaseFinding>,
+    /// Commands that did not run in this job, by the job that ran them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken_over: Vec<TakenOver>,
+}
+
+/// Results taken over from another job: same images, same tests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenOver {
+    pub from: JobId,
+    pub commands: Vec<String>,
 }
 
 /// Tries of one command on one machine.
@@ -195,6 +205,10 @@ pub struct LedgerSummary {
     /// with one of them never passes.
     #[serde(default)]
     pub unexpected_skips: u32,
+    /// Those of the passed ones that did not run in this job: their results
+    /// are those of another job.
+    #[serde(default)]
+    pub taken_over: u32,
 }
 
 impl LedgerSummary {
@@ -207,9 +221,10 @@ impl LedgerSummary {
         self.not_applicable += o.not_applicable;
         self.skipped += o.skipped;
         self.unexpected_skips += o.unexpected_skips;
+        self.taken_over += o.taken_over;
     }
 
-    /// Commands that ran and passed, at once or on a re-run.
+    /// Commands that passed, at once or on a re-run.
     pub fn passed(&self) -> u32 {
         self.ok + self.flaky_ok
     }
@@ -222,6 +237,9 @@ impl LedgerSummary {
         let mut s = format!("{} planned: {} passed", self.planned, self.passed());
         if self.flaky_ok > 0 {
             s += &format!(" ({} only on a re-run)", self.flaky_ok);
+        }
+        if self.taken_over > 0 {
+            s += &format!(" ({} taken over, not run here)", self.taken_over);
         }
         if self.failed > 0 {
             s += &format!(", {} failed", self.failed);
@@ -325,6 +343,9 @@ pub struct LedgerRow {
     /// Why it is not applicable or was skipped.
     #[serde(default)]
     pub reason: Option<String>,
+    /// It did not run in this job: this one ran it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_from: Option<JobId>,
 }
 
 impl LedgerRow {
@@ -356,6 +377,15 @@ impl LedgerRow {
     /// tries`, or the reason it did not run. Empty when there is nothing to
     /// add to the verdict.
     pub fn story(&self) -> String {
+        let own = self.own_story();
+        match &self.taken_from {
+            Some(j) if own.is_empty() => format!("not run here, passed in {j}"),
+            Some(j) => format!("not run here, in {j}: {own}"),
+            None => own,
+        }
+    }
+
+    fn own_story(&self) -> String {
         let last = self.attempts.last();
         let runs = self.attempts.iter().map(|a| a.runs).max().unwrap_or(1);
         // "x runs each" of a command the suite repeats.
@@ -675,10 +705,11 @@ mod tests {
             unexpected_skips: 2,
             not_applicable: 1,
             pending: 2,
+            taken_over: 2,
         };
         assert_eq!(
             l.text(),
-            "10 planned: 3 passed (1 only on a re-run), 1 failed, 3 skipped (2 unexpected), 1 not applicable, 2 pending"
+            "10 planned: 3 passed (1 only on a re-run) (2 taken over, not run here), 1 failed, 3 skipped (2 unexpected), 1 not applicable, 2 pending"
         );
         // Counts of a server or database from before there were skips.
         let old: LedgerSummary =
@@ -708,6 +739,7 @@ mod tests {
             verdict: verdict.into(),
             attempts,
             reason: Some("why".into()),
+            taken_from: None,
         };
         use CommandStatus::*;
         let cases = [
@@ -738,6 +770,10 @@ mod tests {
         for (verdict, attempts, want) in cases {
             assert_eq!(row(verdict, attempts).story(), want);
         }
+        let mut taken = row("ok", vec![try_(Ok, 0)]);
+        taken.reason = None;
+        taken.taken_from = Some("j-000007".into());
+        assert_eq!(taken.story(), "not run here, passed in j-000007");
     }
 
     #[test]

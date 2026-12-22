@@ -177,8 +177,9 @@ pub struct LaneLimits {
     /// Refuse a lane run that names no suite, unless it says `full`: the
     /// merge queue tests everything anyway.
     pub refuse_full_runs: bool,
-    /// Take over tests that passed for the same images in another job, for
-    /// lane runs one by one, for the merge queue only a whole leg.
+    /// Take over tests that passed in another job for the same images and
+    /// with the same test files (`tasks.guest_test_paths`), for lane runs one
+    /// by one, for the merge queue only a whole leg. Needs `queue.git_dir`.
     pub share_results: bool,
 }
 
@@ -231,6 +232,12 @@ pub struct TaskDefaults {
     /// They are cut into shards of their own, and such a shard, a flaky
     /// re-run included, runs while nothing else runs on its machine.
     pub exclusive_commands: Vec<String>,
+    /// Where the tests that run in the guest are kept, with the harness that
+    /// starts them: paths in the repository, as whole directories. Such a
+    /// test says the same for another commit with the same images if nothing
+    /// there differs. Any other test, and all of them without this list, may
+    /// read any file: for those the whole tree has to be the same.
+    pub guest_test_paths: Vec<String>,
 }
 
 /// One entry of [`TaskDefaults::accepted_skips`].
@@ -300,6 +307,7 @@ impl Default for TaskDefaults {
             fetch_delta_disk_mb: 2 * 1024,
             accepted_skips: Vec::new(),
             exclusive_commands: Vec::new(),
+            guest_test_paths: Vec::new(),
             check_cpus: 2,
             check_mem_mb: 4096,
             check_disk_mb: 4096,
@@ -619,6 +627,12 @@ impl ServerConfig {
                 if !p.starts_with('/') {
                     bail!("machine {n:?}: path {p:?} must be absolute");
                 }
+            }
+        }
+        for p in &self.tasks.guest_test_paths {
+            let odd = |part: &str| matches!(part, "" | "." | "..");
+            if p.split('/').any(odd) {
+                bail!("tasks.guest_test_paths: {p:?}: a path inside the repository is needed");
             }
         }
         for s in &self.skip {

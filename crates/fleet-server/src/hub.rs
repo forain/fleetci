@@ -131,6 +131,10 @@ pub struct Core {
     pub(crate) queue_stands: std::sync::Mutex<Option<String>>,
     /// Main as the merge queue last saw it: a copy, for the same reason.
     pub(crate) main_now: std::sync::Mutex<Option<fleet_proto::Sha>>,
+    /// What tests read, per commit ([`crate::engine::same`]).
+    pub(crate) test_files: std::sync::Mutex<
+        std::collections::BTreeMap<fleet_proto::Sha, crate::engine::same::TestFiles>,
+    >,
     /// Free space on the server's own disks.
     pub disks: crate::disk::Watch,
     /// Serialises appends to the log store.
@@ -188,6 +192,7 @@ impl Core {
             checkout_tried: std::sync::Mutex::new(0),
             main_broken: Default::default(),
             main_now: Default::default(),
+            test_files: Default::default(),
             queue_stands: Default::default(),
             disks: Default::default(),
             log_lock: Mutex::new(()),

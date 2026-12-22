@@ -823,6 +823,28 @@ async fn what_main_fails_of_too_does_not_stop_a_lane_it_passed_for_elsewhere() {
 }
 
 #[tokio::test]
+async fn a_pass_of_an_older_test_is_no_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "x");
+    fail_t2(&r, &["desktop", "mac"], |_| true);
+    let body =
+        serde_json::json!({"kind": "lane-run", "ref": x, "arches": ["aarch64"], "machine": "pi1"});
+    let own = r.f.submit(body).await;
+    assert_eq!(r.f.finished(&own.id).await.verdict, Some(Verdict::Pass));
+    // Then main changes what the test may read.
+    let main = r.repo.commit(Some(&r.base), &[("t2.py", b"new\n")], "t2");
+    r.repo.set_ref(MAIN, &main);
+    let r1 = post(&r.f.core, "/api/v1/machines/pi1/drain", "{}").await;
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.text);
+    r.add("x", &x, "Merge lane x").await;
+    r.rest().await;
+    let e = r.entry("x").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Waiting, 0));
+    assert_eq!(r.main(), main);
+}
+
+#[tokio::test]
 async fn a_broken_main_strikes_no_lane_and_holds_them_until_it_moves() {
     let tmp = tempfile::tempdir().unwrap();
     let r = rig(tmp.path(), QueueMode::Live).await;

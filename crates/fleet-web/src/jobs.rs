@@ -658,6 +658,7 @@ mod tests {
             runs: 1,
         };
         let row = |c: &str, v: &str, a| LedgerRow {
+            taken_from: None,
             leg: "aarch64".into(),
             arch: fleet_proto::Arch::Aarch64,
             command: c.into(),

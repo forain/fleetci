@@ -88,6 +88,20 @@ impl Git {
         Ok(sha.is_full().then_some(sha))
     }
 
+    /// The id of what is at `path` in a commit, or of its whole tree for an
+    /// empty path. `None` when there is no such commit or path.
+    pub fn content_id(&self, commit: &Sha, path: &str) -> Result<Option<String>> {
+        let out = self.output(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{commit}:{path}"),
+        ])?;
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((out.status.success() && id.len() >= 40).then_some(id))
+    }
+
     /// True when `a` is an ancestor of (or equal to) `b`.
     pub fn is_ancestor(&self, a: &Sha, b: &Sha) -> Result<bool> {
         let out = self.output(&["merge-base", "--is-ancestor", a.as_str(), b.as_str()])?;

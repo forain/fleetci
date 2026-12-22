@@ -1,7 +1,12 @@
 //! Same images, same test: no need to run it again.
 //!
-//! Two commits with the same build key have the same images. When a lane run
-//! is planned, each command that passed for that key before is taken over,
+//! Two commits with the same build key have the same images. That says
+//! nothing about the tests: the key leaves out what no build reads, and the
+//! tests are kept there. So the files of the test have to be the same too
+//! ([`TestFiles`]): for a command in the guest those in
+//! `tasks.guest_test_paths`, for any other the whole tree.
+//!
+//! When a lane run is planned, each such command that passed before is taken over,
 //! with where it ran, and one that runs right now in another job is waited
 //! for. Commands that failed are run. The merge queue is stricter: it takes
 //! over a whole leg or nothing, and only from a leg that had the same plan,
@@ -17,8 +22,8 @@ use crate::config::ServerConfig;
 use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{
-    CommandResult, CommandStatus, JobId, PlannedCommand, PriorityClass, TaskId, TaskKind,
-    TaskOutcome, TaskResult, TaskState, Ts, Verdict,
+    CommandResult, CommandStatus, JobId, PlannedCommand, PriorityClass, Sha, TakenOver, TaskId,
+    TaskKind, TaskOutcome, TaskResult, TaskState, Ts, Verdict,
 };
 use fleet_sched::ledger::expected_boots;
 use serde_json::json;
@@ -27,7 +32,41 @@ use std::collections::BTreeMap;
 /// Results older than this are not taken over.
 const KEEP_S: i64 = 7 * 24 * 3600;
 /// Raised when a change of the server makes older verdicts incomparable.
-const RULES_VERSION: u32 = 1;
+/// 2: results before it may have been taken over although the test differed.
+const RULES_VERSION: u32 = 2;
+/// Commits whose [`TestFiles`] are kept in memory.
+const KNOWN_COMMITS: usize = 500;
+
+/// What the tests of a commit consist of beside the images, as git ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TestFiles {
+    tree: String,
+    /// Those of `tasks.guest_test_paths`. `None`: not configured, or one of
+    /// the paths is not in this commit.
+    guest: Option<String>,
+}
+
+impl TestFiles {
+    /// The id of all the command can read. Only a program by its path in the
+    /// guest is known to read nothing of the tree; what is not surely that
+    /// (`host:` scripts, a VM of its own, cargo) can read all of it.
+    fn of(&self, c: &PlannedCommand) -> &str {
+        let in_guest = c.name.starts_with('/') && !c.self_boots && !c.needs_cargo;
+        self.guest
+            .as_deref()
+            .filter(|_| in_guest)
+            .unwrap_or(&self.tree)
+    }
+}
+
+/// The command is the same test in both commits. Not known is no.
+pub(super) fn same_test(
+    a: &Option<TestFiles>,
+    b: &Option<TestFiles>,
+    command: &PlannedCommand,
+) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a.of(command) == b.of(command))
+}
 
 /// What a verdict was judged by, beside the plan: a checksum.
 pub(crate) fn rules(cfg: &ServerConfig) -> String {
@@ -37,6 +76,7 @@ pub(crate) fn rules(cfg: &ServerConfig) -> String {
         RULES_VERSION,
         &t.exclusive_commands,
         &t.accepted_skips,
+        &t.guest_test_paths,
         &cfg.skip,
         cfg.admission.flaky_max_reruns,
     ))
@@ -69,11 +109,12 @@ fn same_plan(a: &[PlannedCommand], b: &[PlannedCommand]) -> bool {
 /// Another job with the trusted results of its legs of one key.
 struct Old {
     rec: JobRec,
+    files: Option<TestFiles>,
     legs: Vec<(String, BTreeMap<String, Vec<CommandResult>>)>,
 }
 
 impl Old {
-    fn new(rec: JobRec, leg: &Leg) -> Self {
+    fn new(rec: JobRec, files: Option<TestFiles>, leg: &Leg) -> Self {
         let same = rec
             .legs
             .values()
@@ -87,8 +128,14 @@ impl Old {
                 (l.leg.clone(), by)
             })
             .collect();
-        Self { rec, legs }
+        Self { rec, files, legs }
     }
+}
+
+/// The job a task was made for.
+pub(super) fn job_of(task: &TaskId) -> JobId {
+    let id = task.as_str();
+    JobId::new(id.rsplit_once(".t").map_or(id, |(job, _)| job))
 }
 
 /// A command waited for in another job, or its result there.
@@ -98,6 +145,42 @@ enum Found {
 }
 
 impl Core {
+    /// `None` when the commit is not in the git dir, or there is none.
+    pub(super) async fn test_files(&self, sha: &Sha) -> Option<TestFiles> {
+        if let Some(f) = self.test_files.lock().expect("not poisoned").get(sha) {
+            return Some(f.clone());
+        }
+        let git = self.git().ok()?;
+        let (commit, paths) = (sha.clone(), self.cfg.tasks.guest_test_paths.clone());
+        let found = tokio::task::spawn_blocking(move || -> Result<Option<TestFiles>> {
+            let Some(tree) = git.content_id(&commit, "")? else {
+                return Ok(None);
+            };
+            let mut ids = Vec::new();
+            for p in &paths {
+                ids.push(git.content_id(&commit, p)?);
+            }
+            let ids: Option<Vec<String>> = ids.into_iter().collect();
+            let guest = ids.filter(|i| !i.is_empty()).map(|i| i.join(" "));
+            Ok(Some(TestFiles { tree, guest }))
+        })
+        .await;
+        let files = match found {
+            Ok(Ok(f)) => f?,
+            Ok(Err(e)) => {
+                tracing::warn!("the test files of {}: {e:#}", sha.short());
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let mut known = self.test_files.lock().expect("not poisoned");
+        if known.len() >= KNOWN_COMMITS {
+            known.clear();
+        }
+        known.insert(sha.clone(), files.clone());
+        Some(files)
+    }
+
     /// Jobs with a leg of this key, newest first; open ones as they are now.
     async fn jobs_of_key(&self, eng: &Engine, leg: &Leg, now: Ts) -> Result<Vec<JobRec>> {
         let Some(key) = &leg.key else {
@@ -121,7 +204,13 @@ impl Core {
         leg: &Leg,
         now: Ts,
     ) -> Result<Option<(JobId, String)>> {
+        let files = self.test_files(&rec.job.spec.sha).await;
         for old in self.jobs_of_key(eng, leg, now).await? {
+            let theirs = self.test_files(&old.job.spec.sha).await;
+            let same = |c: &PlannedCommand| same_test(&files, &theirs, c);
+            if !leg.planned.iter().all(same) {
+                continue;
+            }
             if !alike(rec, &old) || !old.meta.only.is_empty() || old.job.spec.machine.is_some() {
                 continue;
             }
@@ -140,7 +229,15 @@ impl Core {
         Ok(None)
     }
 
-    fn look_for(rec: &JobRec, command: &PlannedCommand, old: &Old) -> Option<Found> {
+    fn look_for(
+        rec: &JobRec,
+        files: &Option<TestFiles>,
+        command: &PlannedCommand,
+        old: &Old,
+    ) -> Option<Found> {
+        if !alike(rec, &old.rec) || !same_test(files, &old.files, command) {
+            return None;
+        }
         let only = rec.job.spec.machine.as_ref();
         for (leg, results) in &old.legs {
             let here = |m: &fleet_proto::MachineId| only.is_none_or(|o| o == m);
@@ -157,7 +254,10 @@ impl Core {
                 .iter()
                 .all(|r| r.status == CommandStatus::Ok && r.prior_failures == 0 && !r.unproven());
             if let (true, Some(r)) = (clean, mine.iter().find(|r| here(&r.ran_host))) {
-                return Some(Found::Passed(r.task.clone(), r.clone()));
+                // Where it ran, not where it was taken over before.
+                let row = old.rec.tasks.get(&r.task);
+                let ran = row.and_then(|t| t.meta.taken_from.clone());
+                return Some(Found::Passed(ran.unwrap_or(r.task.clone()), r.clone()));
             }
             let first_try = mine.is_empty();
             let queue = class_of(&old.rec) == PriorityClass::Queue;
@@ -199,6 +299,7 @@ impl Core {
             ) {
                 l.same_as = Some((old.clone(), old_leg));
                 l.summary = from.summary;
+                l.summary.taken_over = from.summary.passed();
                 l.skipped = from.skipped.clone();
             }
             let note = format!("same images and the same tests as in {old}, which passed");
@@ -206,18 +307,19 @@ impl Core {
                 .await?;
             return Ok(None);
         }
-        let others: Vec<Old> = self
-            .jobs_of_key(eng, &leg, now)
-            .await?
-            .into_iter()
-            .filter(|o| alike(&rec, o))
-            .map(|o| Old::new(o, &leg))
-            .collect();
+        let files = self.test_files(&rec.job.spec.sha).await;
+        let mut others: Vec<Old> = Vec::new();
+        for o in self.jobs_of_key(eng, &leg, now).await? {
+            let theirs = self.test_files(&o.job.spec.sha).await;
+            others.push(Old::new(o, theirs, &leg));
+        }
         let mut left = Vec::new();
         let mut passed: BTreeMap<TaskId, Vec<CommandResult>> = BTreeMap::new();
         let mut waits: BTreeMap<String, JobId> = BTreeMap::new();
         for c in planned {
-            let found = others.iter().find_map(|o| Self::look_for(&rec, &c, o));
+            let found = others
+                .iter()
+                .find_map(|o| Self::look_for(&rec, &files, &c, o));
             match found {
                 Some(Found::Passed(t, r)) => passed.entry(t).or_default().push(r),
                 Some(Found::Runs(j)) => {
@@ -254,6 +356,28 @@ impl Core {
             Some(r) => Ok(Some(r.clone())),
             None => self.db.load_job(id).await,
         }
+    }
+
+    /// What a leg took over instead of running it, by the job that ran it.
+    pub(super) fn taken_over(rec: &JobRec, leg: &Leg) -> Vec<TakenOver> {
+        let mut by: BTreeMap<JobId, Vec<String>> = BTreeMap::new();
+        if let Some((job, _)) = &leg.same_as {
+            let ran = |c: &&PlannedCommand| {
+                c.not_applicable.is_none() && !leg.skipped.contains_key(&c.name)
+            };
+            let names = leg.planned.iter().filter(ran).map(|c| c.name.clone());
+            by.insert(job.clone(), names.collect());
+        }
+        for t in rec.tasks.values().filter(|t| t.meta.leg == leg.leg) {
+            let (Some(from), Some(r)) = (&t.meta.taken_from, &t.result) else {
+                continue;
+            };
+            let names = r.commands.iter().map(|c| c.name.clone());
+            by.entry(job_of(from)).or_default().extend(names);
+        }
+        by.into_iter()
+            .map(|(from, commands)| TakenOver { from, commands })
+            .collect()
     }
 
     /// Puts results of another job's task into a leg, as a task that has
@@ -300,6 +424,9 @@ impl Core {
             copy_failed: None,
             perf: None,
         });
+        if let (Some(r), Some(from)) = (&mut t.result, &t.meta.taken_from) {
+            r.how = Some(format!("not run here: taken over from {from}"));
+        }
         t.machine = Some(machine);
         let row = t.clone();
         self.add_task(eng, t).await?;
@@ -324,6 +451,7 @@ impl Core {
                 continue;
             };
             let leg = &rec.legs[&leg_name];
+            let files = self.test_files(&rec.job.spec.sha).await;
             let mut awaits = leg.awaits.clone();
             let mut passed: BTreeMap<TaskId, Vec<CommandResult>> = BTreeMap::new();
             let mut left = Vec::new();
@@ -331,8 +459,14 @@ impl Core {
                 let Some(c) = leg.planned.iter().find(|c| &c.name == name) else {
                     continue;
                 };
-                let old = self.job_rec_in(eng, from).await?;
-                match old.and_then(|o| Self::look_for(&rec, c, &Old::new(o, leg))) {
+                let old = match self.job_rec_in(eng, from).await? {
+                    Some(o) => {
+                        let theirs = self.test_files(&o.job.spec.sha).await;
+                        Some(Old::new(o, theirs, leg))
+                    }
+                    None => None,
+                };
+                match old.and_then(|o| Self::look_for(&rec, &files, c, &o)) {
                     Some(Found::Runs(_)) => continue,
                     Some(Found::Passed(t, r)) => passed.entry(t).or_default().push(r),
                     None => left.push(c.clone()),

@@ -112,6 +112,13 @@ drain_max_s = 2700     # and its machine is not kept empty for longer than this 
 # Resource needs and timeouts of the tasks the engine creates.
 [tasks]
 default_suites      = ["boot"]
+# Where the tests that run in the guest are kept, with the harness that starts
+# them. A result of such a test (its name is a path in the guest) is taken over
+# from another commit only if the images and everything here are the same. Name
+# every directory they read that workers leave out of the build key
+# (key_never_inputs in worker.toml). All other tests may read any file and need
+# the same whole tree, and so do all tests without this list.
+guest_test_paths    = ["tests/harness"]
 plan_timeout_s      = 900
 build_timeout_s     = 7200
 fetch_timeout_s     = 3600
@@ -159,7 +166,9 @@ whole_arch = true
 max_open_jobs      = 2     # further runs of the lane wait; 0: no limit
 max_running_shards = 8     # 0: no limit
 refuse_full_runs   = true  # a run without --suite needs --full
-share_results      = true  # tests that passed for the same images are not run again (fleet run --fresh does)
+# Tests that passed for the same images and with the same test files are not run
+# again (fleet run --fresh does). See tasks.guest_test_paths; needs queue.git_dir.
+share_results      = true
 
 # The merge queue (design 12).
 #   mode = "off"     nothing runs (default)

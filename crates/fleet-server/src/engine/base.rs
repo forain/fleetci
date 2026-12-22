@@ -12,7 +12,8 @@
 //!   had passed there. A machine problem never excuses a lane.
 //!
 //! A leg all of whose failures main has too passes if each of the commands
-//! has also passed for every lane of the batch on another machine (or, with
+//! has also passed for every lane of the batch on another machine, as the very
+//! same test ([`super::same::TestFiles`]) (or, with
 //! `queue.merge_base_broken`, without that). Else it fails, and the queue
 //! holds the lanes without a strike. Either way the leg names every such
 //! command with machines and tries.
@@ -182,7 +183,11 @@ impl Core {
             ..Default::default()
         };
         for (j, meta) in self.db.list_jobs(&filter).await? {
-            let same = meta.base_of.is_some() && j.spec.kcfg == kcfg && j.finished.is_some();
+            let same = meta.base_of.is_some()
+                && j.spec.kcfg == kcfg
+                && j.spec.cmdline == spec.cmdline
+                && j.spec.env == spec.env
+                && j.finished.is_some();
             let Some(m) = j.spec.machine.filter(|_| same) else {
                 continue;
             };
@@ -397,6 +402,7 @@ impl Core {
     ) -> Result<Vec<String>> {
         let mut others: Vec<(JobId, BTreeSet<String>, Vec<CommandResult>)> = Vec::new();
         let mut looked: BTreeSet<JobId> = BTreeSet::from([rec.job.id.clone()]);
+        let mine = self.test_files(&rec.job.spec.sha).await;
         for (lane, sha) in &rec.meta.lane_shas {
             let by_lane = JobFilter {
                 lane: Some(lane.clone()),
@@ -421,12 +427,18 @@ impl Core {
                 let Some(old) = self.db.load_job(&j.id).await? else {
                     continue;
                 };
+                let files = self.test_files(&j.spec.sha).await;
                 let same = |l: &&Leg| l.arch == leg.arch && l.kcfg == leg.kcfg && !l.build_only;
                 let r: Vec<CommandResult> = old
                     .legs
                     .values()
                     .filter(same)
                     .flat_map(|l| rows(&old, l))
+                    // The lane's own test may be older than the batch's.
+                    .filter(|r| {
+                        let mut planned = leg.planned.iter().filter(|c| c.name == r.name);
+                        planned.any(|c| super::same::same_test(&mine, &files, c))
+                    })
                     .collect();
                 if !findings
                     .iter()

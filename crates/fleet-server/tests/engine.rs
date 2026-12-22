@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use common::fleet::*;
 use common::*;
 use fleet_proto::*;
+use fleet_server::git::testrepo::Repo;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1521,10 +1522,38 @@ async fn a_commit_that_builds_nowhere_fails() {
 
 // ----- same images, same tests
 
-async fn sharing(dir: &std::path::Path) -> Fleet {
+/// A fleet that shares results, its repository, and its first commit.
+async fn sharing(dir: &std::path::Path) -> (Fleet, Repo, Sha) {
+    let repo = Repo::new(dir);
+    let files: [(&str, &[u8]); 3] = [
+        ("harness/run.py", b"1\n"),
+        ("crates/a.rs", b"1\n"),
+        ("notes", b"1\n"),
+    ];
+    let first = repo.commit(None, &files, "first");
     let mut cfg = fleet_config(dir);
     cfg.lanes.share_results = true;
-    Fleet::start_with(dir, cfg, &["desktop"], T0).await
+    cfg.queue.git_dir = Some(repo.git.dir().to_path_buf());
+    cfg.tasks.guest_test_paths = vec!["harness".into()];
+    let f = Fleet::start_with(dir, cfg, &["desktop"], T0).await;
+    (f, repo, first)
+}
+
+/// All commits get the images of `sha`: what differs is no build input.
+fn same_images(f: &Fleet, sha: &Sha) {
+    let sha = sha.clone();
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::Plan {
+            r.key = Some(fake_key(&sha, s.requirements.arch));
+            for c in r.planned.iter_mut().filter(|c| c.name.starts_with('/')) {
+                c.self_boots = false;
+            }
+        }
+        if s.commands.iter().any(|c| !c.self_boots) {
+            r.boots_seen = Some(1);
+        }
+        Do::Send
+    });
 }
 
 /// The commands a job really ran.
@@ -1539,7 +1568,8 @@ fn ran(f: &Fleet, job: &JobId) -> Vec<String> {
 #[tokio::test]
 async fn a_test_that_passed_for_the_same_images_is_not_run_again() {
     let tmp = tempfile::tempdir().unwrap();
-    let f = sharing(tmp.path()).await;
+    let (f, repo, a) = sharing(tmp.path()).await;
+    let b = repo.commit(Some(&a), &[("crates/a.rs", b"2\n")], "second");
     f.set_plan(&["t1", "t2"]);
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let bad = failing.clone();
@@ -1551,12 +1581,12 @@ async fn a_test_that_passed_for_the_same_images_is_not_run_again() {
         }
         Do::Send
     });
-    let first = f.lane_run(SHA_A, &["x86_64"]).await;
+    let first = f.lane_run(a.as_str(), &["x86_64"]).await;
     assert_eq!(f.finished(&first.id).await.verdict, Some(Verdict::Fail));
     // t1 passed, t2 did not, t3 is new.
     failing.store(false, Ordering::SeqCst);
     f.set_plan(&["t1", "t2", "t3"]);
-    let second = f.lane_run(SHA_A, &["x86_64"]).await;
+    let second = f.lane_run(a.as_str(), &["x86_64"]).await;
     assert_eq!(f.finished(&second.id).await.verdict, Some(Verdict::Pass));
     assert_eq!(ran(&f, &second.id), ["t2", "t3"]);
     let res = f.result(&second.id).await;
@@ -1565,12 +1595,11 @@ async fn a_test_that_passed_for_the_same_images_is_not_run_again() {
     // It leads to the log of the run that showed it.
     assert!(t1.attempts[0].log.contains(first.id.as_str()));
     // Asked for, everything runs; so does a retry, and another commit.
-    let body =
-        serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["x86_64"], "fresh": true});
+    let body = serde_json::json!({"kind": "lane-run", "ref": a.as_str(), "arches": ["x86_64"], "fresh": true});
     let fresh = f.submit(body).await;
     f.finished(&fresh.id).await;
     assert_eq!(ran(&f, &fresh.id), ["t1", "t2", "t3"]);
-    let other = f.lane_run(SHA_B, &["x86_64"]).await;
+    let other = f.lane_run(b.as_str(), &["x86_64"]).await;
     f.finished(&other.id).await;
     assert_eq!(ran(&f, &other.id).len(), 3);
 }
@@ -1578,7 +1607,8 @@ async fn a_test_that_passed_for_the_same_images_is_not_run_again() {
 #[tokio::test]
 async fn a_second_job_waits_for_a_test_that_runs_and_runs_it_if_that_fails() {
     let tmp = tempfile::tempdir().unwrap();
-    let f = sharing(tmp.path()).await;
+    let (f, repo, a) = sharing(tmp.path()).await;
+    let b = repo.commit(Some(&a), &[("crates/a.rs", b"2\n")], "second");
     f.set_plan(&["t1"]);
     f.set_hook(|_, s, _| match s.kind {
         TaskKind::TestShard => Do::Hold,
@@ -1589,7 +1619,7 @@ async fn a_second_job_waits_for_a_test_that_runs_and_runs_it_if_that_fails() {
         move |_: &str, s: &TaskSpec| s.kind == TaskKind::TestShard && s.job == job
     };
     for passes in [true, false] {
-        let sha = if passes { SHA_A } else { SHA_B };
+        let sha = if passes { a.as_str() } else { b.as_str() };
         let first = f.lane_run(sha, &["x86_64"]).await;
         let (_, one) = f.offer_where("the shard", shard_of(&first.id)).await;
         let second = f.lane_run(sha, &["x86_64"]).await;
@@ -1618,7 +1648,9 @@ async fn a_second_job_waits_for_a_test_that_runs_and_runs_it_if_that_fails() {
 #[tokio::test]
 async fn the_queue_takes_over_only_a_whole_leg_by_the_same_rules() {
     let tmp = tempfile::tempdir().unwrap();
-    let f = sharing(tmp.path()).await;
+    let (f, repo, a) = sharing(tmp.path()).await;
+    let b = repo.commit(Some(&a), &[("crates/a.rs", b"2\n")], "second");
+    let _ = b;
     let batch = |sha: &str| {
         let spec: JobSpec = serde_json::from_value(
             serde_json::json!({"kind": "queue-batch", "ref": sha, "arches": ["x86_64"]}),
@@ -1628,14 +1660,14 @@ async fn the_queue_takes_over_only_a_whole_leg_by_the_same_rules() {
     };
     // Half a leg is not enough.
     f.set_plan(&["t1"]);
-    let part = f.lane_run(SHA_A, &["x86_64"]).await;
+    let part = f.lane_run(a.as_str(), &["x86_64"]).await;
     f.finished(&part.id).await;
     f.set_plan(&["t1", "t2"]);
-    let first = batch(SHA_A).await.unwrap();
+    let first = batch(a.as_str()).await.unwrap();
     assert_eq!(f.finished(&first.id).await.verdict, Some(Verdict::Pass));
     assert_eq!(ran(&f, &first.id), ["t1", "t2"]);
     // The whole one is.
-    let second = batch(SHA_A).await.unwrap();
+    let second = batch(a.as_str()).await.unwrap();
     let done = f.finished(&second.id).await;
     assert_eq!(done.verdict, Some(Verdict::Pass));
     assert!(done.note.unwrap().contains(first.id.as_str()));
@@ -1656,6 +1688,120 @@ async fn the_queue_takes_over_only_a_whole_leg_by_the_same_rules() {
     let third = third.unwrap();
     assert_eq!(f.finished(&third.id).await.verdict, Some(Verdict::Pass));
     assert_eq!(ran(&f, &third.id).len(), 2);
+}
+
+#[tokio::test]
+async fn a_result_stands_only_for_the_very_same_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, repo, a) = sharing(tmp.path()).await;
+    let harness = repo.commit(Some(&a), &[("harness/run.py", b"2\n")], "harness");
+    let krate = repo.commit(Some(&a), &[("crates/a.rs", b"2\n")], "crate");
+    let same = repo.commit(Some(&a), &[], "another commit, no change");
+    let gone = "d".repeat(40);
+    same_images(&f, &a);
+    f.set_plan(&["/bin/t1", "host:t2.py", "odd"]);
+    let run = |sha: &str| {
+        let sha = sha.to_string();
+        let f = &f;
+        async move {
+            let job = f.lane_run(&sha, &["x86_64"]).await;
+            assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+            job.id
+        }
+    };
+    let first = run(a.as_str()).await;
+    assert_eq!(ran(&f, &first).len(), 3);
+    // Nothing changed: nothing runs, and that is told, with the job.
+    let again = run(same.as_str()).await;
+    assert!(ran(&f, &again).is_empty());
+    let r = f.result(&again).await;
+    assert_eq!((r.ledger.ok, r.ledger.taken_over), (3, 3));
+    assert!(r.ledger.text().contains("3 taken over, not run here"));
+    assert!(r
+        .commands
+        .iter()
+        .all(|c| c.taken_from.as_ref() == Some(&first)));
+    assert_eq!(r.legs[0].taken_over.len(), 1);
+    assert_eq!(r.legs[0].taken_over[0].from, first);
+    let note = f.finished(&again).await.note.unwrap();
+    let says = format!("3 of 3 results taken over, not run here: 3 from {first}");
+    assert!(note.contains(&says), "{note}");
+    let page = get(&f.core, &format!("/jobs/{again}")).await.text;
+    assert!(
+        page.contains(&format!("not run here, passed in {first}")),
+        "{page}"
+    );
+    // A test script changed: everything runs.
+    let job = run(harness.as_str()).await;
+    assert_eq!(ran(&f, &job), ["/bin/t1", "host:t2.py", "odd"]);
+    // A file only host tests can read: those run, and what is no program of
+    // the guest by its name.
+    let job = run(krate.as_str()).await;
+    assert_eq!(ran(&f, &job), ["host:t2.py", "odd"]);
+    let r = f.result(&job).await;
+    assert_eq!((r.ledger.ok, r.ledger.taken_over), (3, 1));
+    // A commit the server does not have.
+    let job = run(&gone).await;
+    assert_eq!(ran(&f, &job).len(), 3);
+}
+
+#[tokio::test]
+async fn without_the_setting_or_its_directory_the_whole_tree_counts() {
+    for paths in [vec![], vec!["harness".to_string(), "typo".to_string()]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut f, repo, a) = sharing(tmp.path()).await;
+        let mut cfg = f.core.config().clone();
+        cfg.tasks.guest_test_paths = paths;
+        f.kill("desktop").await;
+        let f = Fleet::start_with(tmp.path(), cfg, &["desktop"], T0 + 60).await;
+        same_images(&f, &a);
+        f.set_plan(&["/bin/t1"]);
+        let other = repo.commit(Some(&a), &[("notes", b"2\n")], "notes");
+        let same = repo.commit(Some(&other), &[], "same");
+        for (sha, runs) in [(&a, 1), (&other, 1), (&same, 0)] {
+            let job = f.lane_run(sha.as_str(), &["x86_64"]).await;
+            f.finished(&job.id).await;
+            assert_eq!(ran(&f, &job.id).len(), runs);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_queue_runs_a_test_that_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, repo, a) = sharing(tmp.path()).await;
+    let harness = repo.commit(Some(&a), &[("harness/run.py", b"2\n")], "harness");
+    let krate = repo.commit(Some(&a), &[("crates/a.rs", b"2\n")], "crate");
+    let same = repo.commit(Some(&a), &[], "same");
+    same_images(&f, &a);
+    let batch = |sha: &Sha| {
+        let spec: JobSpec = serde_json::from_value(
+            serde_json::json!({"kind": "queue-batch", "ref": sha, "arches": ["x86_64"]}),
+        )
+        .unwrap();
+        let f = &f;
+        async move {
+            let job = f.core.create_job(spec, "queue", Default::default()).await;
+            let job = job.unwrap();
+            assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+            (ran(f, &job.id).len(), job.id)
+        }
+    };
+    f.set_plan(&["/bin/t1", "host:t2.py"]);
+    let (n, first) = batch(&a).await;
+    assert_eq!(n, 2);
+    assert_eq!(batch(&harness).await.0, 2);
+    // A leg as a whole: one test that may differ is enough to run it.
+    assert_eq!(batch(&krate).await.0, 2);
+    let (n, job) = batch(&same).await;
+    assert_eq!(n, 0);
+    let r = f.result(&job).await;
+    assert_eq!((r.ledger.ok, r.ledger.taken_over), (2, 2));
+    assert!(r
+        .commands
+        .iter()
+        .all(|c| c.taken_from.as_ref() == Some(&first)));
+    assert_eq!(r.legs[0].taken_over[0].commands.len(), 2);
 }
 
 #[tokio::test]

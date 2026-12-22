@@ -21,6 +21,7 @@ fn leg_view(rec: &JobRec, l: &Leg) -> LegView {
         verdict: l.verdict,
         note: l.note.clone(),
         on_base: l.on_base.clone(),
+        taken_over: Core::taken_over(rec, l),
     }
 }
 
@@ -113,6 +114,9 @@ impl Core {
                 let all = Box::pin(self.ledger_rows(&from)).await?;
                 out.extend(all.into_iter().filter(|r| &r.leg == old).map(|mut r| {
                     r.leg = leg.leg.clone();
+                    if matches!(r.verdict.as_str(), "ok" | "flaky-ok") {
+                        r.taken_from.get_or_insert_with(|| job.clone());
+                    }
                     r
                 }));
                 continue;
@@ -192,7 +196,18 @@ impl Core {
                     Some(CommandVerdict::Unrunnable { .. }) => "unrunnable",
                     _ => "pending",
                 };
+                let took =
+                    |t: &&&super::types::TaskRow| t.spec.commands.iter().any(|x| x.name == c.name);
+                let taken_from = shards.iter().filter(|t| t.meta.taken_from.is_some());
+                let taken_from = taken_from
+                    .filter(took)
+                    .find_map(|t| t.meta.taken_from.as_ref())
+                    .map(super::same::job_of);
+                if let (None, "pending", Some(j)) = (&why, verdict, leg.awaits.get(&c.name)) {
+                    why = Some(format!("waits for the result in {j}"));
+                }
                 out.push(LedgerRow {
+                    taken_from,
                     leg: leg.leg.clone(),
                     arch: leg.arch,
                     command: c.name.clone(),
@@ -215,6 +230,7 @@ impl Core {
                     TaskKind::Build
                 };
                 out.push(LedgerRow {
+                    taken_from: None,
                     leg: leg.leg.clone(),
                     arch: leg.arch,
                     command: f.clone(),

@@ -32,7 +32,7 @@ pub enum WorkCmd {
         #[arg(long, conflicts_with_all = ["suites", "checks", "board"])]
         full: bool,
         /// Run every test again. Without it those that passed for the same
-        /// images are taken over from the job that ran them.
+        /// images and the same test files are taken over from the job that ran them.
         #[arg(long)]
         fresh: bool,
         /// The lane this run is for. Default: the lane branch the commit is
@@ -361,7 +361,17 @@ fn legs_table(legs: &[LegView]) -> String {
             ]
         })
         .collect();
-    table(&["LEG", "RESULT", "KEY", "LEDGER", "NOTE"], &rows)
+    let mut s = table(&["LEG", "RESULT", "KEY", "LEDGER", "NOTE"], &rows);
+    if legs.iter().any(|l| !l.taken_over.is_empty()) {
+        s += "\ntaken over, not run in this job (--fresh runs everything):\n";
+    }
+    for l in legs {
+        for t in &l.taken_over {
+            let (n, names) = (t.commands.len(), t.commands.join(", "));
+            s += &format!("  {}: {n} from {}: {names}\n", l.leg, t.from);
+        }
+    }
+    s
 }
 
 pub fn job_detail(d: &JobDetail) -> String {
