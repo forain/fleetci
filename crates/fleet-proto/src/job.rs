@@ -369,6 +369,11 @@ impl CommandResult {
     }
 }
 
+/// In the detail of an [`InfraCause::ImageMismatch`]: the image set was
+/// dropped from the host's cache since the server heard of it. Nothing
+/// failed; the images have to be made or sent again.
+pub const IMAGES_GONE: &str = "it must be built or fetched here first";
+
 /// Why a task failed, classified by the worker (design 8.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -501,4 +506,8 @@ pub struct TaskView {
     /// Commands of a running test shard that have ended.
     #[serde(default)]
     pub commands_done: u32,
+    /// Waiting tasks: what they wait for, one line per reason, with the
+    /// machines it holds for.
+    #[serde(default)]
+    pub waits: Vec<String>,
 }

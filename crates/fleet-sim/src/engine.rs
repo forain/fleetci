@@ -390,6 +390,7 @@ impl Sim {
             skips: Default::default(),
             config: cfg.sched.clone(),
             build_kinds: Vec::new(),
+            prep: Default::default(),
         };
         if cfg.seed_history {
             for s in &workload.samples {
@@ -787,6 +788,7 @@ impl Sim {
                     max_parallel_builds: m.max_parallel_builds,
                     reserved_cpus: 0,
                     disk_floor_gb: m.disk_floor_gb,
+                    disk_headroom_mb: 0,
                     farm_roots: vec!["/farm".to_string()],
                     protected_paths: vec![],
                     never_reboot: false,

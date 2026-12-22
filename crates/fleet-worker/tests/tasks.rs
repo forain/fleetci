@@ -13,7 +13,7 @@ use fleet_worker::guard::FsGuard;
 use fleet_worker::outbox::seq_of;
 use fleet_worker::store::{ArtifactStore, HttpStoreCfg, MemoryStore, StoreError};
 use fleet_worker::tasks::{CheckCfg, RunnerConfig, RunnerHooks};
-use fleet_worker::workspace::TaskHooks;
+use fleet_worker::workspace::{CacheNeed, TaskHooks};
 use fleet_worker::{
     memory_transport, shutdown_pair, MemoryPeer, ShutdownTrigger, Worker, WorkerOptions,
 };
@@ -557,6 +557,7 @@ impl Host {
                     max_parallel_builds: 2,
                     reserved_cpus: 0,
                     disk_floor_gb: 0,
+                    disk_headroom_mb: 0,
                     farm_roots: vec![farm.to_str().unwrap().to_string()],
                     protected_paths: vec![],
                     never_reboot: false,
@@ -1908,24 +1909,45 @@ async fn low_disk_collects_the_cache_but_not_pinned_keys() {
     let cache = h.cache();
     assert!(cache.lookup(&h.id(&k1, None)).is_some() && cache.lookup(&h.id(&k2, None)).is_some());
 
+    // Room for the next task: the older set goes, however much is asked for;
+    // the one used last stays as the base of the next transfer.
+    {
+        let hooks = RunnerHooks::new(
+            h.cfg.clone(),
+            PathBuf::from(EXE),
+            "desk",
+            h.state.clone(),
+            None,
+        );
+        let guard = FsGuard::new(&[h.farm.to_str().unwrap()], &[]);
+        hooks.gc(&guard, &[], CacheNeed::Room(1));
+        assert!(cache.lookup(&h.id(&k1, None)).is_none(), "the oldest goes");
+        hooks.gc(&guard, &[], CacheNeed::Room(u64::MAX));
+        assert!(cache.lookup(&h.id(&k2, None)).is_some());
+        // Back as it was.
+        let sha = std::mem::replace(&mut h.sha, git(&m, &["rev-parse", "HEAD~1"]));
+        assert_eq!(h.build().await, k1);
+        h.sha = sha;
+    }
+
     // The hooks' low-disk pass with a target of nothing: everything goes
     // except the key a held task names.
     let mut cfg = h.cfg.clone();
     cfg.artifact_cache_lowdisk_gb = Some(0);
     let hooks = RunnerHooks::new(cfg, PathBuf::from(EXE), "desk", h.state.clone(), None);
     let guard = FsGuard::new(&[h.farm.to_str().unwrap()], &[]);
-    hooks.gc(&guard, std::slice::from_ref(&k2), true);
+    hooks.gc(&guard, std::slice::from_ref(&k2), CacheNeed::LowDisk);
     assert!(
         cache.lookup(&h.id(&k1, None)).is_none(),
         "unpinned key evicted"
     );
     assert!(cache.lookup(&h.id(&k2, None)).is_some(), "pinned key kept");
     // The routine pass stays within the size limit and removes nothing here.
-    hooks.gc(&guard, &[], false);
+    hooks.gc(&guard, &[], CacheNeed::Limit);
     assert!(cache.lookup(&h.id(&k2, None)).is_some());
     // A guard that does not cover the cache deletes nothing.
     let elsewhere = FsGuard::new(&[h.base.join("state").to_str().unwrap()], &[]);
-    hooks.gc(&elsewhere, &[], true);
+    hooks.gc(&elsewhere, &[], CacheNeed::LowDisk);
     assert!(cache.lookup(&h.id(&k2, None)).is_some());
     // Outside the cache nothing was touched.
     assert!(h.mirror().join("kernel/main.rs").is_file());

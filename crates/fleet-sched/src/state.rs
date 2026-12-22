@@ -157,6 +157,38 @@ pub struct SchedState {
     /// A pair that is not listed is a cold build.
     #[serde(default)]
     pub build_kinds: Vec<BuildKindOf>,
+    /// Disk the task needs that gets a shard its images.
+    #[serde(default)]
+    pub prep: PrepNeeds,
+}
+
+/// Free disk, above the host's floor, that a build or a transfer needs
+/// before it may start. A shard only goes to a host where the task that
+/// gets it its images can start as well: else it would wait there for ever.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrepNeeds {
+    pub build_disk_mb: u64,
+    /// A whole image set.
+    pub fetch_disk_mb: u64,
+    /// A transfer to a host that has an image set of the arch already: only
+    /// the blocks it lacks are written.
+    pub fetch_delta_disk_mb: u64,
+}
+
+impl PrepNeeds {
+    /// What a transfer of an image set to `host` needs.
+    pub fn fetch_mb(&self, host: &HostState, arch: Arch) -> u64 {
+        let base = host
+            .local_artifacts
+            .iter()
+            .any(|a| a.arch == arch && a.board.is_none());
+        if base {
+            self.fetch_delta_disk_mb.min(self.fetch_disk_mb)
+        } else {
+            self.fetch_disk_mb
+        }
+    }
 }
 
 /// The kind of build `key` is on `machine`.

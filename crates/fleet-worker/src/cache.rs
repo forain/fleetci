@@ -586,6 +586,11 @@ impl Cache {
         out
     }
 
+    /// The key of the image set used last.
+    pub fn newest(&self) -> Option<BuildKey> {
+        self.entries().pop().map(|e| e.2)
+    }
+
     /// The entries of one arch and board; their size only on request.
     fn entries_of(&self, arch: Arch, board: &str, sized: bool) -> Vec<Entry> {
         let Ok(keys) = std::fs::read_dir(self.root.join(arch.as_str()).join(board)) else {

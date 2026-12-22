@@ -16,7 +16,7 @@ use crate::metrics::MetricsCfg;
 use crate::outbox::Outbox;
 use crate::scrub::Scrubber;
 use crate::transport::{Connection, Connector};
-use crate::workspace::{self, NoHooks, TaskHooks, Workspace};
+use crate::workspace::{self, CacheNeed, NoHooks, TaskHooks, Workspace};
 use fleet_proto::{
     InfraCause, MachineId, MachineInfo, MachinePolicy, ScrubConfig, ServerMsg, Snapshot, TaskId,
     TaskOutcome, TaskResult, TaskSpec, Ts, WorkerMsg, PROTO_VERSION,
@@ -274,6 +274,8 @@ pub struct Worker {
     scrubber: Arc<Scrubber>,
     scrub_tx: watch::Sender<Arc<Scrubber>>,
     monitor_cfg: watch::Sender<MonitorCfg>,
+    /// Room above the floor the largest task needs; from the policy.
+    disk_headroom_mb: u64,
     host: watch::Receiver<HostState>,
     groups: TaskGroups,
     exec_opts: ExecOpts,
@@ -347,6 +349,7 @@ impl Worker {
                 ..crate::metrics::machine_info(&opts.name)
             },
             disk_floor_gb: opts.disk_floor_gb,
+            disk_headroom_mb: 0,
             opts,
             outbox,
             guard,
@@ -543,6 +546,7 @@ impl Worker {
             tracing::warn!("the policy has no usable farm root: every task will be refused");
         }
         self.disk_floor_gb = policy.disk_floor_gb;
+        self.disk_headroom_mb = policy.disk_headroom_mb;
         self.opts.hooks.policy(policy);
         self.monitor_cfg.send_modify(|m| {
             m.metrics.farm_roots = self.guard.roots().to_vec();
@@ -831,23 +835,40 @@ impl Worker {
         }
     }
 
-    /// Low disk: cut the worker's own artifact cache down (design 10.5,
-    /// policy 4.14). Keys of the tasks held here stay. Nothing outside the
-    /// cache and the workspaces is ever collected.
+    /// Cuts the worker's own artifact cache down when the disk is low, or
+    /// when the largest task of this machine would not find room (design
+    /// 10.5, policy 4.14): the server offers no task the disk has no room
+    /// for, so nothing else would ever free it. Keys of the tasks held here
+    /// stay. Nothing outside the cache and the workspaces is collected.
     fn collect_cache_if_low(&mut self) {
-        let low = self
-            .host
-            .borrow()
-            .health
-            .flags
-            .contains(&fleet_proto::HealthFlag::Lowdisk);
+        let need = {
+            let host = self.host.borrow();
+            let low = host
+                .health
+                .flags
+                .contains(&fleet_proto::HealthFlag::Lowdisk);
+            let want = self.disk_floor_gb as u64 * 1024 + self.disk_headroom_mb;
+            let short = self
+                .guard
+                .roots()
+                .first()
+                .and_then(|r| host.sample.disks.iter().find(|d| Path::new(&d.root) == r))
+                .map_or(0, |d| want.saturating_sub(d.free_mb));
+            if low {
+                Some(CacheNeed::LowDisk)
+            } else if self.disk_headroom_mb > 0 && short > 0 {
+                Some(CacheNeed::Room(short << 20))
+            } else {
+                None
+            }
+        };
         let due = self
             .lowdisk_gc_at
             .map(|t| t.elapsed() >= Duration::from_secs(60))
             .unwrap_or(true);
-        if !low || !due {
+        let Some(need) = need.filter(|_| due) else {
             return;
-        }
+        };
         self.lowdisk_gc_at = Some(Instant::now());
         let pinned: Vec<fleet_proto::BuildKey> = self
             .active
@@ -856,7 +877,7 @@ impl Worker {
             .collect();
         let hooks = self.opts.hooks.clone();
         let guard = self.guard.clone();
-        tokio::task::spawn_blocking(move || hooks.gc(&guard, &pinned, true));
+        tokio::task::spawn_blocking(move || hooks.gc(&guard, &pinned, need));
     }
 
     fn begin_shutdown(&mut self) {

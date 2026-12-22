@@ -620,3 +620,163 @@ async fn a_repeated_command_passes_with_all_its_runs_and_shows_them() {
     let job = f.lane_run(SHA_B, &["x86_64"]).await;
     assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
 }
+
+// ---- nothing waits for ever beside an idle machine
+
+fn detail_of(f: &Fleet, job: &Job) -> impl std::future::Future<Output = JobDetail> {
+    let core = f.core.clone();
+    let path = format!("/api/v1/jobs/{}", job.id);
+    async move { get(&core, &path).await.parse() }
+}
+
+/// pi1 has room for a shard, but not for the images it would have to be
+/// sent. It got shards that waited for that transfer for ever.
+#[tokio::test]
+async fn a_shard_never_waits_for_a_transfer_that_has_no_room() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |c| {
+        c.tasks.shard_disk_mb = 5_120;
+        c.tasks.fetch_disk_mb = 7_168;
+    })
+    .await;
+    f.disks
+        .lock()
+        .unwrap()
+        .insert("pi1".into(), 20 * 1024 + 7_000);
+    f.beat().await;
+    // The others are full of work, so pi1 looks like the best machine.
+    for m in ["desktop", "mac"] {
+        post(&f.core, &format!("/api/v1/machines/{m}/drain"), "").await;
+    }
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    post(&f.core, "/api/v1/machines/mac/undrain", "").await;
+    // The tick notices it; nothing else does here.
+    f.advance(5).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert!(f.offers_of(&job.id, TaskKind::FetchArtifact).is_empty());
+}
+
+#[tokio::test]
+async fn a_shard_leaves_a_machine_whose_transfer_can_not_start_any_more() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    // The build that pi1 waits for hangs.
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::Build => Do::Hold,
+        _ => Do::Send,
+    });
+    f.set_plan(&["t1"]);
+    let job = f
+        .submit(serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["aarch64"], "machine": "pi1"}))
+        .await;
+    let (on, build) = f
+        .offer_where("the build", |_, s| s.kind == TaskKind::Build)
+        .await;
+    // Its disk fills up while the build runs.
+    f.disks.lock().unwrap().insert("pi1".into(), 21 * 1024);
+    f.advance(1).await;
+    f.release(&on, &build.id);
+    // The job is for pi1 only, so it waits, and everybody can see why.
+    let d = {
+        let mut d = detail_of(&f, &job).await;
+        for _ in 0..200 {
+            let fetch = d
+                .tasks
+                .iter()
+                .find(|t| t.spec.kind == TaskKind::FetchArtifact);
+            if fetch.is_some_and(|t| t.state == TaskState::Queued && t.waits.len() > 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            d = detail_of(&f, &job).await;
+        }
+        d
+    };
+    let waits: Vec<String> = d.tasks.iter().flat_map(|t| t.waits.clone()).collect();
+    let has = |a: &str, b: &str| waits.iter().any(|w| w.contains(a) && w.contains(b));
+    assert!(has("its images on pi1", "(j-"), "{waits:?}");
+    assert!(has("pi1", "lacks disk: 21.0 GB free"), "{waits:?}");
+    assert!(has("desktop, mac", "only for pi1"), "{waits:?}");
+    let idle = events_of(&f.core, "sched.idle-while-work-waits").await;
+    let told = idle.last().expect("the event fires");
+    assert_eq!(told.detail["machines"][0], "pi1");
+    let why = told.detail["tasks"][0]["why"].as_str().unwrap();
+    assert!(why.contains("lacks disk"), "{why}");
+    f.advance(61).await;
+    assert_eq!(events_of(&f.core, "alert.leg-waits").await.len(), 1);
+
+    // The same with a job that may go elsewhere: it does.
+    f.disks.lock().unwrap().clear();
+    f.beat().await;
+    post(&f.core, "/api/v1/machines/mac/drain", "").await;
+    post(&f.core, "/api/v1/machines/desktop/drain", "").await;
+    post(&f.core, "/api/v1/machines/desktop/undrain", "").await;
+    let free = f.lane_run(SHA_B, &["aarch64"]).await;
+    let (on, build) = f
+        .offer_where("the second build", |_, s| {
+            s.job == free.id && s.kind == TaskKind::Build
+        })
+        .await;
+    f.disks.lock().unwrap().insert("pi1".into(), 21 * 1024);
+    f.set_hook(|_, _, _| Do::Send);
+    f.advance(1).await;
+    f.release(&on, &build.id);
+    for _ in 0..10 {
+        f.advance(20).await;
+    }
+    let done = f.finished(&free.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+}
+
+#[tokio::test]
+async fn a_job_for_a_machine_that_may_not_run_it_ends_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |c| {
+        c.skip.push(fleet_server::config::SkipConfig {
+            command: X.into(),
+            class: None,
+            machine: Some("pi1".into()),
+            reason: "no GPU".into(),
+        });
+    })
+    .await;
+    let job = f
+        .submit(serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["aarch64"], "machine": "pi1"}))
+        .await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError));
+    let note = done.note.unwrap();
+    assert!(
+        note.contains("pi1 may not run 1 of the tests: host:x.py (no GPU)"),
+        "{note}"
+    );
+    // Without the pin it runs where it may.
+    let job = f.lane_run(SHA_B, &["aarch64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    assert!(!asked(&f, &job).contains(&"pi1".to_string()));
+}
+
+/// A machine drops image sets to make room. That is no failed attempt.
+#[tokio::test]
+async fn images_dropped_from_a_cache_are_made_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    let n = Arc::new(AtomicU32::new(0));
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard && n.fetch_add(1, Ordering::SeqCst) < 4 {
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::ImageMismatch,
+                detail: format!("no artifact x on this host: {IMAGES_GONE}"),
+            };
+            r.rc = None;
+            r.commands.clear();
+            r.final_lines_seen = false;
+        }
+        Do::Send
+    });
+    f.set_plan(&["t1"]);
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+}

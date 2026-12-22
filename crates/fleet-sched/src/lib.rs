@@ -28,6 +28,8 @@ pub mod skip;
 pub mod state;
 
 #[cfg(test)]
+mod liveness;
+#[cfg(test)]
 pub(crate) mod testkit;
 
 pub use admission::{admit, Adjust, Inadmissible};
@@ -41,7 +43,7 @@ pub use ledger::{
     verdict, verdict_with_skips, CommandVerdict, LedgerError, LedgerOutcome, LedgerVerdict,
     SettledSkip, ShardReport,
 };
-pub use placement::{plan, Decision, PlaceReason, Plan, ReclaimReason, Waiting, WhyNot};
+pub use placement::{plan, Decision, PlaceReason, Plan, ReclaimReason, Stalled, Waiting, WhyNot};
 pub use retry::{
     flaky_rerun_allowed, flaky_rerun_host, infra_retry, Attempt, AttemptOutcome, FlakyHost,
     FlakyHostChoice, RetryDecision,

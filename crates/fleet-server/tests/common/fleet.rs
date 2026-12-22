@@ -33,7 +33,11 @@ pub struct Seen {
     pub renews: Vec<(String, Vec<TaskId>)>,
 }
 
+/// Free MB per machine; the others have plenty.
+pub type Disks = Arc<Mutex<BTreeMap<String, u64>>>;
+
 pub struct Fleet {
+    pub disks: Disks,
     pub core: Arc<Core>,
     pub clock: Arc<ManualClock>,
     pub seen: Arc<Mutex<Seen>>,
@@ -116,12 +120,12 @@ pub fn fake_info(id: &str) -> MachineInfo {
     }
 }
 
-fn fake_snapshot(id: &str, now: Ts) -> Snapshot {
+fn fake_snapshot(id: &str, now: Ts, disks: &Disks) -> Snapshot {
     let mut s = snapshot(id, 5.0, vec![]);
     s.ts = now;
     s.mem_used_mb = 4_000;
     s.mem_free_mb = 60_000;
-    s.disks[0].free_mb = 400_000;
+    s.disks[0].free_mb = *disks.lock().unwrap().get(id).unwrap_or(&400_000);
     s.disks[0].total_mb = 500_000;
     s
 }
@@ -225,6 +229,7 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
 }
 
 struct Worker {
+    disks: Disks,
     id: String,
     core: Arc<Core>,
     clock: Arc<ManualClock>,
@@ -284,7 +289,7 @@ impl Worker {
             other => panic!("no welcome: {other:?}"),
         }
         w.send(WorkerMsg::Heartbeat {
-            snapshot: fake_snapshot(&self.id, self.clock.now()),
+            snapshot: fake_snapshot(&self.id, self.clock.now(), &self.disks),
         });
         let _ = ready.send(());
         let mut held: BTreeMap<TaskId, (TaskSpec, TaskResult)> = BTreeMap::new();
@@ -346,7 +351,7 @@ impl Worker {
                         break;
                     }
                     Some(Ctl::Beat) => {
-                        let mut snapshot = fake_snapshot(&self.id, self.clock.now());
+                        let mut snapshot = fake_snapshot(&self.id, self.clock.now(), &self.disks);
                         snapshot.running_tasks = held.keys().cloned().collect();
                         w.send(WorkerMsg::Heartbeat { snapshot });
                     }
@@ -392,6 +397,7 @@ impl Fleet {
         let clock = Arc::new(ManualClock::new(start));
         let core = Core::open(cfg, clock.clone()).await.unwrap();
         let mut f = Fleet {
+            disks: Disks::default(),
             core,
             clock,
             seen: Arc::default(),
@@ -421,6 +427,7 @@ impl Fleet {
         let (tx, rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let w = Worker {
+            disks: self.disks.clone(),
             id: name.to_string(),
             core: self.core.clone(),
             clock: self.clock.clone(),

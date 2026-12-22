@@ -53,27 +53,48 @@ impl Core {
             for d in &plan.decisions {
                 self.apply(eng, &state, d, now).await?;
             }
-            let idle = plan.idle_while_work_waits.clone();
-            if idle != eng.idle && !idle.is_empty() {
+            let mut idle = plan.idle_while_work_waits.clone();
+            for x in &plan.stalled {
+                let empty = state.host(&x.machine).is_some_and(|h| h.active.is_empty());
+                if empty && !idle.contains(&x.machine) {
+                    idle.push(x.machine.clone());
+                }
+            }
+            let stalled: Vec<(TaskId, MachineId)> = plan
+                .stalled
+                .iter()
+                .map(|x| (x.task.clone(), x.machine.clone()))
+                .collect();
+            let any = !idle.is_empty() || !stalled.is_empty();
+            if any && (idle != eng.idle || stalled != eng.stalled) {
+                let tasks: Vec<_> = plan
+                    .stalled
+                    .iter()
+                    .map(
+                        |x| json!({"task": x.task, "machine": x.machine, "why": x.why.to_string()}),
+                    )
+                    .collect();
                 self.emit_full(
                     "sched.idle-while-work-waits",
                     None,
                     None,
                     None,
                     "scheduler",
-                    json!({"machines": idle}),
+                    json!({"machines": idle, "tasks": tasks}),
                 )
                 .await?;
             }
+            eng.stalled = stalled;
             eng.idle = idle;
             eng.waiting = plan
                 .waiting
                 .into_iter()
                 .map(|w| (w.task.clone(), w))
                 .collect();
+            let freed = self.leave_dead_ends(eng, &state, now).await?;
             // A machine that was opened again can take what just waited.
             let opened = self.release_strays(eng, now).await?;
-            if eng.task_job.len() == before && !opened {
+            if eng.task_job.len() == before && !opened && !freed {
                 break;
             }
         }
@@ -110,6 +131,20 @@ impl Core {
         Ok(())
     }
 
+    /// Disk a transfer of an image set of `arch` to `machine` needs.
+    fn fetch_disk_mb(&self, eng: &Engine, machine: &MachineId, arch: fleet_proto::Arch) -> u64 {
+        let td = &self.cfg.tasks;
+        let base = eng
+            .host_arts
+            .iter()
+            .any(|(m, a)| m == machine && a.arch == arch && a.board.is_none());
+        if base {
+            td.fetch_delta_disk_mb.min(td.fetch_disk_mb)
+        } else {
+            td.fetch_disk_mb
+        }
+    }
+
     /// Unblocks tasks whose dependencies are done and drops bindings to
     /// tasks that are gone.
     async fn refresh(&self, eng: &mut Engine, now: Ts) -> Result<()> {
@@ -134,6 +169,25 @@ impl Core {
             })
             .map(|(v, _)| v.id)
             .collect();
+        // A waiting transfer needs less disk once the host has an image set
+        // to build on, and more again when that was dropped.
+        let mut resize = Vec::new();
+        for t in eng.all_tasks() {
+            let r = &t.spec.requirements;
+            let waits = matches!(t.state, TaskState::Queued | TaskState::Blocked);
+            if let (TaskKind::FetchArtifact, true, Some(m)) = (t.spec.kind, waits, &r.pin) {
+                let mb = self.fetch_disk_mb(eng, m, r.arch);
+                if mb != r.disk_mb {
+                    resize.push((t.id().clone(), mb));
+                }
+            }
+        }
+        for (id, mb) in resize {
+            if let Some(t) = eng.task_mut(&id) {
+                t.spec.requirements.disk_mb = mb;
+            }
+            self.save_t(eng, &id).await?;
+        }
         let mut acts = Vec::new();
         for t in eng.all_tasks() {
             if t.state == TaskState::Queued
@@ -278,6 +332,90 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    /// Frees what waits for something that will not happen.
+    ///
+    /// - A shard bound to a machine whose build or transfer no machine can
+    ///   start (the machine ran out of disk since, say) is placed again,
+    ///   and stays away from that machine for a while. Transient trouble
+    ///   gets [`PREP_GRACE_S`] first.
+    /// - A shard of a job for one machine that this machine may never run
+    ///   ends its leg: that was asked for and cannot be done.
+    ///
+    /// True when something is to be placed again.
+    async fn leave_dead_ends(&self, eng: &mut Engine, state: &SchedState, now: Ts) -> Result<bool> {
+        let nowhere = |eng: &Engine, id: &TaskId| {
+            eng.task(id)
+                .is_some_and(|t| t.state == TaskState::Queued && now - t.created >= PREP_GRACE_S)
+                && eng.waiting.get(id).is_some_and(|w| w.intended.is_none())
+        };
+        let mut free: Vec<(TaskId, MachineId, TaskId)> = Vec::new();
+        for t in eng.all_tasks().filter(|t| is_bound(t)) {
+            let (Some(on), Some(prep)) = (&t.meta.bound, &t.meta.wait_for) else {
+                continue;
+            };
+            if t.spec.requirements.pin.as_ref() == Some(on) {
+                continue; // it has nowhere else to go
+            }
+            // The transfer itself, or the build a transfer waits for.
+            let build = eng.task(prep).and_then(|p| p.spec.depends_on.first());
+            if nowhere(eng, prep) || build.is_some_and(|b| nowhere(eng, b)) {
+                free.push((t.id().clone(), on.clone(), prep.clone()));
+            }
+        }
+        for (id, on, prep) in &free {
+            let why = eng.waiting.get(prep).and_then(|w| {
+                let (_, why) = w.why.iter().find(|(m, _)| m == on)?;
+                Some(why.to_string())
+            });
+            let Some(t) = eng.task_mut(id) else { continue };
+            t.meta.bound = None;
+            t.meta.wait_for = None;
+            t.spec.depends_on.clear();
+            t.meta.refused.retain(|(m, _)| m != on);
+            t.meta.refused.push((on.clone(), now + DEAD_END_S));
+            let job = t.spec.job.clone();
+            self.save_t(eng, id).await?;
+            self.emit_full(
+                "task.unbound",
+                Some(on),
+                Some(&job),
+                Some(id),
+                "scheduler",
+                json!({"waited_for": prep, "why": why}),
+            )
+            .await?;
+        }
+        let mut never: Vec<(JobId, String, String)> = Vec::new();
+        for t in eng.all_tasks() {
+            let only = eng
+                .jobs
+                .get(&t.spec.job)
+                .and_then(|j| j.job.spec.machine.as_ref());
+            let (true, Some(m)) = (t.state == TaskState::Queued, only) else {
+                continue;
+            };
+            let class = state.host(m).map(|h| &h.class);
+            let bad: Vec<String> = t
+                .spec
+                .commands
+                .iter()
+                .filter_map(|c| {
+                    let why = eng.skips.skip_reason(&c.name, class?, Some(m))?;
+                    Some(format!("{} ({why})", c.name))
+                })
+                .collect();
+            if !bad.is_empty() {
+                let note = super::flow::may_not_run(m, &bad);
+                never.push((t.spec.job.clone(), t.meta.leg.clone(), note));
+            }
+        }
+        for (job, leg, note) in never {
+            self.finish_leg(eng, &job, &leg, Verdict::InfraError, Some(note), now)
+                .await?;
+        }
+        Ok(!free.is_empty())
     }
 
     /// Opens every machine held for shards that run alone that none of them
@@ -516,6 +654,11 @@ impl Core {
             hosts,
             queued,
             build_kinds,
+            prep: fleet_sched::state::PrepNeeds {
+                build_disk_mb: self.cfg.tasks.build_disk_mb,
+                fetch_disk_mb: self.cfg.tasks.fetch_disk_mb,
+                fetch_delta_disk_mb: self.cfg.tasks.fetch_delta_disk_mb,
+            },
             history: eng.history.clone(),
             speeds: eng.speeds.clone(),
             skips: eng.skips.clone(),
@@ -1008,6 +1151,8 @@ impl Core {
         let mut f = self.new_task(job, TaskKind::FetchArtifact, &s.meta.leg, now);
         f.spec.key = Some(key);
         f.spec.requirements.pin = Some(machine.clone());
+        // With an image set there already only the missing blocks are written.
+        f.spec.requirements.disk_mb = self.fetch_disk_mb(eng, machine, arch);
         if let Some(dep) = dep {
             f.spec.depends_on = vec![dep];
             f.state = TaskState::Blocked;
@@ -1144,6 +1289,12 @@ impl Core {
 }
 
 /// A shard that waits for a build or fetch on the host it is bound to.
-fn is_bound(t: &TaskRow) -> bool {
+/// How long a build or transfer may find no machine before the shards that
+/// wait for it are placed again.
+const PREP_GRACE_S: i64 = 30;
+/// How long a shard then stays away from that machine.
+const DEAD_END_S: i64 = 600;
+
+pub(super) fn is_bound(t: &TaskRow) -> bool {
     t.state == TaskState::Queued && t.meta.wait_for.is_some()
 }

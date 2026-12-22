@@ -196,6 +196,7 @@ impl TaskRow {
             remaining_s: None,
             late: false,
             commands_done: 0,
+            waits: Vec::new(),
         }
     }
 }

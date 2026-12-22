@@ -25,6 +25,7 @@ pub fn policy(root: &str) -> MachinePolicy {
         max_parallel_builds: 1,
         reserved_cpus: 0,
         disk_floor_gb: 20,
+        disk_headroom_mb: 0,
         farm_roots: vec![root.to_string()],
         protected_paths: vec!["/protected".to_string()],
         never_reboot: false,

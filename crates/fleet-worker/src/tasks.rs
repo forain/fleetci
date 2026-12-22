@@ -25,7 +25,7 @@ use crate::ledger::{self, LedgerObserver, LedgerParser, RunEnd};
 use crate::lock3::{self, Lock3Cfg};
 use crate::skips::HostRows;
 use crate::store::{self, ArtifactStore, HttpStore, HttpStoreCfg, StoreError};
-use crate::workspace::{LineObserver, PrepareError, TaskHooks, Workspace};
+use crate::workspace::{CacheNeed, LineObserver, PrepareError, TaskHooks, Workspace};
 use fleet_proto::{
     Arch, ArtifactFile, ArtifactKind, ArtifactRecord, BuildKey, CommandStatus, InfraCause,
     KeyInput, MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec,
@@ -565,15 +565,23 @@ impl TaskHooks for RunnerHooks {
         *self.policy.lock().expect("policy lock") = Some(policy.clone());
     }
 
-    fn gc(&self, guard: &FsGuard, pinned: &[BuildKey], lowdisk: bool) {
+    fn gc(&self, guard: &FsGuard, pinned: &[BuildKey], need: CacheNeed) {
         let cache = self.cfg.cache();
-        let target = lowdisk.then(|| self.cfg.lowdisk_bytes());
-        match cache.evict(guard, pinned, target) {
+        let mut pinned = pinned.to_vec();
+        let target = match need {
+            CacheNeed::Limit => None,
+            CacheNeed::LowDisk => Some(self.cfg.lowdisk_bytes()),
+            CacheNeed::Room(bytes) => {
+                pinned.extend(cache.newest());
+                Some(cache.size().saturating_sub(bytes))
+            }
+        };
+        match cache.evict(guard, &pinned, target) {
             Ok(ev) if !ev.removed.is_empty() => tracing::info!(
                 removed = ev.removed.len(),
                 before_mb = ev.bytes_before >> 20,
                 after_mb = ev.bytes_after >> 20,
-                lowdisk,
+                ?need,
                 "artifact cache collected"
             ),
             Ok(_) => {}
@@ -1977,7 +1985,8 @@ impl Runner {
                 (
                     InfraCause::ImageMismatch,
                     format!(
-                        "no artifact {id} on this host: it must be built or fetched here first"
+                        "no artifact {id} on this host: {}",
+                        fleet_proto::IMAGES_GONE
                     ),
                 )
             });

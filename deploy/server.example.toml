@@ -101,6 +101,7 @@ build_cpus          = 2
 build_mem_mb        = 4096
 build_disk_mb       = 20480
 fetch_disk_mb       = 7168    # room to receive one image set
+fetch_delta_disk_mb = 2048    # ... when the host has one already: only what differs is written
 check_cpus          = 2
 check_mem_mb        = 4096
 check_disk_mb       = 4096

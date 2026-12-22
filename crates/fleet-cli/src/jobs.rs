@@ -380,6 +380,16 @@ pub fn job_detail(d: &JobDetail) -> String {
         ],
         &rows,
     );
+    let waiting: Vec<_> = d.tasks.iter().filter(|t| !t.waits.is_empty()).collect();
+    if !waiting.is_empty() {
+        s += "\nwaiting for:\n";
+        for t in waiting {
+            s += &format!("  {}\n", t.spec.id);
+            for w in &t.waits {
+                s += &format!("    {w}\n");
+            }
+        }
+    }
     s
 }
 

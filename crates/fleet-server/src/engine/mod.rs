@@ -91,6 +91,8 @@ pub struct Engine {
     /// The last tick's balance metric and waiting reasons.
     pub(crate) idle: Vec<MachineId>,
     pub(crate) waiting: BTreeMap<TaskId, Waiting>,
+    /// Tasks nobody can take, beside empty machines, in the last tick.
+    pub(crate) stalled: Vec<(TaskId, MachineId)>,
     /// Running tasks their machine's last heartbeat did not list, with the
     /// number of heartbeats in a row.
     pub(crate) absent: BTreeMap<TaskId, u32>,

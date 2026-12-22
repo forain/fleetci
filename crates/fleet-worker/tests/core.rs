@@ -95,6 +95,7 @@ impl Harness {
             max_parallel_builds: 2,
             reserved_cpus: 0,
             disk_floor_gb: 0,
+            disk_headroom_mb: 0,
             farm_roots: vec![self.farm.to_str().unwrap().to_string()],
             protected_paths: vec![],
             never_reboot: false,

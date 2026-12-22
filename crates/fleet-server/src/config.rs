@@ -178,6 +178,9 @@ pub struct TaskDefaults {
     pub build_disk_mb: u64,
     /// Room a host needs to receive one image set.
     pub fetch_disk_mb: u64,
+    /// ... and what the same takes when the host has an image set of the
+    /// architecture already: only the blocks it lacks are written.
+    pub fetch_delta_disk_mb: u64,
     pub check_cpus: u32,
     pub check_mem_mb: u64,
     pub check_disk_mb: u64,
@@ -211,6 +214,23 @@ pub struct AcceptedSkip {
 }
 
 impl TaskDefaults {
+    /// The free disk above its floor a machine needs for its largest task.
+    pub fn headroom_mb(&self, m: &MachineConfig) -> u64 {
+        use MachineTag::*;
+        let has = |t: &[MachineTag]| t.iter().any(|t| m.tags.contains(t));
+        let mut need = 0;
+        if has(&[TesterX86, TesterA64]) {
+            need = self.shard_disk_mb;
+            if m.policy.receives_images {
+                need += self.fetch_delta_disk_mb;
+            }
+        }
+        if has(&[BuilderX86, BuilderA64, OverflowBuilderA64]) {
+            need = need.max(self.build_disk_mb);
+        }
+        need
+    }
+
     /// Whether the command has to run alone on its machine.
     pub fn runs_alone(&self, c: &PlannedCommand) -> bool {
         self.exclusive_commands
@@ -241,6 +261,7 @@ impl Default for TaskDefaults {
             build_mem_mb: 4096,
             build_disk_mb: 20 * 1024,
             fetch_disk_mb: 7 * 1024,
+            fetch_delta_disk_mb: 2 * 1024,
             accepted_skips: Vec::new(),
             exclusive_commands: Vec::new(),
             check_cpus: 2,

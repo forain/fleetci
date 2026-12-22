@@ -127,6 +127,18 @@ pub trait LineObserver: Send {
     fn finish(&mut self, result: &mut TaskResult);
 }
 
+/// Why the artifact cache is to be cut down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheNeed {
+    /// The routine pass: down to the configured size.
+    Limit,
+    /// The disk is below its floor: down to the configured low-disk size.
+    LowDisk,
+    /// The next task would not find room: this many bytes less, but the
+    /// image set used last stays, as the base of the next transfer.
+    Room(u64),
+}
+
 /// Task-kind specific behaviour around the generic executor. The default
 /// does nothing: the task runs in an empty workspace.
 ///
@@ -167,9 +179,8 @@ pub trait TaskHooks: Send + Sync + 'static {
 
     /// Collects what the hooks keep on disk beyond task workspaces (the
     /// artifact cache, design 10.5). `pinned` are the build keys of the
-    /// tasks this worker holds; `lowdisk` asks for more than the routine
-    /// pass. Runs on a blocking thread; deletions go through `guard`.
-    fn gc(&self, _guard: &FsGuard, _pinned: &[BuildKey], _lowdisk: bool) {}
+    /// tasks this worker holds; `need` says how much has to go. Runs on a blocking thread; deletions go through `guard`.
+    fn gc(&self, _guard: &FsGuard, _pinned: &[BuildKey], _need: CacheNeed) {}
 }
 
 /// No preparation, no ledger.

@@ -148,6 +148,39 @@ pub enum WhyNot {
     },
 }
 
+impl std::fmt::Display for WhyNot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let min = |s: &f64| (s / 60.0).ceil().max(1.0);
+        match self {
+            WhyNot::Ineligible { reason } => reason.fmt(f),
+            WhyNot::Inadmissible { reason } => reason.fmt(f),
+            WhyNot::Busy { free_in_s } => {
+                write!(f, "is busy, free in about {} min", min(free_in_s))
+            }
+            WhyNot::Draining { free_in_s } => {
+                write!(f, "is being emptied for it, about {} min", min(free_in_s))
+            }
+            WhyNot::AwaitingPreemption => write!(f, "is stopping background work for it"),
+            WhyNot::LaterFinish { finish_s } => {
+                write!(f, "would be done later, in {} min", min(finish_s))
+            }
+            WhyNot::TooSlow {
+                finish_s,
+                best_finish_s,
+            } => write!(
+                f,
+                "is free but slow: done in {} min, elsewhere in {} min",
+                min(finish_s),
+                min(best_finish_s)
+            ),
+            WhyNot::Avoided => write!(f, "gave no result last time, used only if no other can"),
+            WhyNot::NoBuildEstimate { .. } => write!(f, "has no known time for this build"),
+            WhyNot::OverflowNotNeeded { .. } => write!(f, "is not needed for the build"),
+            WhyNot::Reserved { by } => write!(f, "is kept for {by}"),
+        }
+    }
+}
+
 /// A queued task that stays queued after this tick, with the reason per machine.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Waiting {
@@ -174,6 +207,20 @@ pub struct Plan {
     /// task back for a faster host is the better plan, and the reason shows
     /// up as [`WhyNot::TooSlow`] instead.
     pub idle_while_work_waits: Vec<MachineId>,
+    /// Tasks that no machine can take now, with the machine that should: an
+    /// empty one with something about itself in the way (its disk, its
+    /// health), or the one the task is pinned to, which may not run it.
+    /// Nothing the scheduler does ends this: a person has to see it.
+    #[serde(default)]
+    pub stalled: Vec<Stalled>,
+}
+
+/// One entry of [`Plan::stalled`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stalled {
+    pub task: TaskId,
+    pub machine: MachineId,
+    pub why: WhyNot,
 }
 
 impl Plan {
@@ -576,6 +623,49 @@ fn quiet_choice(works: &[Work<'_>], spec: &TaskSpec, cands: &mut Vec<Candidate>)
     }
 }
 
+/// [`admit`] for the task and for the build or transfer it needs first on
+/// this host, unless that is under way there already.
+fn admit_ready(
+    state: &SchedState,
+    task: &QueuedTask,
+    host: &HostState,
+    image: ImageSource,
+    adjust: &Adjust,
+) -> Result<(), Inadmissible> {
+    let spec = &task.spec;
+    let prep_mb = match image {
+        _ if spec.kind != TaskKind::TestShard => 0,
+        ImageSource::None | ImageSource::Local => 0,
+        ImageSource::BuildHere => state.prep.build_disk_mb,
+        ImageSource::Transfer => state.prep.fetch_mb(host, spec.requirements.arch),
+    };
+    let under_way = || {
+        host.active.iter().any(|t| {
+            matches!(t.spec.kind, TaskKind::Build | TaskKind::FetchArtifact)
+                && same_artifact(&t.spec, spec)
+        })
+    };
+    if prep_mb <= spec.requirements.disk_mb || under_way() {
+        return admit(spec, host, adjust, &state.config, state.now);
+    }
+    let mut both = spec.clone();
+    both.requirements.disk_mb = prep_mb;
+    admit(&both, host, adjust, &state.config, state.now)
+}
+
+/// The host is being emptied for a shard that runs alone, but `task` is of a
+/// higher class (a queue batch beside a lane run): it does not wait for
+/// that. Once the shard has waited for `quiet_patience_s` it does.
+fn outranks_drain(state: &SchedState, task: &QueuedTask, host: &HostState) -> bool {
+    host.shard_lease(state.now).is_some_and(|l| {
+        state.queued.iter().any(|q| {
+            q.spec.id == l.holder
+                && q.class < task.class
+                && state.now - q.created < state.config.quiet_patience_s
+        })
+    })
+}
+
 fn evaluate(
     state: &SchedState,
     task: &QueuedTask,
@@ -591,12 +681,17 @@ fn evaluate(
     let closing = !quiet
         && (w.quiet_placed
             || w.draining.is_some()
-            || host.shard_lease(state.now).is_some()
+            || (host.shard_lease(state.now).is_some() && !outranks_drain(state, task, host))
             || host.active.iter().any(|t| is_quiet_shard(&t.spec)));
     if closing {
         return backfill(state, task, idx, w);
     }
-    let el = eligible(task, host, &state.skips, state.now)
+    let judge = if quiet {
+        eligible
+    } else {
+        eligible_beside_drain
+    };
+    let el = judge(task, host, &state.skips, state.now)
         .map_err(|reason| WhyNot::Ineligible { reason })?;
     // One shard that runs alone may queue behind another.
     if let Some(by) = w.reserved_by.as_ref().filter(|_| !quiet) {
@@ -629,7 +724,7 @@ fn evaluate(
         far: false,
         window: false,
     };
-    let admitted = admit(spec, host, &w.adjust, cfg, state.now);
+    let admitted = admit_ready(state, task, host, el.image, &w.adjust);
     let lease = host.shard_lease(state.now);
     // The host was warm from the work that just ended on it: it cools while
     // it is kept, instead of filling up again. Not for long, though.
@@ -679,7 +774,12 @@ fn evaluate(
                 .map_or(0, |t| t + cfg.quiet_pause_s - state.now)
                 .max(0);
             let patient = state.now - task.created < cfg.quiet_patience_s;
-            if pause > 0 || (delay > cfg.quiet_drain_max_s && patient) {
+            // Work of a higher class wants the host as well.
+            let outranked = state.queued.iter().any(|q| {
+                q.class > task.class && q.spec.requirements.arch == spec.requirements.arch
+            });
+            let not_now = patient && (outranked || delay > cfg.quiet_drain_max_s);
+            if pause > 0 || not_now {
                 return Ok(Candidate {
                     far: true,
                     ..cand(delay.max(pause as f64), false, vec![], false)
@@ -786,11 +886,15 @@ fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
 /// 4. a task above soak that only waits for soak tasks has them preempted;
 ///    a quiet or device task gets its lease and waits for the host to drain.
 ///
-/// Test shards that run alone (quiet shards) go before everything else and
-/// follow [`quiet_choice`]. A host that is emptied for one is held for all
+/// Test shards that run alone (quiet shards) go before everything else of
+/// their class and follow [`quiet_choice`]. A host that is emptied for one is held for all
 /// of them, of any job, and they run back to back; meanwhile other work
 /// still starts there if it ends before the host is empty ([`backfill`]).
 /// Afterwards the host is not emptied again for `quiet_pause_s`.
+///
+/// Work of a higher class (a queue batch) is not held up by a drain, and no
+/// drain begins while it waits, until the shard's job is `quiet_patience_s`
+/// old.
 ///
 /// Bound: once a quiet shard's job is `quiet_patience_s` old and the pause
 /// of a host with its images is over, that host is emptied for it, however
@@ -837,11 +941,13 @@ pub fn plan(state: &SchedState) -> Plan {
     }
 
     let mut queue: Vec<&QueuedTask> = state.queued.iter().collect();
-    // Shards that run alone come first: they are short, they start only on
-    // an empty host, and whatever starts there before them makes them wait.
+    // Within a class, shards that run alone come first: they are short, they
+    // start only on an empty host, and whatever starts there before them
+    // makes them wait.
     queue.sort_by(|a, b| {
-        is_quiet_shard(&b.spec)
-            .cmp(&is_quiet_shard(&a.spec))
+        b.class
+            .cmp(&a.class)
+            .then_with(|| is_quiet_shard(&b.spec).cmp(&is_quiet_shard(&a.spec)))
             .then_with(|| queue_order(a, b))
     });
     // Waiting tasks with their best estimated finish, if any host can take them.
@@ -1075,6 +1181,43 @@ pub fn plan(state: &SchedState) -> Plan {
         waiting.why = why;
         out.waiting.push(waiting);
         still_waiting.push((task, best_finish_s));
+    }
+
+    // Tasks nobody can take beside empty hosts that are in the way
+    // themselves.
+    for w in &out.waiting {
+        if w.intended.is_some() {
+            continue;
+        }
+        let Some(task) = state.queued.iter().find(|q| q.spec.id == w.task) else {
+            continue;
+        };
+        for (machine, why) in &w.why {
+            let empty = works
+                .iter()
+                .any(|x| x.host.id() == machine && x.host.active.is_empty() && x.placed.is_empty());
+            let pinned = task.spec.requirements.pin.as_ref() == Some(machine);
+            let named = match why {
+                WhyNot::Inadmissible { .. } => empty,
+                WhyNot::Ineligible { reason } => {
+                    pinned
+                        && !matches!(
+                            reason,
+                            Ineligible::NotOnline { .. }
+                                | Ineligible::LeaseHeld { .. }
+                                | Ineligible::RetryExcluded
+                        )
+                }
+                _ => false,
+            };
+            if named {
+                out.stalled.push(Stalled {
+                    task: w.task.clone(),
+                    machine: machine.clone(),
+                    why: why.clone(),
+                });
+            }
+        }
     }
 
     // The balance metric: a host that got nothing although starting a task

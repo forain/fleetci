@@ -108,6 +108,56 @@ impl Inadmissible {
     }
 }
 
+impl std::fmt::Display for Inadmissible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let gb = |mb: &i64| *mb as f64 / 1024.0;
+        match self {
+            Inadmissible::NoSnapshot => write!(f, "has not reported yet"),
+            Inadmissible::StaleSnapshot { age_s } => write!(f, "last reported {age_s} s ago"),
+            Inadmissible::Health { flag } => write!(f, "is unwell ({flag:?})"),
+            Inadmissible::OnBattery => write!(f, "runs on battery"),
+            Inadmissible::ThermalNoPerf => write!(f, "is too hot for a test that runs alone"),
+            Inadmissible::PsiMem { some_avg10, limit } => {
+                write!(
+                    f,
+                    "is short of memory (pressure {some_avg10:.0} %, limit {limit:.0} %)"
+                )
+            }
+            Inadmissible::PsiIo { full_avg10, limit } => {
+                write!(
+                    f,
+                    "has a busy disk (pressure {full_avg10:.0} %, limit {limit:.0} %)"
+                )
+            }
+            Inadmissible::NoWorkRoot => write!(f, "reports no disk for its work"),
+            Inadmissible::Disk { free_mb, need_mb } => write!(
+                f,
+                "lacks disk: {:.1} GB free, {:.1} GB needed with its reserve",
+                gb(free_mb),
+                gb(need_mb)
+            ),
+            Inadmissible::Load { load1, limit } => {
+                write!(f, "is loaded ({load1:.1}, limit {limit:.0})")
+            }
+            Inadmissible::MaxGuests { used, limit, .. } => {
+                write!(f, "runs {used} of {limit} guests")
+            }
+            Inadmissible::MaxBuilds { running, limit } => {
+                write!(f, "runs {running} of {limit} builds")
+            }
+            Inadmissible::Memory {
+                free_after_mb,
+                reserve_mb,
+            } => write!(
+                f,
+                "lacks memory: {:.1} GB would be left of the {:.1} GB reserve",
+                gb(free_after_mb),
+                gb(reserve_mb)
+            ),
+        }
+    }
+}
+
 /// The guest limit that holds right now: `max_guests`, halved (but not below
 /// one) while the host is thermally throttled (section 9).
 pub fn guest_limit(host: &HostState) -> u32 {

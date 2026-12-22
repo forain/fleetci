@@ -62,6 +62,36 @@ pub enum Ineligible {
     TooSmall,
 }
 
+impl std::fmt::Display for Ineligible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ineligible::NotOnline { state } => {
+                write!(f, "is {}", format!("{state:?}").to_lowercase())
+            }
+            Ineligible::NotRegistered => write!(f, "has never connected"),
+            Ineligible::ArchAccel => write!(f, "cannot run guests of this architecture"),
+            Ineligible::MissingTag { tag } => write!(f, "has not the role {tag:?}"),
+            Ineligible::SkipListed { command, reason } => {
+                write!(f, "may not run {command}: {reason}")
+            }
+            Ineligible::NotABuilder => write!(f, "does not build the images it would test"),
+            Ineligible::NoImageSource => write!(f, "can neither get nor build the images"),
+            Ineligible::ImageTransferForbidden => write!(f, "receives no images"),
+            Ineligible::NeedsCargo => write!(f, "has no cargo"),
+            Ineligible::NotConfigured { capability } => write!(f, "is not set up for {capability}"),
+            Ineligible::PinnedElsewhere { pin } => write!(f, "the task is only for {pin}"),
+            Ineligible::LeaseHeld { holder, .. } => write!(f, "is held for {holder}"),
+            Ineligible::RetryExcluded => {
+                write!(
+                    f,
+                    "is left out for now: it failed, refused or is in use by the farm scripts"
+                )
+            }
+            Ineligible::TooSmall => write!(f, "is too small"),
+        }
+    }
+}
+
 /// What an eligible host would give the task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Eligible {

@@ -621,6 +621,7 @@ mod tests {
             max_parallel_builds: 1,
             reserved_cpus: 0,
             disk_floor_gb: 20,
+            disk_headroom_mb: 0,
             farm_roots: vec!["/farm".into()],
             protected_paths: vec![],
             never_reboot: false,

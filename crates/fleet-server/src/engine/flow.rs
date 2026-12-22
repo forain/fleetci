@@ -94,6 +94,54 @@ pub fn key_input_diff(plan: &[KeyInput], build: &[KeyInput]) -> Vec<String> {
         .collect()
 }
 
+/// How often a shard may find its images gone before that ends its leg.
+const GONE_MAX: usize = 5;
+
+fn images_gone(r: &TaskResult) -> bool {
+    matches!(
+        &r.outcome,
+        TaskOutcome::Infra { cause: InfraCause::ImageMismatch, detail }
+            if detail.contains(fleet_proto::IMAGES_GONE)
+    )
+}
+
+/// Shards are cut per host class, but rules can name one machine. A shard
+/// whose commands no single machine may run is cut into its commands; one
+/// that no machine at all may run is an error.
+fn split_for_machines(
+    shards: Vec<fleet_sched::Shard>,
+    on: impl Fn(&PlannedCommand) -> BTreeSet<MachineId>,
+) -> std::result::Result<Vec<fleet_sched::Shard>, String> {
+    let mut out = Vec::new();
+    for s in shards {
+        let sets: Vec<BTreeSet<MachineId>> = s.commands.iter().map(&on).collect();
+        if let Some(i) = sets.iter().position(BTreeSet::is_empty) {
+            return Err(format!("no machine may run {}", s.commands[i].name));
+        }
+        let together = sets[0].iter().any(|m| sets.iter().all(|x| x.contains(m)));
+        if together {
+            out.push(s);
+            continue;
+        }
+        let n = s.commands.len() as f64;
+        out.extend(s.commands.into_iter().map(|c| fleet_sched::Shard {
+            commands: vec![c],
+            estimate_s: s.estimate_s / n,
+            self_boots: s.self_boots,
+        }));
+    }
+    Ok(out)
+}
+
+/// The note of a leg whose job names a machine that may not run it.
+pub(super) fn may_not_run(machine: &MachineId, commands: &[String]) -> String {
+    format!(
+        "{machine} may not run {} of the tests: {}",
+        commands.len(),
+        commands.join("; ").chars().take(300).collect::<String>()
+    )
+}
+
 /// A pass that nothing shows to be one is not believed: a worker that does
 /// not read the logs of host commands reports a script that skipped itself
 /// as ok after 0.0 s. It is recorded as a skip, which another machine may
@@ -587,6 +635,17 @@ impl Core {
         Ok(())
     }
 
+    /// How often the shard found its images gone.
+    fn times_gone(eng: &Engine, t: &TaskRow) -> usize {
+        eng.jobs.get(&t.spec.job).map_or(0, |j| {
+            j.tasks
+                .values()
+                .filter(|o| o.lineage() == t.lineage())
+                .filter(|o| o.result.as_ref().is_some_and(images_gone))
+                .count()
+        })
+    }
+
     /// The attempts of one lineage, oldest first.
     fn attempts(eng: &Engine, job: &JobId, lineage: &TaskId) -> Vec<Attempt> {
         let Some(j) = eng.jobs.get(job) else {
@@ -596,6 +655,7 @@ impl Core {
             .tasks
             .values()
             .filter(|t| t.lineage() == lineage && t.state == TaskState::Done && t.result.is_some())
+            .filter(|t| !t.result.as_ref().is_some_and(images_gone))
             .collect();
         done.sort_by_key(|t| task_order(t.id()));
         done.iter()
@@ -895,9 +955,26 @@ impl Core {
             .iter()
             .cloned()
             .partition(|c| self.cfg.tasks.runs_alone(c));
+        let testers = self.testers(arch, None).await;
         let est = Estimator::new(&eng.history, &eng.speeds, &self.cfg.admission);
         let cut_one = |commands: &[PlannedCommand]| {
-            if pin.is_some() {
+            if let Some(m) = &pin {
+                // Rules for the one machine, which the cut by class below
+                // does not know.
+                let bad: Vec<String> = commands
+                    .iter()
+                    .filter_map(|c| {
+                        let why = eng.skips.skip_reason(&c.name, &classes[0].class, Some(m))?;
+                        Some(format!("{} ({why})", c.name))
+                    })
+                    .collect();
+                if !bad.is_empty() {
+                    return Err(if strict {
+                        may_not_run(m, &bad)
+                    } else {
+                        "pinned-host-excluded".to_string()
+                    });
+                }
                 // A re-run on a named host: its class only; what the class
                 // may not run falls back to the normal cut.
                 match plan_shards(commands, &classes[0], &eng.skips, &est) {
@@ -908,20 +985,26 @@ impl Core {
                             .iter()
                             .map(|x| format!("{} ({})", x.command.name, x.reason))
                             .collect();
-                        Err(format!(
-                            "{} may not run {} of the tests: {}",
-                            classes[0].machine,
-                            names.len(),
-                            names.join("; ").chars().take(300).collect::<String>()
-                        ))
+                        Err(may_not_run(&classes[0].machine, &names))
                     }
                     Ok(_) => Err("pinned-host-excluded".to_string()),
                     Err(e) => Err(e.to_string()),
                 }
             } else {
-                plan_shards_for_classes(commands, &classes, &eng.skips, &est)
+                let shards = plan_shards_for_classes(commands, &classes, &eng.skips, &est)
                     .map(|cs| cs.into_iter().flat_map(|c| c.shards).collect::<Vec<_>>())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                split_for_machines(shards, |c| {
+                    testers
+                        .iter()
+                        .filter(|t| {
+                            eng.skips
+                                .skip_reason(&c.name, &t.class, Some(&t.id))
+                                .is_none()
+                        })
+                        .map(|t| t.id.clone())
+                        .collect()
+                })
             }
         };
         let cut: std::result::Result<Vec<(bool, fleet_sched::Shard)>, String> =
@@ -1327,6 +1410,13 @@ impl Core {
                 }
             ) {
                 self.forget_artifact(eng, t, &r.machine).await?;
+            }
+            // The host dropped the images to make room: no fault of anybody
+            // and no attempt, unless it goes on like that.
+            if images_gone(r) && Self::times_gone(eng, t) <= GONE_MAX {
+                let (exclude, avoid) = (t.meta.excluded.clone(), t.meta.avoid.clone());
+                self.respawn(eng, t.id(), exclude, avoid, now).await?;
+                return Ok(());
             }
             // Design 8.5: re-place elsewhere, 2 per host and 3 in total.
             let eligible = match eng

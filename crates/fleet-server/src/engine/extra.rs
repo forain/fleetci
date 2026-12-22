@@ -196,7 +196,8 @@ impl Core {
 
     // -------------------------------------------------- legs nobody can run
 
-    /// Waiting tasks that need something no online machine offers. They
+    /// Waiting tasks that need something no online machine offers, or that
+    /// wait beside an empty machine that cannot take them. They
     /// stay queued: that is no fault of the commit.
     pub(crate) async fn stuck_tasks(&self) -> Vec<Stuck> {
         let machines = self.machine_states().await;
@@ -205,12 +206,21 @@ impl Core {
         eng.all_tasks()
             .filter(|t| t.state == TaskState::Queued && now - t.created >= STUCK_ALERT_S)
             .filter_map(|t| {
-                let why = nobody_can(
-                    &machines,
-                    &t.spec.capability()?,
-                    builder_arch(&t.spec),
-                    t.spec.requirements.pin.as_ref(),
-                )?;
+                let missing = t.spec.capability().and_then(|c| {
+                    nobody_can(
+                        &machines,
+                        &c,
+                        builder_arch(&t.spec),
+                        t.spec.requirements.pin.as_ref(),
+                    )
+                });
+                // Or: beside an empty machine that cannot take it.
+                let why = missing.or_else(|| {
+                    let (_, on) = eng.stalled.iter().find(|(x, _)| x == t.id())?;
+                    let w = eng.waiting.get(t.id())?;
+                    let (_, why) = w.why.iter().find(|(m, _)| m == on)?;
+                    Some(format!("{on} {why}"))
+                })?;
                 Some(Stuck {
                     task: t.id().clone(),
                     job: t.spec.job.clone(),
@@ -219,6 +229,49 @@ impl Core {
                 })
             })
             .collect()
+    }
+
+    /// Why each waiting task of a job does not start: per task one line for
+    /// each reason, naming the machines it holds for.
+    pub(crate) async fn waits_of(
+        &self,
+        rec: &super::types::JobRec,
+    ) -> BTreeMap<TaskId, Vec<String>> {
+        let eng = self.engine.lock().await;
+        let mut out = BTreeMap::new();
+        for t in rec.tasks.values().filter(|t| t.is_open() && !t.is_active()) {
+            let mut lines = Vec::new();
+            if let (Some(on), Some(prep)) = (&t.meta.bound, &t.meta.wait_for) {
+                lines.push(format!("its images on {on} ({prep})"));
+            } else if t.state == TaskState::Blocked {
+                let on: Vec<&str> = t.spec.depends_on.iter().map(|d| d.as_str()).collect();
+                lines.push(format!("{} to end", on.join(", ")));
+            } else if let Some(w) = eng.waiting.get(t.id()) {
+                let mut by_reason: Vec<(String, Vec<&str>)> = Vec::new();
+                for (m, why) in &w.why {
+                    let text = why.to_string();
+                    match by_reason.iter_mut().find(|(r, _)| *r == text) {
+                        Some((_, ms)) => ms.push(m.as_str()),
+                        None => by_reason.push((text, vec![m.as_str()])),
+                    }
+                }
+                // The machine it waits for first.
+                by_reason.sort_by_key(|(_, ms)| {
+                    !w.intended
+                        .as_ref()
+                        .is_some_and(|i| ms.contains(&i.as_str()))
+                });
+                lines.extend(
+                    by_reason
+                        .into_iter()
+                        .map(|(why, ms)| format!("{}: {why}", ms.join(", "))),
+                );
+            } else {
+                lines.push("the next scheduling pass".to_string());
+            }
+            out.insert(t.id().clone(), lines);
+        }
+        out
     }
 
     /// One event per task that got stuck.

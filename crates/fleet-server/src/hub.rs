@@ -133,6 +133,12 @@ impl Core {
     /// into it and loads their persisted runtime state.
     pub async fn open(cfg: ServerConfig, clock: Arc<dyn Clock>) -> Result<Arc<Self>> {
         cfg.validate()?;
+        let mut cfg = cfg;
+        for i in 0..cfg.machines.len() {
+            if cfg.machines[i].policy.disk_headroom_mb == 0 {
+                cfg.machines[i].policy.disk_headroom_mb = cfg.tasks.headroom_mb(&cfg.machines[i]);
+            }
+        }
         let db = Db::open(&cfg.db_path).await?;
         db.sync_machines(&cfg.machines).await?;
         let mut machines = BTreeMap::new();

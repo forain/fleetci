@@ -1,0 +1,1520 @@
+{
+ "now": 1797931158,
+ "hosts": [
+  {
+   "view": {
+    "id": "desktop",
+    "state": "online",
+    "tags": [
+     "builder-x86",
+     "builder-a64",
+     "tester-x86",
+     "tester-a64",
+     "perf-host"
+    ],
+    "policy": {
+     "receives_images": false,
+     "max_guests": 8,
+     "max_parallel_builds": 2,
+     "reserved_cpus": 2,
+     "disk_floor_gb": 20,
+     "farm_roots": [
+      "/farm"
+     ],
+     "protected_paths": [],
+     "never_reboot": false
+    },
+    "info": {
+     "id": "desktop",
+     "arch": "x86_64",
+     "guest_caps": [
+      {
+       "arch": "x86_64",
+       "accel": "kvm"
+      },
+      {
+       "arch": "x86_64",
+       "accel": "tcg"
+      },
+      {
+       "arch": "aarch64",
+       "accel": "tcg"
+      }
+     ],
+     "cpus": 32,
+     "mem_mb": 95670,
+     "os": "test",
+     "worker_version": "0.2.1",
+     "has_cargo": true,
+     "capabilities": [
+      "board:rpi5",
+      "check:rpi5"
+     ]
+    },
+    "snapshot": {
+     "machine": "desktop",
+     "ts": 1797931158,
+     "cpu_pct": 28.399122,
+     "load1": 13.76,
+     "load5": 7.15,
+     "load15": 7.22,
+     "psi": {
+      "cpu_some_avg10": 0.56,
+      "mem_some_avg10": 0.0,
+      "mem_full_avg10": 0.0,
+      "mem_full_avg60": 0.0,
+      "io_some_avg10": 0.0,
+      "io_full_avg10": 0.0,
+      "available": true
+     },
+     "mem_used_mb": 53003,
+     "mem_free_mb": 42667,
+     "swap_used_mb": 0,
+     "disks": [
+      {
+       "root": "/farm",
+       "free_mb": 101212,
+       "total_mb": 1418587
+      }
+     ],
+     "temp_c": null,
+     "throttled": null,
+     "on_ac": null,
+     "running_tasks": [
+      "j-000188.t12",
+      "j-000194.t6"
+     ],
+     "guest_count": 0,
+     "flags": [],
+     "flag_notes": {}
+    },
+    "last_seen": 1797931158,
+    "state_reason": null
+   },
+   "class": "desktop",
+   "active": [
+    {
+     "spec": {
+      "id": "j-000188.t12",
+      "job": "j-000188",
+      "kind": "build",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "requirements": {
+       "arch": "x86_64",
+       "accel": [],
+       "cpus": 8,
+       "mem_mb": 8192,
+       "disk_mb": 10240,
+       "guests": 0,
+       "exclusive": "none",
+       "image_policy": "no-images",
+       "needs_cargo": true,
+       "pin": "desktop"
+      },
+      "depends_on": [],
+      "commands": [],
+      "argv": [],
+      "env": {},
+      "key": "308208c274bf071b",
+      "board": null,
+      "timeout_s": 7200,
+      "command_timeouts": {},
+      "keep": false,
+      "attempt": 1,
+      "upload": false
+     },
+     "state": "running",
+     "class": "lane",
+     "started": 1797931066,
+     "lease_expires": 1797931439
+    },
+    {
+     "spec": {
+      "id": "j-000194.t6",
+      "job": "j-000194",
+      "kind": "build",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "requirements": {
+       "arch": "aarch64",
+       "accel": [],
+       "cpus": 8,
+       "mem_mb": 8192,
+       "disk_mb": 10240,
+       "guests": 0,
+       "exclusive": "none",
+       "image_policy": "no-images",
+       "needs_cargo": true,
+       "pin": "desktop"
+      },
+      "depends_on": [],
+      "commands": [],
+      "argv": [],
+      "env": {},
+      "key": "d95e284c2629220f",
+      "board": null,
+      "timeout_s": 7200,
+      "command_timeouts": {},
+      "keep": false,
+      "attempt": 1,
+      "upload": false
+     },
+     "state": "running",
+     "class": "lane",
+     "started": 1797931065,
+     "lease_expires": 1797931459
+    }
+   ],
+   "leases": [],
+   "local_artifacts": [
+    {
+     "key": "a127b3da1582039d",
+     "arch": "aarch64",
+     "board": null
+    },
+    {
+     "key": "00948f4a36fa2a33",
+     "arch": "aarch64",
+     "board": "rpi5"
+    }
+   ],
+   "transfer_s": null,
+   "last_drain": 1797931065
+  },
+  {
+   "view": {
+    "id": "laptop",
+    "state": "online",
+    "tags": [
+     "builder-x86",
+     "tester-x86",
+     "device-laptop"
+    ],
+    "policy": {
+     "receives_images": false,
+     "max_guests": 4,
+     "max_parallel_builds": 1,
+     "reserved_cpus": 0,
+     "disk_floor_gb": 20,
+     "farm_roots": [
+      "/farm"
+     ],
+     "protected_paths": [],
+     "never_reboot": false
+    },
+    "info": {
+     "id": "laptop",
+     "arch": "x86_64",
+     "guest_caps": [
+      {
+       "arch": "x86_64",
+       "accel": "kvm"
+      },
+      {
+       "arch": "x86_64",
+       "accel": "tcg"
+      },
+      {
+       "arch": "aarch64",
+       "accel": "tcg"
+      }
+     ],
+     "cpus": 8,
+     "mem_mb": 15824,
+     "os": "test",
+     "worker_version": "0.2.1",
+     "has_cargo": true
+    },
+    "snapshot": {
+     "machine": "laptop",
+     "ts": 1797931156,
+     "cpu_pct": 99.31224,
+     "load1": 9.85,
+     "load5": 7.04,
+     "load15": 7.27,
+     "psi": {
+      "cpu_some_avg10": 32.92,
+      "mem_some_avg10": 0.18,
+      "mem_full_avg10": 0.0,
+      "mem_full_avg60": 0.0,
+      "io_some_avg10": 1.77,
+      "io_full_avg10": 0.18,
+      "available": true
+     },
+     "mem_used_mb": 2855,
+     "mem_free_mb": 12969,
+     "swap_used_mb": 344,
+     "disks": [
+      {
+       "root": "/farm",
+       "free_mb": 30561,
+       "total_mb": 185382
+      }
+     ],
+     "temp_c": null,
+     "throttled": null,
+     "on_ac": true,
+     "running_tasks": [
+      "j-000179.t4",
+      "j-000188.t11"
+     ],
+     "guest_count": 0,
+     "flags": [],
+     "flag_notes": {}
+    },
+    "last_seen": 1797931156,
+    "state_reason": null
+   },
+   "class": "laptop",
+   "active": [
+    {
+     "spec": {
+      "id": "j-000179.t4",
+      "job": "j-000179",
+      "kind": "test-shard",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "requirements": {
+       "arch": "x86_64",
+       "accel": [
+        "kvm",
+        "hvf",
+        "tcg"
+       ],
+       "cpus": 4,
+       "mem_mb": 5120,
+       "disk_mb": 5120,
+       "guests": 1,
+       "exclusive": "none",
+       "image_policy": "may-receive",
+       "needs_cargo": false,
+       "pin": "laptop"
+      },
+      "depends_on": [],
+      "commands": [
+       {
+        "name": "host:xfsrecov.py",
+        "suite": "xfsrecov",
+        "boot_group": "xfsrecov",
+        "self_boots": true,
+        "needs_cargo": true
+       }
+      ],
+      "argv": [],
+      "env": {},
+      "key": "0f7133aacb9a689b",
+      "board": null,
+      "timeout_s": 2241,
+      "command_timeouts": {},
+      "keep": false,
+      "attempt": 1,
+      "upload": false
+     },
+     "state": "running",
+     "class": "lane",
+     "started": 1797931138,
+     "lease_expires": 1797931448
+    },
+    {
+     "spec": {
+      "id": "j-000188.t11",
+      "job": "j-000188",
+      "kind": "build",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "requirements": {
+       "arch": "x86_64",
+       "accel": [],
+       "cpus": 8,
+       "mem_mb": 8192,
+       "disk_mb": 10240,
+       "guests": 0,
+       "exclusive": "none",
+       "image_policy": "no-images",
+       "needs_cargo": true,
+       "pin": "laptop"
+      },
+      "depends_on": [],
+      "commands": [],
+      "argv": [],
+      "env": {},
+      "key": "308208c274bf071b",
+      "board": null,
+      "timeout_s": 7200,
+      "command_timeouts": {},
+      "keep": false,
+      "attempt": 1,
+      "upload": false
+     },
+     "state": "running",
+     "class": "lane",
+     "started": 1797931036,
+     "lease_expires": 1797931452
+    }
+   ],
+   "leases": [],
+   "local_artifacts": [],
+   "transfer_s": null,
+   "last_drain": 1797928226
+  },
+  {
+   "view": {
+    "id": "mac",
+    "state": "online",
+    "tags": [
+     "builder-a64",
+     "tester-a64",
+     "perf-host"
+    ],
+    "policy": {
+     "receives_images": false,
+     "max_guests": 12,
+     "max_parallel_builds": 1,
+     "reserved_cpus": 2,
+     "disk_floor_gb": 40,
+     "farm_roots": [
+      "/farm"
+     ],
+     "protected_paths": [],
+     "never_reboot": true
+    },
+    "info": {
+     "id": "mac",
+     "arch": "aarch64",
+     "guest_caps": [
+      {
+       "arch": "aarch64",
+       "accel": "hvf"
+      }
+     ],
+     "cpus": 16,
+     "mem_mb": 65536,
+     "os": "test",
+     "worker_version": "0.2.1",
+     "has_cargo": true
+    },
+    "snapshot": {
+     "machine": "mac",
+     "ts": 1797931152,
+     "cpu_pct": 21.84271,
+     "load1": 4.850586,
+     "load5": 5.0,
+     "load15": 12.745117,
+     "psi": {
+      "cpu_some_avg10": 0.0,
+      "mem_some_avg10": 0.0,
+      "mem_full_avg10": 0.0,
+      "mem_full_avg60": 0.0,
+      "io_some_avg10": 0.0,
+      "io_full_avg10": 0.0,
+      "available": false,
+      "mem_level": "normal",
+      "mem_avail_pct": 96
+     },
+     "mem_used_mb": 18432,
+     "mem_free_mb": 46516,
+     "swap_used_mb": 0,
+     "disks": [
+      {
+       "root": "/farm",
+       "free_mb": 176668,
+       "total_mb": 948584
+      }
+     ],
+     "temp_c": null,
+     "throttled": null,
+     "on_ac": true,
+     "running_tasks": [
+      "j-000202.t23"
+     ],
+     "guest_count": 1,
+     "flags": [],
+     "flag_notes": {}
+    },
+    "last_seen": 1797931152,
+    "state_reason": null
+   },
+   "class": "mac",
+   "active": [
+    {
+     "spec": {
+      "id": "j-000202.t23",
+      "job": "j-000202",
+      "kind": "test-shard",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "requirements": {
+       "arch": "aarch64",
+       "accel": [
+        "kvm",
+        "hvf",
+        "tcg"
+       ],
+       "cpus": 4,
+       "mem_mb": 5120,
+       "disk_mb": 5120,
+       "guests": 1,
+       "exclusive": "quiet",
+       "image_policy": "may-receive",
+       "needs_cargo": false,
+       "pin": null
+      },
+      "depends_on": [],
+      "commands": [
+       {
+        "name": "host:listentagtest.py",
+        "suite": "regress",
+        "boot_group": "regress",
+        "self_boots": false,
+        "needs_cargo": false
+       }
+      ],
+      "argv": [],
+      "env": {},
+      "key": "2b97c824a4aa37c6",
+      "board": null,
+      "timeout_s": 1822,
+      "command_timeouts": {},
+      "keep": false,
+      "attempt": 2,
+      "upload": false
+     },
+     "state": "running",
+     "class": "lane",
+     "started": 1797931136,
+     "lease_expires": 1797931446
+    }
+   ],
+   "leases": [],
+   "local_artifacts": [
+    {
+     "key": "7e85377b882cdc8f",
+     "arch": "aarch64",
+     "board": null
+    },
+    {
+     "key": "a127b3da1582039d",
+     "arch": "aarch64",
+     "board": null
+    },
+    {
+     "key": "2b97c824a4aa37c6",
+     "arch": "aarch64",
+     "board": null
+    },
+    {
+     "key": "0ba9c0e892930602",
+     "arch": "aarch64",
+     "board": null
+    }
+   ],
+   "transfer_s": null,
+   "last_drain": 1797928893
+  },
+  {
+   "view": {
+    "id": "pi1",
+    "state": "online",
+    "tags": [
+     "tester-a64",
+     "device-pi"
+    ],
+    "policy": {
+     "receives_images": true,
+     "max_guests": 3,
+     "max_parallel_builds": 0,
+     "reserved_cpus": 0,
+     "disk_floor_gb": 20,
+     "farm_roots": [
+      "/farm"
+     ],
+     "protected_paths": [],
+     "never_reboot": false
+    },
+    "info": {
+     "id": "pi1",
+     "arch": "aarch64",
+     "guest_caps": [
+      {
+       "arch": "aarch64",
+       "accel": "kvm"
+      },
+      {
+       "arch": "x86_64",
+       "accel": "tcg"
+      },
+      {
+       "arch": "aarch64",
+       "accel": "tcg"
+      }
+     ],
+     "cpus": 4,
+     "mem_mb": 16213,
+     "os": "test",
+     "worker_version": "0.2.1",
+     "has_cargo": false
+    },
+    "snapshot": {
+     "machine": "pi1",
+     "ts": 1797931154,
+     "cpu_pct": 0.0,
+     "load1": 0.0,
+     "load5": 0.04,
+     "load15": 0.46,
+     "psi": {
+      "cpu_some_avg10": 0.0,
+      "mem_some_avg10": 0.0,
+      "mem_full_avg10": 0.0,
+      "mem_full_avg60": 0.0,
+      "io_some_avg10": 0.0,
+      "io_full_avg10": 0.0,
+      "available": true
+     },
+     "mem_used_mb": 452,
+     "mem_free_mb": 15761,
+     "swap_used_mb": 22,
+     "disks": [
+      {
+       "root": "/farm",
+       "free_mb": 47751,
+       "total_mb": 91308
+      }
+     ],
+     "temp_c": 47.4,
+     "throttled": 0,
+     "on_ac": null,
+     "running_tasks": [],
+     "guest_count": 0,
+     "flags": [],
+     "flag_notes": {}
+    },
+    "last_seen": 1797931154,
+    "state_reason": null
+   },
+   "class": "pi",
+   "active": [],
+   "leases": [],
+   "local_artifacts": [
+    {
+     "key": "a127b3da1582039d",
+     "arch": "aarch64",
+     "board": null
+    },
+    {
+     "key": "2b97c824a4aa37c6",
+     "arch": "aarch64",
+     "board": null
+    },
+    {
+     "key": "b14cdb635e2ce540",
+     "arch": "aarch64",
+     "board": null
+    }
+   ],
+   "transfer_s": 60.0,
+   "last_drain": 1797928289
+  },
+  {
+   "view": {
+    "id": "pi2",
+    "state": "online",
+    "tags": [
+     "tester-a64"
+    ],
+    "policy": {
+     "receives_images": true,
+     "max_guests": 2,
+     "max_parallel_builds": 0,
+     "reserved_cpus": 0,
+     "disk_floor_gb": 12,
+     "farm_roots": [
+      "/farm"
+     ],
+     "protected_paths": [],
+     "never_reboot": false
+    },
+    "info": {
+     "id": "pi2",
+     "arch": "aarch64",
+     "guest_caps": [
+      {
+       "arch": "aarch64",
+       "accel": "kvm"
+      },
+      {
+       "arch": "aarch64",
+       "accel": "tcg"
+      }
+     ],
+     "cpus": 4,
+     "mem_mb": 15977,
+     "os": "test",
+     "worker_version": "0.2.1",
+     "has_cargo": false
+    },
+    "snapshot": {
+     "machine": "pi2",
+     "ts": 1797931149,
+     "cpu_pct": 25.206509,
+     "load1": 1.02,
+     "load5": 1.03,
+     "load15": 1.0,
+     "psi": {
+      "cpu_some_avg10": 0.0,
+      "mem_some_avg10": 0.0,
+      "mem_full_avg10": 0.0,
+      "mem_full_avg60": 0.0,
+      "io_some_avg10": 0.0,
+      "io_full_avg10": 0.0,
+      "available": true
+     },
+     "mem_used_mb": 484,
+     "mem_free_mb": 15493,
+     "swap_used_mb": 0,
+     "disks": [
+      {
+       "root": "/farm",
+       "free_mb": 19357,
+       "total_mb": 33176
+      }
+     ],
+     "temp_c": 47.4,
+     "throttled": 0,
+     "on_ac": null,
+     "running_tasks": [],
+     "guest_count": 0,
+     "flags": [],
+     "flag_notes": {}
+    },
+    "last_seen": 1797931149,
+    "state_reason": null
+   },
+   "class": "pi",
+   "active": [],
+   "leases": [],
+   "local_artifacts": [
+    {
+     "key": "16b6a3928af5363d",
+     "arch": "aarch64",
+     "board": null
+    }
+   ],
+   "transfer_s": 60.0,
+   "last_drain": 1797924118
+  }
+ ],
+ "queued": [
+  {
+   "spec": {
+    "id": "j-000166.t3",
+    "job": "j-000166",
+    "kind": "test-shard",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "aarch64",
+     "accel": [
+      "kvm",
+      "hvf",
+      "tcg"
+     ],
+     "cpus": 4,
+     "mem_mb": 5120,
+     "disk_mb": 5120,
+     "guests": 1,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": "pi1"
+    },
+    "depends_on": [],
+    "commands": [
+     {
+      "name": "host:virglsessiontest.py notifpanel",
+      "suite": "notifpanel",
+      "boot_group": "notifpanel",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:portalshottest.py",
+      "suite": "portalshot",
+      "boot_group": "portalshot",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:virglsessiontest.py udevhot",
+      "suite": "udevhot",
+      "boot_group": "udevhot",
+      "self_boots": true,
+      "needs_cargo": false
+     }
+    ],
+    "argv": [],
+    "env": {},
+    "key": "a127b3da1582039d",
+    "board": null,
+    "timeout_s": 14400,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "lane",
+   "priority": 0,
+   "created": 1797923388,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000166.t4",
+    "job": "j-000166",
+    "kind": "test-shard",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "aarch64",
+     "accel": [
+      "kvm",
+      "hvf",
+      "tcg"
+     ],
+     "cpus": 4,
+     "mem_mb": 5120,
+     "disk_mb": 5120,
+     "guests": 1,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": "pi1"
+    },
+    "depends_on": [],
+    "commands": [
+     {
+      "name": "host:virglsessiontest.py gpuev",
+      "suite": "gpuev",
+      "boot_group": "gpuev",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:virglsessiontest.py minimize",
+      "suite": "minimize",
+      "boot_group": "minimize",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blanktest.py",
+      "suite": "blank",
+      "boot_group": "blank",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:virglsessiontest.py storeclick",
+      "suite": "storeclick",
+      "boot_group": "storeclick",
+      "self_boots": true,
+      "needs_cargo": false
+     }
+    ],
+    "argv": [],
+    "env": {},
+    "key": "a127b3da1582039d",
+    "board": null,
+    "timeout_s": 14400,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "lane",
+   "priority": 0,
+   "created": 1797923388,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000187.t37",
+    "job": "j-000187",
+    "kind": "fetch-artifact",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "aarch64",
+     "accel": [],
+     "cpus": 1,
+     "mem_mb": 256,
+     "disk_mb": 7168,
+     "guests": 0,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": "pi2"
+    },
+    "depends_on": [],
+    "commands": [],
+    "argv": [],
+    "env": {},
+    "key": "7e85377b882cdc8f",
+    "board": null,
+    "timeout_s": 3600,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "queue",
+   "priority": 0,
+   "created": 1797928169,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000202.t22",
+    "job": "j-000202",
+    "kind": "fetch-artifact",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "aarch64",
+     "accel": [],
+     "cpus": 1,
+     "mem_mb": 256,
+     "disk_mb": 7168,
+     "guests": 0,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": "pi2"
+    },
+    "depends_on": [
+     "j-000202.t21"
+    ],
+    "commands": [],
+    "argv": [],
+    "env": {},
+    "key": "2b97c824a4aa37c6",
+    "board": null,
+    "timeout_s": 3600,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "lane",
+   "priority": 0,
+   "created": 1797929242,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000202.t39",
+    "job": "j-000202",
+    "kind": "build",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "x86_64",
+     "accel": [],
+     "cpus": 8,
+     "mem_mb": 8192,
+     "disk_mb": 10240,
+     "guests": 0,
+     "exclusive": "none",
+     "image_policy": "no-images",
+     "needs_cargo": true,
+     "pin": "laptop"
+    },
+    "depends_on": [],
+    "commands": [],
+    "argv": [],
+    "env": {},
+    "key": "6c27355e1f5c1843",
+    "board": null,
+    "timeout_s": 7200,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "lane",
+   "priority": 0,
+   "created": 1797929242,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000204.t3",
+    "job": "j-000204",
+    "kind": "build",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "x86_64",
+     "accel": [],
+     "cpus": 8,
+     "mem_mb": 8192,
+     "disk_mb": 10240,
+     "guests": 0,
+     "exclusive": "none",
+     "image_policy": "no-images",
+     "needs_cargo": true,
+     "pin": "laptop"
+    },
+    "depends_on": [],
+    "commands": [],
+    "argv": [],
+    "env": {},
+    "key": "c4d26f6da6bb396a",
+    "board": null,
+    "timeout_s": 7200,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "lane",
+   "priority": 0,
+   "created": 1797931031,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000187.t29",
+    "job": "j-000187",
+    "kind": "test-shard",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "aarch64",
+     "accel": [
+      "kvm",
+      "hvf",
+      "tcg"
+     ],
+     "cpus": 4,
+     "mem_mb": 5120,
+     "disk_mb": 5120,
+     "guests": 1,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": null
+    },
+    "depends_on": [
+     "j-000187.t37"
+    ],
+    "commands": [
+     {
+      "name": "host:lazyfstest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:conlossnoisetest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:a64acpitest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:f2fsckpttest.py --cut-mode cfg",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:f2fsfulltest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blanktest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:wifisimtest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     }
+    ],
+    "argv": [],
+    "env": {},
+    "key": "7e85377b882cdc8f",
+    "board": null,
+    "timeout_s": 14400,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "queue",
+   "priority": 0,
+   "created": 1797928169,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000187.t41",
+    "job": "j-000187",
+    "kind": "test-shard",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "aarch64",
+     "accel": [
+      "kvm",
+      "hvf",
+      "tcg"
+     ],
+     "cpus": 4,
+     "mem_mb": 5120,
+     "disk_mb": 5120,
+     "guests": 1,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": null
+    },
+    "depends_on": [
+     "j-000187.t37"
+    ],
+    "commands": [
+     {
+      "name": "host:f2fsckpttest.py --cpfsync --cpfail 1",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blkstealtest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blkzctest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:nettxtest.py --tx --shape eth0:20000:20000:64:256:2",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:pcibridgetest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:xfsrotest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     }
+    ],
+    "argv": [],
+    "env": {},
+    "key": "7e85377b882cdc8f",
+    "board": null,
+    "timeout_s": 7769,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 2,
+    "upload": false
+   },
+   "class": "queue",
+   "priority": 0,
+   "created": 1797928169,
+   "excluded_hosts": [],
+   "avoid_hosts": [
+    "pi1"
+   ]
+  },
+  {
+   "spec": {
+    "id": "j-000202.t16",
+    "job": "j-000202",
+    "kind": "test-shard",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "aarch64",
+     "accel": [
+      "kvm",
+      "hvf",
+      "tcg"
+     ],
+     "cpus": 4,
+     "mem_mb": 5120,
+     "disk_mb": 5120,
+     "guests": 1,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": null
+    },
+    "depends_on": [
+     "j-000202.t22"
+    ],
+    "commands": [
+     {
+      "name": "host:usbunplugtest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:f2fsckpttest.py --cut-mode plain",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:f2fsfulltest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blkzctest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:netmetrictest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:nvmefaulttest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:stdevtest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     }
+    ],
+    "argv": [],
+    "env": {},
+    "key": "2b97c824a4aa37c6",
+    "board": null,
+    "timeout_s": 14400,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "lane",
+   "priority": 0,
+   "created": 1797929242,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000202.t31",
+    "job": "j-000202",
+    "kind": "test-shard",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "x86_64",
+     "accel": [
+      "kvm",
+      "hvf",
+      "tcg"
+     ],
+     "cpus": 4,
+     "mem_mb": 5120,
+     "disk_mb": 5120,
+     "guests": 1,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": null
+    },
+    "depends_on": [
+     "j-000202.t39"
+    ],
+    "commands": [
+     {
+      "name": "host:netwatchtest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blkhangtest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blkflushtest.py --dev nvme",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:f2fsckpttest.py --count-only",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:deadtimertest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blkbatchtest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:linkmontest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:fatmodtest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": true
+     }
+    ],
+    "argv": [],
+    "env": {},
+    "key": "6c27355e1f5c1843",
+    "board": null,
+    "timeout_s": 14400,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "lane",
+   "priority": 0,
+   "created": 1797929242,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  },
+  {
+   "spec": {
+    "id": "j-000202.t34",
+    "job": "j-000202",
+    "kind": "test-shard",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requirements": {
+     "arch": "x86_64",
+     "accel": [
+      "kvm",
+      "hvf",
+      "tcg"
+     ],
+     "cpus": 4,
+     "mem_mb": 5120,
+     "disk_mb": 5120,
+     "guests": 1,
+     "exclusive": "none",
+     "image_policy": "may-receive",
+     "needs_cargo": false,
+     "pin": null
+    },
+    "depends_on": [
+     "j-000202.t39"
+    ],
+    "commands": [
+     {
+      "name": "host:f2fscptest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:f2fscommittest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:trialwatchtest.py --cases loss",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:trialwatchtest.py --cases promote",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:pidnszaptest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:blkzctest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:ec2inittest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:nettxtest.py --tx --shape eth0:20000:20000:64:256:2",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:pcibridgetest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     },
+     {
+      "name": "host:xfsrotest.py",
+      "suite": "regress",
+      "boot_group": "regress",
+      "self_boots": true,
+      "needs_cargo": false
+     }
+    ],
+    "argv": [],
+    "env": {},
+    "key": "6c27355e1f5c1843",
+    "board": null,
+    "timeout_s": 14400,
+    "command_timeouts": {},
+    "keep": false,
+    "attempt": 1,
+    "upload": false
+   },
+   "class": "lane",
+   "priority": 0,
+   "created": 1797929242,
+   "excluded_hosts": [],
+   "avoid_hosts": []
+  }
+ ],
+ "skips": {
+  "rules": [
+   {
+    "command": "host:blanktest.py",
+    "scope": {
+     "machine": "pi1"
+    },
+    "reason": "not on this machine"
+   },
+   {
+    "command": "host:portalshottest.py",
+    "scope": {
+     "machine": "pi1"
+    },
+    "reason": "not on this machine"
+   }
+  ]
+ },
+ "config": {
+  "build_seeds": [],
+  "overflow_limit_factor": 3.0,
+  "mem_reserve_fraction": 0.15,
+  "mem_reserve_min_mb": 4096,
+  "psi_mem_some_avg10_max": 10.0,
+  "psi_io_full_avg10_max": 5.0,
+  "load_per_cpu_max": 1.5,
+  "snapshot_max_age_s": 90,
+  "shard_target_s": 720.0,
+  "history_window": 7,
+  "default_command_s": 60.0,
+  "default_task_s": 300.0,
+  "default_build_s": 450.0,
+  "speed_ewma_alpha": 0.2,
+  "timeout_factor": 3.0,
+  "timeout_slack_s": 900.0,
+  "infra_max_per_host": 2,
+  "infra_max_total": 3,
+  "flaky_max_reruns": 2,
+  "max_replans": 3,
+  "quiet_drain_max_s": 900.0,
+  "quiet_pause_s": 1800,
+  "quiet_patience_s": 3600,
+  "default_transfer_s": 60.0,
+  "min_remaining_s": 30.0,
+  "backfill_max_slowdown": null,
+  "backfill_tolerance": 1.0,
+  "boot_overhead_s": 60.0,
+  "flaky_fallback_class_aarch64": "mac",
+  "flaky_fallback_class_x86_64": "desktop"
+ },
+ "build_kinds": [],
+ "prep": {
+  "build_disk_mb": 10240,
+  "fetch_disk_mb": 7168,
+  "fetch_delta_disk_mb": 7168
+ }
+}

@@ -317,7 +317,13 @@ fn task_vm(t: &TaskView, now: Ts) -> TaskVm {
             None => ("timed out".to_string(), "bad", String::new()),
         },
         (TaskState::Running, _) => ("running".to_string(), "info", String::new()),
-        (s, _) => (kebab(&s), "", String::new()),
+        (s, _) => {
+            let waits = match t.waits.is_empty() {
+                true => String::new(),
+                false => format!("waits for: {}", t.waits.join("; ")),
+            };
+            (kebab(&s), "", waits)
+        }
     };
     TaskVm {
         id: t.spec.id.to_string(),

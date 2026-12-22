@@ -295,6 +295,7 @@ async fn rig_with(tweak: impl FnOnce(&mut ServerConfig)) -> Rig {
             max_parallel_builds: 2,
             reserved_cpus: 0,
             disk_floor_gb: 20,
+            disk_headroom_mb: 0,
             farm_roots: vec!["/farm/desktop".into()],
             protected_paths: vec![],
             never_reboot: false,
@@ -491,6 +492,18 @@ async fn run_wait_result_and_logs_with_their_exit_codes() {
     let (code, _, _) = fleet(&r.url, None, &["result", &empty]).await;
     assert_eq!(code, 3);
     r.script.lock().unwrap().empty_plan = false;
+
+    // A job nobody takes: `fleet job` says why, per machine.
+    let auth = Some(TOKEN);
+    fleet(&r.url, auth, &["drain", "desktop"]).await;
+    let waiting = r.run(SHA_B).await;
+    let out = r.ok(&["job", &waiting]).await;
+    assert!(
+        out.contains("waiting for:") && out.contains("desktop: is draining"),
+        "{out}"
+    );
+    r.ok(&["cancel", &waiting]).await;
+    fleet(&r.url, auth, &["undrain", "desktop"]).await;
 
     // A job that does not end: wait times out with 3; result is not 0.
     r.script.lock().unwrap().hang = true;

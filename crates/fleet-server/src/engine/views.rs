@@ -46,6 +46,7 @@ impl Core {
             }
         };
         let secs = |s: f64| s.round() as i64;
+        let mut waits = self.waits_of(&rec).await;
         // A leg nothing online can run says so where its note would be.
         let mut legs = legs;
         for s in self.stuck_tasks().await {
@@ -65,6 +66,7 @@ impl Core {
                 .into_iter()
                 .map(|t| {
                     let mut v = t.view();
+                    v.waits = waits.remove(t.id()).unwrap_or_default();
                     if let Some(x) = timing.tasks.get(t.id()) {
                         v.estimate_s = x.estimate_s.map(secs);
                         v.remaining_s = x.remaining_s.map(secs);

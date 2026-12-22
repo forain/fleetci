@@ -34,6 +34,7 @@ fn host(
                 max_parallel_builds: 1,
                 reserved_cpus: 0,
                 disk_floor_gb,
+                disk_headroom_mb: 0,
                 farm_roots: vec!["/farm".to_string()],
                 protected_paths: vec![],
                 never_reboot: name == "mac",
@@ -275,5 +276,6 @@ pub fn state(hosts: Vec<HostState>, queued: Vec<QueuedTask>) -> SchedState {
         skips: Default::default(),
         config: Default::default(),
         build_kinds: Vec::new(),
+        prep: Default::default(),
     }
 }

@@ -94,6 +94,11 @@ pub struct MachinePolicy {
     pub reserved_cpus: u32,
     /// Free-disk floor on the work root, in GB (design 7.2: Mac 40, pi2 12, others 20).
     pub disk_floor_gb: u32,
+    /// Free disk above the floor, in MB, that the largest task of the
+    /// machine needs. The worker drops old image sets until it is there.
+    /// 0: not set; the server fills it in.
+    #[serde(default)]
+    pub disk_headroom_mb: u64,
     /// Allowlist: the worker only creates, writes or deletes under these.
     pub farm_roots: Vec<String>,
     /// Denylist, checked after canonicalisation, wins over `farm_roots`.
