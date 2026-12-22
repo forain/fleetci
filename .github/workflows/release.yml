@@ -1,6 +1,6 @@
 # Publishes a release when the version in Cargo.toml on main has none yet:
 # tests, then the server, worker, CLI and simulator for Linux (static, musl)
-# and macOS on amd64 and arm64. To release, raise `version` and push to main;
+# and macOS on amd64 and arm64, all cross-built on Linux. To release, raise `version` and push to main;
 # the tag `v<version>` is made here. Can also be started by hand.
 name: release
 on:
@@ -50,32 +50,42 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, name: linux-amd64, zig: true }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, name: linux-arm64, zig: true }
-          - { target: x86_64-apple-darwin, os: macos-latest, name: macos-amd64, zig: false }
-          - { target: aarch64-apple-darwin, os: macos-latest, name: macos-arm64, zig: false }
-    runs-on: ${{ matrix.os }}
+          - { target: x86_64-unknown-linux-musl, name: linux-amd64 }
+          - { target: aarch64-unknown-linux-musl, name: linux-arm64 }
+          - { target: x86_64-apple-darwin, name: macos-amd64 }
+          - { target: aarch64-apple-darwin, name: macos-arm64 }
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
       - name: Install zig and cargo-zigbuild
-        if: matrix.zig
         run: |
           pip3 install --user --upgrade ziglang cargo-zigbuild
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Build (Linux, static musl)
-        if: matrix.zig
-        run: cargo zigbuild --release --locked --target ${{ matrix.target }} -p fleet-server -p fleet-worker -p fleet-cli -p fleet-sim
-      - name: Build (macOS)
-        if: ${{ !matrix.zig }}
-        run: cargo build --release --locked --target ${{ matrix.target }} -p fleet-server -p fleet-worker -p fleet-cli -p fleet-sim
+      # macOS links against deploy/macos-stubs instead of Apple's SDK.
+      - name: Build
+        run: |
+          t=${{ matrix.target }}
+          case $t in
+            # zig takes the oldest supported macOS from the target name only.
+            *-apple-darwin) export RUSTFLAGS="-Clink-arg=-target -Clink-arg=${t%%-*}-macos.11.0-none -Clink-arg=-F$PWD/deploy/macos-stubs";;
+          esac
+          cargo zigbuild --release --locked --target ${{ matrix.target }} -p fleet-server -p fleet-worker -p fleet-cli -p fleet-sim
       - name: Check that Linux binaries are static
-        if: matrix.zig
+        if: contains(matrix.target, 'linux')
         run: |
           for b in $BINS; do
             f=target/${{ matrix.target }}/release/$b
             file "$f"
             if file "$f" | grep -q "dynamically linked"; then echo "$b is not static"; exit 1; fi
+          done
+      - name: Check the macOS binaries
+        if: contains(matrix.target, 'apple')
+        run: |
+          for b in $BINS; do
+            f=target/${{ matrix.target }}/release/$b
+            file "$f"
+            file "$f" | grep -q "Mach-O 64-bit"
           done
       - name: Package
         run: |
