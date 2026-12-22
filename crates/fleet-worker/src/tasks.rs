@@ -107,7 +107,10 @@ fn d_suites() -> Vec<String> {
     vec!["regress".into()]
 }
 fn d_places() -> u32 {
-    2
+    1
+}
+fn d_place_wait() -> u64 {
+    240
 }
 fn d_true() -> bool {
     true
@@ -269,10 +272,14 @@ pub struct RunnerConfig {
     /// every build starts from nothing.
     #[serde(default)]
     pub warm_builds: Option<String>,
-    /// Builds of one architecture that can work there side by side; one more
-    /// starts from nothing in its workspace. Each place keeps a tree.
+    /// Builds of one kind that can work there side by side. Each place keeps
+    /// a tree of its own, and starts cold.
     #[serde(default = "d_places")]
     pub warm_places: u32,
+    /// How long a build waits for a place before it starts from nothing in
+    /// its workspace.
+    #[serde(default = "d_place_wait")]
+    pub warm_wait_s: u64,
     /// Commands (substring match) that need a Rust toolchain on the host.
     #[serde(default)]
     pub cargo_commands: Vec<String>,
@@ -346,6 +353,7 @@ impl RunnerConfig {
             build_tree: None,
             warm_builds: None,
             warm_places: d_places(),
+            warm_wait_s: d_place_wait(),
             cargo_commands: Vec::new(),
             lock3: true,
             lock3_dir: None,
@@ -1653,8 +1661,19 @@ impl Runner {
             .check_write(&dir)
             .map_err(|e| e.to_string())
             .and_then(|d| {
-                crate::warm::Place::take(&d, &kind, self.tf.cfg.warm_places)
-                    .map_err(|e| e.to_string())
+                let t0 = Instant::now();
+                loop {
+                    let p = crate::warm::Place::take(&d, &kind, self.tf.cfg.warm_places)
+                        .map_err(|e| e.to_string())?;
+                    let waited = t0.elapsed().as_secs();
+                    if p.is_some() || waited >= self.tf.cfg.warm_wait_s {
+                        return Ok(p);
+                    }
+                    if waited == 0 {
+                        say("another build is at work in the warm place: waiting for it");
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             });
         match taken {
             Ok(Some(p)) => {

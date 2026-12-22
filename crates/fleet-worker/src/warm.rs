@@ -7,17 +7,19 @@
 //!
 //! ```text
 //! <dir>/<kind>/place-<n>/tree    a build at work
-//!              base/tree         the last good tree
-//!              base/info         its commit, generation, place, and whether
-//!                                it is one of main
+//!              base-<n>/tree     the last good tree of that place
+//!              base-<n>/info     its commit, generation, and whether it is
+//!                                one of main
 //! ```
 //!
 //! A kind is an architecture, with the board or the kernel config if the
-//! build is for one. cargo writes absolute paths into its fingerprints, so
-//! crates of the tree itself are only found built at the same path. Therefore
-//! there are a few fixed places instead of the task's own workspace, one per
-//! build at a time, and the place the base was built at goes first. A good
-//! tree becomes the base by being renamed: no build ever writes to a base.
+//! build is for one. cargo writes absolute paths into its fingerprints, those
+//! of the tools in `.cargo/config.toml` too, so at another path everything is
+//! built anew, crates of the registry included. Therefore there are fixed
+//! places instead of the task's own workspace, one build at a time in each,
+//! and each has its own base. One place per kind is enough where builds take
+//! a minute: waiting for it is shorter than a build from nothing. A good tree
+//! becomes the base by being renamed: no build ever writes to a base.
 //!
 //! A tree of main (or of a merge batch, which is about to be main) always
 //! becomes the base. One of a lane does only when there is none of main that
@@ -60,7 +62,6 @@ pub enum Start {
 struct Info {
     sha: String,
     generation: u32,
-    place: u32,
     main: bool,
 }
 
@@ -73,7 +74,6 @@ fn info(base: &Path) -> Option<Info> {
     Some(Info {
         sha: it.next()?.to_string(),
         generation: it.next()?.parse().ok()?,
-        place: it.next()?.parse().ok()?,
         main: it.next()? == "main",
     })
 }
@@ -102,19 +102,6 @@ fn clone_tree(from: &Path, to: &Path) -> Result<(), String> {
     quiet(c.arg(from).arg(to))
 }
 
-/// Waits for the base: `shared` to copy it, else to replace it.
-fn lock_base(kind: &Path, shared: bool) -> io::Result<nix::fcntl::Flock<File>> {
-    use nix::fcntl::{Flock, FlockArg};
-    let path = kind.join("base.lock");
-    let f = File::options().create(true).append(true).open(path)?;
-    let how = if shared {
-        FlockArg::LockShared
-    } else {
-        FlockArg::LockExclusive
-    };
-    Flock::lock(f, how).map_err(|(_, e)| e.into())
-}
-
 fn lock(path: &Path) -> io::Result<Option<nix::fcntl::Flock<File>>> {
     use nix::fcntl::{Flock, FlockArg};
     let f = File::options().create(true).append(true).open(path)?;
@@ -127,13 +114,12 @@ fn lock(path: &Path) -> io::Result<Option<nix::fcntl::Flock<File>>> {
 
 impl Place {
     /// Takes a free place of `kind` (`x86_64`, `aarch64-rpi5`) below `dir`,
-    /// the one the base was built at if it can. `None` when all are at work.
+    /// one with a base if there is one. `None` when all are at work.
     pub fn take(dir: &Path, kind: &str, places: u32) -> io::Result<Option<Place>> {
         let kind = dir.join(kind);
         std::fs::create_dir_all(&kind)?;
         let mut all: Vec<u32> = (0..places.max(1)).collect();
-        let at = info(&kind.join("base")).map(|i| i.place);
-        all.sort_by_key(|n| (Some(*n) != at, *n));
+        all.sort_by_key(|n| (info(&kind.join(format!("base-{n}"))).is_none(), *n));
         for n in all {
             if let Some(l) = lock(&kind.join(format!("place-{n}.lock")))? {
                 let p = Place {
@@ -168,7 +154,7 @@ impl Place {
     }
 
     fn base(&self) -> PathBuf {
-        self.kind.join("base")
+        self.kind.join(format!("base-{}", self.n))
     }
 
     fn clear(&self) -> io::Result<()> {
@@ -178,14 +164,11 @@ impl Place {
         }
     }
 
-    /// Puts a copy of the base there. The commit is still the old
+    /// Puts a copy of this place's base there. The commit is still the old
     /// one's, and git's index is made to believe in the copied files.
     pub fn fill(&mut self) -> Start {
         let base = self.base();
         let nothing = |why: &str| Start::Nothing { why: why.into() };
-        let Ok(_reading) = lock_base(&self.kind, true) else {
-            return nothing("the last tree cannot be locked");
-        };
         let Some(i) = info(&base) else {
             return nothing("no earlier build here");
         };
@@ -223,8 +206,7 @@ impl Place {
     /// The build was good. Its tree becomes the base of the next ones, if it
     /// is the better one; true if it did.
     pub fn keep(mut self, sha: &str, main: bool) -> io::Result<bool> {
-        let (base, old) = (self.base(), self.kind.join("base.old"));
-        let _writing = lock_base(&self.kind, false)?;
+        let (base, old) = (self.base(), self.kind.join(format!("old-{}", self.n)));
         let young = || {
             let t = std::fs::metadata(base.join("info")).and_then(|m| m.modified());
             t.is_ok_and(|t| t.elapsed().is_ok_and(|d| d < MAIN_FOR))
@@ -241,7 +223,7 @@ impl Place {
         self.kept = true;
         // Last: a base without it does not count.
         let whose = if main { "main" } else { "lane" };
-        let text = format!("{sha} {} {} {whose}\n", self.generation, self.n);
+        let text = format!("{sha} {} {whose}\n", self.generation);
         std::fs::write(base.join("info"), text)?;
         remove(&old)?;
         Ok(true)
@@ -263,23 +245,23 @@ impl Drop for Place {
     }
 }
 
-/// Removes all bases, for a host that is out of disk. Returns how many. The
-/// next builds start from nothing.
+/// Removes the bases, for a host that is out of disk, but not that of a
+/// build at work. Returns how many. The next builds start from nothing.
 pub fn drop_bases(dir: &Path) -> usize {
-    let kinds = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    kinds.filter(|k| drop_base(&k.path())).count()
-}
-
-/// Removes the base of one kind.
-pub fn drop_base(kind: &Path) -> bool {
-    if !kind.join("base").exists() {
-        return false;
+    let entries = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten();
+    let mut n = 0;
+    for e in entries(dir).flat_map(|kind| entries(&kind.path())) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let base = name.strip_prefix("base-");
+        let Some(i) = base.or_else(|| name.strip_prefix("old-")) else {
+            continue;
+        };
+        let place = e.path().with_file_name(format!("place-{i}.lock"));
+        if let Ok(Some(_free)) = lock(&place) {
+            n += usize::from(remove(&e.path()).is_ok());
+        }
     }
-    let Ok(_writing) = lock_base(kind, false) else {
-        return false;
-    };
-    let _ = remove(&kind.join("base.old"));
-    remove(&kind.join("base")).is_ok()
+    n
 }
 
 #[cfg(test)]
@@ -313,7 +295,7 @@ mod tests {
         assert!(!failed.exists());
         assert!(b.keep("abc", false).unwrap());
         assert!(!good.exists(), "it became the base");
-        // The place it was built at goes first.
+        // The place with a base goes first.
         let mut c = take().unwrap();
         assert_eq!(c.tree(), good);
         let start = c.fill();
@@ -329,7 +311,8 @@ mod tests {
             assert!(!c.tree().exists(), "nothing half copied");
         }
         // Main's tree replaces a lane's, but not the other way round.
-        let base = t.path().join("x86_64/base");
+        drop(c);
+        let base = t.path().join("x86_64/base-1");
         let done = |sha: &str, main: bool| {
             let p = take().unwrap();
             std::fs::create_dir_all(p.tree()).unwrap();
@@ -344,6 +327,9 @@ mod tests {
         f.set_modified(std::time::SystemTime::now() - 2 * MAIN_FOR)
             .unwrap();
         assert_eq!(done("lane", false), (true, "lane".into()));
+        // Low on disk: not the base of a build at work.
+        let c = take().unwrap();
+        assert_eq!(drop_bases(t.path()), 0);
         drop(c);
         assert_eq!(drop_bases(t.path()), 1);
         assert!(!base.exists());

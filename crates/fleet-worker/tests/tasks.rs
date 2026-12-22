@@ -1524,9 +1524,10 @@ async fn a_kept_build_tree_is_reset_to_the_commit_and_stays_warm() {
 async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
     let mut h = Host::new("desk", false, None, |c, base| {
         c.warm_builds = Some(base.join("farm/warm").to_str().unwrap().into());
+        c.warm_wait_s = 1;
     })
     .await;
-    let base = h.base.join("farm/warm/x86_64/base/tree");
+    let base = h.base.join("farm/warm/x86_64/base-0/tree");
     let place = h.base.join("farm/warm/x86_64/place-0/tree");
     let b = h.spec(TaskKind::Build);
     let d = h.run(b).await;
@@ -1589,6 +1590,18 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
         let t = std::fs::metadata(&same).unwrap().modified().unwrap();
         assert!(t < long_ago + Duration::from_secs(5), "written again");
     }
+
+    // Somebody else is at work there and takes too long.
+    next(&mut h, "fn main() { busy }\n");
+    let warm_dir = h.base.join("farm/warm");
+    let busy = fleet_worker::warm::Place::take(&warm_dir, "x86_64", 1).unwrap();
+    assert!(busy.is_some());
+    let b = h.spec(TaskKind::Build);
+    let d = h.run(b).await;
+    d.completed();
+    assert!(d.log.contains("waiting for it"), "{}", d.log);
+    assert!(d.log.contains("worktree at"), "in its own workspace");
+    drop(busy);
 
     // A build that fails is tried from nothing, and spoils no base.
     next(&mut h, "fn main() { third }\n");
