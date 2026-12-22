@@ -16,7 +16,8 @@ pub struct LegView {
     /// `x86_64`, `aarch64`, or the name of an extra leg.
     pub leg: String,
     pub arch: Arch,
-    /// `planning`, `testing`, `building`, `checking`, `base-check` or `done`.
+    /// `planning`, `testing`, `building`, `checking`, `base-check` or
+    /// `done`; `queued` while no task of it runs.
     pub state: String,
     #[serde(default)]
     pub key: Option<BuildKey>,
@@ -213,6 +214,10 @@ pub struct JobDetail {
     /// Seconds since the job was created, by the server clock.
     #[serde(default)]
     pub age_s: i64,
+    /// While the job is queued: the main reason, e.g. `waits for desktop,
+    /// about 3 min`.
+    #[serde(default)]
+    pub waits: Option<String>,
     /// Seconds until the job should be done, from recorded runs. Absent when
     /// it has ended, is still being planned, or nothing backs a number.
     #[serde(default)]

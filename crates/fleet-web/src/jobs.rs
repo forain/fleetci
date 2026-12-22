@@ -30,8 +30,9 @@ pub struct JobsInput {
     pub now: Ts,
 }
 
-pub const STATE_CHOICES: [(&str, &str); 5] = [
+pub const STATE_CHOICES: [(&str, &str); 6] = [
     ("", "All"),
+    ("open", "Open"),
     ("running", "Running"),
     ("queued", "Queued"),
     ("finished", "Finished"),
@@ -64,7 +65,7 @@ fn bar(l: &LedgerSummary) -> Option<Bar> {
 fn verdict_pill(job: &Job) -> (String, &'static str) {
     match (job.state, job.verdict) {
         (JobState::Running, _) => ("running".into(), "info"),
-        (JobState::Queued, _) => ("queued".into(), ""),
+        (JobState::Queued, _) => ("queued".into(), "queued"),
         (_, Some(Verdict::Pass)) => ("pass".into(), "ok"),
         (_, Some(Verdict::Fail)) => ("fail".into(), "bad"),
         (_, Some(Verdict::InfraError)) => ("infra error".into(), "warn"),
@@ -104,6 +105,10 @@ fn left(job: &Job, remaining_s: Option<i64>, late: bool) -> String {
 fn timing(job: &Job, now: Ts) -> String {
     match (job.started, job.finished) {
         (Some(s), Some(f)) => format!("took {}", fmt_age(f - s)),
+        // Between two of its tasks.
+        (Some(s), None) if job.state == JobState::Queued => {
+            format!("started {} ago", fmt_age(now - s))
+        }
         (Some(s), None) => format!("running for {}", fmt_age(now - s)),
         (None, None) => format!("waiting for {}", fmt_age(now - job.created)),
         (None, Some(_)) => "never started".to_string(),
@@ -277,6 +282,8 @@ struct CommandVm {
 struct JobBody {
     job: JobVm,
     created: String,
+    /// Why a queued job waits.
+    waits: String,
     links: Vec<(String, String)>,
     legs: Vec<LegVm>,
     tasks: Vec<TaskVm>,
@@ -409,6 +416,7 @@ pub fn job_fragment(input: &JobPageInput) -> Result<String, Error> {
     JobBody {
         job: job_vm(&d.job, Some(&d.ledger), d.remaining_s, d.late, input.now),
         created: fmt_ts(d.job.created),
+        waits: d.waits.clone().unwrap_or_default(),
         links,
         legs: d
             .legs
@@ -424,6 +432,7 @@ pub fn job_fragment(input: &JobPageInput) -> Result<String, Error> {
                     Some(Verdict::Fail) => "bad",
                     Some(Verdict::InfraError) => "warn",
                     Some(Verdict::Cancelled) => "",
+                    None if l.state == "queued" => "queued",
                     None => "info",
                 },
                 bar: bar(&l.ledger),
@@ -625,6 +634,7 @@ mod tests {
                 age_s: 0,
                 remaining_s: None,
                 late: false,
+                waits: None,
             },
             commands: vec![
                 row("good", "ok", vec![attempt(CommandStatus::Ok)]),

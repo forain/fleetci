@@ -26,6 +26,7 @@
 pub mod engine;
 pub mod fleet;
 pub mod history;
+pub mod night;
 pub mod prng;
 pub mod report;
 pub mod scenario;

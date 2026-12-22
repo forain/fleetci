@@ -63,6 +63,34 @@ pub struct SchedConfig {
     /// ... but a job older than this many seconds waits no longer for such
     /// a moment and keeps new work off the host at once.
     pub quiet_patience_s: i64,
+    /// Such a shard of a queue batch waits for none of that: a machine is
+    /// emptied for it as soon as its images are there, the one that can be
+    /// empty first, and beside the drain nothing starts whose worst case
+    /// (its time limits, not its estimate) ends later. The merge queue
+    /// stands still behind it.
+    pub quiet_queue_first: bool,
+    /// The share of a machine's guest slots the merge queue may take for
+    /// itself: when a task of a batch has waited `queue_stop_after_s` for a
+    /// slot, shards (or a build) of lane runs are stopped for it, the ones
+    /// that ran shortest first, and queued again. That costs them no try.
+    /// 0: lane work is never stopped for that.
+    pub queue_share: f64,
+    pub queue_stop_after_s: i64,
+    /// On a machine that empties for a shard that runs alone, also a build,
+    /// or a shard that needs one first, may start if it is done before the
+    /// machine is empty anyway. Without that a single late task there kept
+    /// the machine from everything but shards with images for hours.
+    pub drain_takes_builds: bool,
+    /// Adds up the disk and memory of all tasks that wait for a machine, as
+    /// before 0.2.7. Only for comparisons in the simulator.
+    pub waiting_adds_up: bool,
+    /// When a batch has waited this many seconds for nothing but such
+    /// shards, shards and builds of lane runs that keep the machine busy
+    /// are stopped and queued again. That costs them no try, and happens to
+    /// one shard at most twice. Negative: never.
+    pub quiet_preempt_after_s: i64,
+    /// ... but not a build that is done within this many seconds.
+    pub quiet_preempt_build_left_s: f64,
     /// Image transfer time assumed for a receiving host without its own number.
     pub default_transfer_s: f64,
     /// A running task is assumed to need at least this much longer.
@@ -225,6 +253,13 @@ impl Default for SchedConfig {
             quiet_drain_max_s: 900.0,
             quiet_pause_s: 1800,
             quiet_patience_s: 3600,
+            quiet_queue_first: true,
+            queue_share: 1.0,
+            queue_stop_after_s: 60,
+            drain_takes_builds: true,
+            waiting_adds_up: false,
+            quiet_preempt_after_s: 180,
+            quiet_preempt_build_left_s: 300.0,
             default_transfer_s: 60.0,
             min_remaining_s: 30.0,
             backfill_max_slowdown: None,
@@ -237,6 +272,15 @@ impl Default for SchedConfig {
 }
 
 impl SchedConfig {
+    /// The rules up to 0.2.6, for comparisons in the simulator.
+    pub fn before_0_2_7(&mut self) {
+        self.quiet_queue_first = false;
+        self.quiet_preempt_after_s = -1;
+        self.queue_share = 0.0;
+        self.waiting_adds_up = true;
+        self.drain_takes_builds = false;
+    }
+
     /// The backfill tolerance in force: `backfill_max_slowdown` if set, else
     /// `backfill_tolerance`. Never below 1.0 (the lowest finish always may
     /// start); NaN counts as 1.0.

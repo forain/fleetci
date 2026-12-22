@@ -1,5 +1,6 @@
 <section class="card {{ job.pill_class }}">
   <h2>{{ job.id }} <span class="pill {{ job.pill_class }}">{{ job.pill }}</span></h2>
+  {% if !waits.is_empty() %}<p class="sub waits">{{ job.pill }}: {{ waits }}</p>{% endif %}
   <p class="sub">{{ job.what }} · commit <span class="mono">{{ job.sha }}</span></p>
   <p class="sub">{{ job.timing }}{% if !job.left.is_empty() %} · <b>{{ job.left }}</b>{% endif %} · asked for by {{ job.owner }}, {{ created }} UTC</p>
   {% for l in links %}<p class="sub">{{ l.0 }} <a href="/jobs/{{ l.1 }}">{{ l.1 }}</a></p>{% endfor %}

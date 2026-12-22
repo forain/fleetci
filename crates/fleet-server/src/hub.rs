@@ -85,6 +85,8 @@ pub struct Health {
     pub machines_total: usize,
     pub machines_online: usize,
     pub workers_connected: usize,
+    pub jobs_running: usize,
+    pub jobs_queued: usize,
     pub alerts: Vec<Alert>,
 }
 
@@ -842,9 +844,12 @@ impl Core {
                 machines_total: self.cfg.machines.len(),
                 machines_online: 0,
                 workers_connected: 0,
+                jobs_running: 0,
+                jobs_queued: 0,
                 alerts,
             };
         }
+        let (jobs_running, jobs_queued) = self.open_jobs().await;
         let inner = self.inner.lock().await;
         Health {
             ok: db_ok,
@@ -859,6 +864,8 @@ impl Core {
                 .values()
                 .filter(|m| m.row.online && !m.row.needs_upgrade)
                 .count(),
+            jobs_running,
+            jobs_queued,
             workers_connected: inner.machines.values().filter(|m| m.conn.is_some()).count(),
             alerts,
         }

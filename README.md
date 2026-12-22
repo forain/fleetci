@@ -20,6 +20,8 @@ x86_64 or arm64) and connects out to it, so workers need no open ports.
 - **Sends only what changed** of a disk image: blocks are matched by content.
 - **Merge queue** with batches, bisection of failures and speculative trains.
   What fails on main as well, on the same machine, strikes no lane.
+- **Limits per lane**, so that many lane runs do not hold up the merge queue,
+  which goes first and may have lane work stopped and queued again.
   `shadow` mode tests everything and moves no branch. It never pushes.
 - **Web page** (read-only) and a **command line** for everything else.
 
@@ -28,6 +30,7 @@ x86_64 or arm64) and connects out to it, so workers need no open ports.
 ```sh
 fleet status                                   # machines, running work, alerts
 J=$(fleet run <full-sha> --suite vfs)          # build and test a commit
+fleet jobs --state open                        # running: a task runs; queued: none does
 fleet wait $J && fleet result $J               # exit code: 0 pass, 1 fail, 3 neither
 fleet logs $J --task $J.t3 --follow
 fleet queue add <lane> <full-sha> "message"

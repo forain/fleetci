@@ -88,6 +88,9 @@ pub struct ServerConfig {
     /// When the server's own disks run full.
     #[serde(default)]
     pub disk: crate::disk::DiskConfig,
+    /// What one lane may take of the fleet.
+    #[serde(default)]
+    pub lanes: LaneLimits,
     /// The farm scripts' locks, honoured until the scripts are retired
     /// (design 20).
     #[serde(default)]
@@ -158,6 +161,29 @@ pub struct SkipConfig {
     pub machine: Option<MachineId>,
     /// Why. Required: a skip without a reason is refused.
     pub reason: String,
+}
+
+/// `[lanes]`: limits of lane runs. The merge queue has none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LaneLimits {
+    /// Runs of one lane that are worked on; its others wait. 0: no limit.
+    pub max_open_jobs: u32,
+    /// Test shards of one lane that run at once. 0: no limit.
+    pub max_running_shards: u32,
+    /// Refuse a lane run that names no suite, unless it says `full`: the
+    /// merge queue tests everything anyway.
+    pub refuse_full_runs: bool,
+}
+
+impl Default for LaneLimits {
+    fn default() -> Self {
+        Self {
+            max_open_jobs: 2,
+            max_running_shards: 8,
+            refuse_full_runs: true,
+        }
+    }
 }
 
 /// Resource needs and timeouts of engine-made tasks.
@@ -472,6 +498,11 @@ impl ServerConfig {
             artifacts: ArtifactConfig::default(),
             source_git_dir: None,
             legacy_locks: Default::default(),
+            lanes: LaneLimits {
+                max_open_jobs: 0,
+                max_running_shards: 0,
+                refuse_full_runs: false,
+            },
             disk: crate::disk::DiskConfig {
                 reserve_mb: 0,
                 ..Default::default()

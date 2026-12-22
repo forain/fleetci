@@ -568,6 +568,8 @@ impl Core {
                             env: BTreeMap::new(),
                             priority: 0,
                             card_key: None,
+                            lane: None,
+                            full: false,
                             keep: false,
                         };
                         let queue = st.queue.as_ref().expect("loaded");
@@ -1059,8 +1061,14 @@ impl Core {
     pub async fn queue_status(&self) -> Result<QueueStatus> {
         let st = self.mq.lock().await;
         let q = st.queue.as_ref().expect("loaded at start");
+        let mut view = q.view();
+        for stage in view.train.iter_mut().flat_map(|t| &mut t.stages) {
+            if let Some(job) = &stage.job {
+                stage.job_state = self.job_rec(job).await.ok().map(|r| r.job.state);
+            }
+        }
         Ok(QueueStatus {
-            view: q.view(),
+            view,
             mode: self.cfg.queue.mode.as_str().to_string(),
             pause_reason: q.pause_reason().map(str::to_string),
             main: q.main().cloned(),

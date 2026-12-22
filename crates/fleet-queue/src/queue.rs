@@ -550,6 +550,7 @@ impl Queue {
                         tip: s.tip.clone(),
                         job: s.job.clone(),
                         state: s.state,
+                        job_state: None,
                         extra_legs: s.extra_legs.clone(),
                     })
                     .collect(),

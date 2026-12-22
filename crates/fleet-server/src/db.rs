@@ -239,6 +239,23 @@ impl Db {
 
     /// Samples received at or after `since`, oldest first. With more than
     /// `limit` matches the newest `limit` are returned.
+    /// Free MB of a machine's work disk over a stretch of time.
+    pub async fn free_disk(&self, name: &MachineId, from: Ts, to: Ts) -> Result<Vec<(Ts, u64)>> {
+        let rows = sqlx::query(
+            "SELECT ts, json_extract(data, '$.disks[0].free_mb') FROM snapshots
+             WHERE machine = ?1 AND ts BETWEEN ?2 AND ?3 ORDER BY ts",
+        )
+        .bind(name.as_str())
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| Some((r.get(0), r.get::<Option<i64>, _>(1)? as u64)))
+            .collect())
+    }
+
     pub async fn snapshots_since(
         &self,
         machine: &MachineId,

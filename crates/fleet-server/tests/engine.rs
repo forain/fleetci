@@ -889,6 +889,10 @@ async fn cancelling_someone_elses_job_needs_force_and_is_logged() {
     let r = call(&f.core, "POST", &path, &[("authorization", &other)], "").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
     assert_eq!(r.parse::<ApiError>().code, "refused-by-policy");
+    eventually("it runs", || async {
+        f.core.job_detail(&job.id).await.unwrap().job.state == JobState::Running
+    })
+    .await;
     let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", job.id))
         .await
         .parse();
@@ -1212,4 +1216,222 @@ async fn a_busy_mac_lets_an_overflow_pi_build_and_a_failed_one_goes_back() {
         .offers_of(&job.id, TaskKind::Build)
         .iter()
         .any(|(m, _)| m == "mac"));
+}
+
+// ----- queued or running, lane limits, the merge queue first
+
+async fn shown(f: &Fleet, id: &JobId) -> (JobState, Vec<String>, Option<String>) {
+    let d = f.core.job_detail(id).await.unwrap();
+    let legs = d.legs.iter().map(|l| l.state.clone()).collect();
+    (d.job.state, legs, d.waits)
+}
+
+async fn listed(f: &Fleet, state: &str) -> Vec<String> {
+    let jobs: Vec<Job> = get(&f.core, &format!("/api/v1/jobs?state={state}"))
+        .await
+        .parse();
+    jobs.iter().map(|j| j.id.to_string()).collect()
+}
+
+#[tokio::test]
+async fn a_job_is_running_only_while_one_of_its_tasks_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.machines[0].policy.max_guests = 1;
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop"], T0).await;
+    f.set_plan(&["t1"]);
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::TestShard => Do::Hold,
+        _ => Do::Send,
+    });
+    let first = f.lane_run(SHA_A, &["x86_64"]).await;
+    let is_shard = |job: &JobId| {
+        let job = job.clone();
+        move |_: &str, s: &TaskSpec| s.kind == TaskKind::TestShard && s.job == job
+    };
+    let (_, one) = f.offer_where("the first shard", is_shard(&first.id)).await;
+    let second = f.lane_run(SHA_A, &["x86_64"]).await;
+    // Its plan has run; its shard waits for the only slot.
+    eventually("the second is planned", || async {
+        let d = f.core.job_detail(&second.id).await.unwrap();
+        d.tasks.len() == 2 && d.tasks[1].state == TaskState::Queued
+    })
+    .await;
+    assert_eq!(shown(&f, &first.id).await.0, JobState::Running);
+    assert_eq!(shown(&f, &first.id).await.1, ["testing"]);
+    let (state, legs, waits) = shown(&f, &second.id).await;
+    assert_eq!((state, legs[0].as_str()), (JobState::Queued, "queued"));
+    let waits = waits.unwrap();
+    assert!(waits.starts_with("waits for desktop, about"), "{waits}");
+    // The same everywhere.
+    assert_eq!(listed(&f, "running").await, [first.id.to_string()]);
+    assert_eq!(listed(&f, "queued").await, [second.id.to_string()]);
+    assert_eq!(listed(&f, "open").await.len(), 2);
+    let bad = get(&f.core, "/api/v1/jobs?state=nonsense").await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let page = |id: &JobId| format!("/jobs/{id}");
+    let html = get(&f.core, &page(&second.id)).await.text;
+    assert!(html.contains("pill queued\">queued"), "{html}");
+    assert!(html.contains("queued: waits for desktop"));
+    assert!(html.contains("started") && !html.contains("running for"));
+    let start = get(&f.core, "/").await.text;
+    assert!(start.contains("jobs: 1 running, 1 queued"), "{start}");
+    // It still counts as not finished.
+    let (job, timed_out) = f
+        .core
+        .wait_job(&second.id, Duration::from_millis(50))
+        .await
+        .unwrap();
+    assert!(timed_out && job.state == JobState::Queued);
+
+    // The page hears of it, both ways.
+    let req = axum::http::Request::get(format!("/ui/jobs/{}/stream", second.id))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let app = fleet_server::server::app(f.core.clone());
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    let mut body = resp.into_body().into_data_stream();
+    let mut sees = async |what: &str| {
+        for _ in 0..20 {
+            let next = futures_util::StreamExt::next(&mut body);
+            let chunk = tokio::time::timeout(Duration::from_secs(20), next).await;
+            let chunk = chunk.expect(what).unwrap().unwrap();
+            if String::from_utf8_lossy(&chunk).contains(what) {
+                return;
+            }
+        }
+        panic!("never seen: {what}");
+    };
+    sees("pill queued\">queued").await;
+    f.release("desktop", &one.id);
+    let (_, two) = f
+        .offer_where("the second shard", is_shard(&second.id))
+        .await;
+    sees("pill info\">running").await;
+    assert_eq!(shown(&f, &second.id).await.0, JobState::Running);
+    assert_eq!(shown(&f, &second.id).await.2, None);
+    // And back: the machine drops it, and it waits again.
+    let mut f = f;
+    f.kill("desktop").await;
+    for _ in 0..6 {
+        f.clock.advance(60);
+        f.core.tick().await.unwrap();
+    }
+    assert_eq!(shown(&f, &second.id).await.0, JobState::Queued);
+    sees("pill queued\">queued").await;
+    let _ = two;
+    // Ended states stay what they are.
+    assert_eq!(shown(&f, &first.id).await.0, JobState::Finished);
+    assert_eq!(listed(&f, "finished").await, [first.id.to_string()]);
+}
+
+#[tokio::test]
+async fn a_lane_has_two_jobs_at_work_and_the_others_say_why_they_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.lanes = fleet_server::config::LaneLimits::default();
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop"], T0).await;
+    f.set_plan(&["t1"]);
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::TestShard => Do::Hold,
+        _ => Do::Send,
+    });
+    // Every suite only on purpose.
+    let body = serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["x86_64"]});
+    let r = post(&f.core, "/api/v1/jobs", &body.to_string()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text.contains("--full") && r.text.contains("merge queue"));
+    let run = |lane: &'static str, full: bool| {
+        let mut b = body.clone();
+        b["lane"] = lane.into();
+        if full {
+            b["full"] = true.into();
+        } else {
+            b["suites"] = serde_json::json!(["boot"]);
+        }
+        f.submit(b)
+    };
+    let jobs = [
+        run("a", true).await,
+        run("a", false).await,
+        run("a", false).await,
+        run("b", false).await,
+    ];
+    let shards = |i: usize| f.offers_of(&jobs[i].id, TaskKind::TestShard);
+    for i in [0, 1, 3] {
+        let job = jobs[i].id.clone();
+        f.offer_where("a shard", move |_, s| {
+            s.kind == TaskKind::TestShard && s.job == job
+        })
+        .await;
+    }
+    f.core.schedule().await.unwrap();
+    assert!(f.offers_of(&jobs[2].id, TaskKind::Plan).is_empty());
+    let (state, _, waits) = shown(&f, &jobs[2].id).await;
+    assert_eq!(state, JobState::Queued);
+    let why = format!("lane limit: {}, {} of a go first", jobs[0].id, jobs[1].id);
+    assert_eq!(waits.as_deref(), Some(why.as_str()));
+    let d = f.core.job_detail(&jobs[2].id).await.unwrap();
+    assert_eq!(d.tasks[0].waits, [why]);
+    // One ends: the next begins.
+    f.release("desktop", &shards(0)[0].1.id);
+    f.finished(&jobs[0].id).await;
+    let third = jobs[2].id.clone();
+    f.offer_where("the third job's shard", move |_, s| {
+        s.kind == TaskKind::TestShard && s.job == third
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lane_shard_makes_room_for_the_queue_and_loses_no_try() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.machines[0].policy.max_guests = 1;
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop"], T0).await;
+    // Ten minutes: what ends within a minute is left to end.
+    let names: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+    f.set_plan(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let h = hold.clone();
+    f.set_hook(move |_, s, _| {
+        if s.kind == TaskKind::TestShard && s.sha.as_str() == SHA_A && h.load(Ordering::SeqCst) {
+            Do::Hold
+        } else {
+            Do::Send
+        }
+    });
+    let lane = f.lane_run(SHA_A, &["x86_64"]).await;
+    let (_, shard) = f
+        .offer_where("the lane's shard", |_, s| s.kind == TaskKind::TestShard)
+        .await;
+    let spec: JobSpec = serde_json::from_value(
+        serde_json::json!({"kind": "queue-batch", "ref": SHA_B, "arches": ["x86_64"]}),
+    )
+    .unwrap();
+    let batch = f
+        .core
+        .create_job(spec, "queue", Default::default())
+        .await
+        .unwrap();
+    eventually("the batch waits for the slot", || async {
+        let d = f.core.job_detail(&batch.id).await.unwrap();
+        f.core.schedule().await.unwrap();
+        d.tasks.iter().any(|t| {
+            t.spec.kind == TaskKind::TestShard && t.waits.iter().any(|w| w.contains("busy"))
+        })
+    })
+    .await;
+    assert!(f.seen.lock().unwrap().cancels.is_empty(), "not at once");
+    hold.store(false, Ordering::SeqCst);
+    f.advance(70).await;
+    assert_eq!(f.finished(&batch.id).await.verdict, Some(Verdict::Pass));
+    let stopped = f.seen.lock().unwrap().cancels.clone();
+    assert_eq!(stopped, [("desktop".to_string(), shard.id.clone())]);
+    // Queued again, passed, and no failure anywhere.
+    assert_eq!(f.finished(&lane.id).await.verdict, Some(Verdict::Pass));
+    let res = f.result(&lane.id).await;
+    assert_eq!((res.ledger.ok, res.ledger.flaky_ok), (10, 0));
+    assert!(events_of(&f.core, "task.retry").await.is_empty());
+    assert_eq!(events_of(&f.core, "task.preempted").await.len(), 1);
 }

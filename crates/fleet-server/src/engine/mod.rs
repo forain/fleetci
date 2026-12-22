@@ -16,7 +16,9 @@ pub mod base;
 pub(crate) mod eta;
 pub mod extra;
 pub mod flow;
+pub mod lanes;
 pub mod sched;
+pub mod shown;
 pub mod store;
 pub mod types;
 pub mod views;
@@ -116,6 +118,8 @@ pub struct Engine {
     /// Why the due nightly board build does not start, when a person has to
     /// do something about it.
     pub(crate) nightly_waits: Option<String>,
+    /// What tasks really used of their machine's disk.
+    pub(crate) disk_use: lanes::DiskUse,
 }
 
 /// A machine held for shards that run alone, of any job, one after another.
@@ -124,6 +128,8 @@ pub(crate) struct QuietHold {
     pub since: Ts,
     /// It had other work when the hold began and had to be emptied.
     pub drained: bool,
+    /// Since when no machine can take the shard it is held for.
+    pub lost: Option<Ts>,
 }
 
 impl Engine {
@@ -139,6 +145,30 @@ impl Engine {
 
     pub(crate) fn all_tasks(&self) -> impl Iterator<Item = &TaskRow> {
         self.jobs.values().flat_map(|j| j.tasks.values())
+    }
+
+    /// Open shards (of any job) that wait for `prep`, directly or through a
+    /// fetch that depends on it.
+    pub(crate) fn waiters(&self, prep: &TaskId) -> Vec<TaskId> {
+        let fetches: Vec<&TaskId> = self
+            .all_tasks()
+            .filter(|t| {
+                t.is_open()
+                    && t.spec.kind == TaskKind::FetchArtifact
+                    && t.spec.depends_on.contains(prep)
+            })
+            .map(|t| t.id())
+            .collect();
+        self.all_tasks()
+            .filter(|t| {
+                t.is_open()
+                    && t.meta
+                        .wait_for
+                        .as_ref()
+                        .is_some_and(|w| w == prep || fetches.contains(&w))
+            })
+            .map(|t| t.id().clone())
+            .collect()
     }
 
     pub(crate) fn has_artifact(
@@ -178,6 +208,7 @@ impl Core {
     pub(crate) async fn engine_load(&self) -> Result<()> {
         let mut eng = self.engine.lock().await;
         eng.skips = self.cfg.skip_lists();
+        eng.disk_use = self.load_disk_use().await?;
         for rec in self.db.load_open_jobs().await? {
             for id in rec.tasks.keys() {
                 eng.task_job.insert(id.clone(), rec.job.id.clone());
@@ -195,6 +226,7 @@ impl Core {
                     QuietHold {
                         since,
                         drained: true,
+                        lost: None,
                     },
                 );
             }
@@ -419,6 +451,8 @@ impl Core {
         actor: &str,
         meta: JobMeta,
     ) -> std::result::Result<Job, EngineError> {
+        let mut meta = meta;
+        self.name_lane(&spec, &mut meta).await;
         let mut eng = self.engine.lock().await;
         let job = self.create_job_locked(&mut eng, spec, actor, meta).await?;
         self.schedule_locked(&mut eng).await?;
@@ -733,7 +767,7 @@ impl Core {
                 for t in rec.tasks.values().filter(|t| !t.is_active() && t.is_open()) {
                     self.db.save_task(t).await?;
                 }
-                rec.job
+                rec.shown()
             }
             None => {
                 let Some(mut rec) = self.db.load_job(id).await? else {
@@ -756,10 +790,13 @@ impl Core {
         Ok(job)
     }
 
-    /// A job in any state, from memory or the database.
+    /// A job in any state, from memory or the database, with the state it
+    /// is shown with.
     pub async fn job_rec(&self, id: &JobId) -> std::result::Result<JobRec, EngineError> {
         if let Some(rec) = self.engine.lock().await.jobs.get(id) {
-            return Ok(rec.clone());
+            let mut rec = rec.clone();
+            rec.job = rec.shown();
+            return Ok(rec);
         }
         self.db
             .load_job(id)

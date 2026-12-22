@@ -54,6 +54,8 @@ pub struct MachineInput {
 /// Input of the Fleet page.
 #[derive(Clone, Debug)]
 pub struct FleetInput {
+    /// Open jobs: running, queued.
+    pub jobs: (usize, usize),
     pub machines: Vec<MachineInput>,
     pub alerts: Vec<Alert>,
     pub now: Ts,
@@ -487,10 +489,12 @@ fn fleet_body(input: &FleetInput) -> FleetBody {
             })
             .collect(),
         summary: format!(
-            "{online} of {} machines online · {tasks} task{} running · {guests} guest{} · {} UTC",
+            "{online} of {} machines online · {tasks} task{} running · {guests} guest{} · jobs: {} running, {} queued · {} UTC",
             input.machines.len(),
             if tasks == 1 { "" } else { "s" },
             if guests == 1 { "" } else { "s" },
+            input.jobs.0,
+            input.jobs.1,
             fmt_ts(input.now)
         ),
         cards: input.machines.iter().map(|m| card(m, input.now)).collect(),
@@ -724,6 +728,7 @@ mod tests {
     #[test]
     fn fleet_page_shows_every_card_field() {
         let input = FleetInput {
+            jobs: (1, 2),
             machines: vec![
                 machine("pi1", MachineState::Online, true),
                 machine("mac", MachineState::Offline, false),
@@ -777,6 +782,7 @@ mod tests {
     fn a_drained_machine_is_idle_once_its_tasks_are_done() {
         let render = |m| {
             fleet_fragment(&FleetInput {
+                jobs: (1, 2),
                 machines: vec![m],
                 alerts: vec![],
                 now: 1_000,
@@ -802,6 +808,7 @@ mod tests {
             ..Default::default()
         };
         let html = fleet_fragment(&FleetInput {
+            jobs: (1, 2),
             machines: vec![m],
             alerts: vec![],
             now: 1_000,
@@ -814,6 +821,7 @@ mod tests {
     #[test]
     fn fragment_is_the_page_body_and_has_no_document_shell() {
         let input = FleetInput {
+            jobs: (1, 2),
             machines: vec![machine("pi1", MachineState::Draining, true)],
             alerts: vec![],
             now: 1_000,

@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 pub struct Adjust {
     pub mem_mb: i64,
     pub disk_mb: i64,
+    /// Disk and memory kept for tasks that wait for the host: that of the
+    /// largest one. They do not start all at once, and what those that do
+    /// start use is in the next snapshot. (Added up, a dozen waiting tasks
+    /// once made 127 GB of free disk look like 28.) Their guests do add up:
+    /// that keeps later tasks behind them.
+    pub waiting_disk_mb: i64,
+    pub waiting_mem_mb: i64,
     pub guests: i64,
     pub builds: i64,
     /// Skip the load rule: used when looking ahead to a time when running
@@ -24,6 +31,19 @@ impl Adjust {
     /// Adds the needs of `spec`.
     pub fn take(&mut self, spec: &TaskSpec) {
         self.apply(spec, 1);
+    }
+
+    /// Keeps room for `spec`, which waits for the host.
+    pub fn keep_for(&mut self, spec: &TaskSpec, add_up: bool) {
+        self.take(spec);
+        if !add_up {
+            let r = &spec.requirements;
+            let (disk, mem) = (r.disk_mb as i64, r.mem_mb as i64);
+            self.disk_mb -= disk;
+            self.mem_mb -= mem;
+            self.waiting_disk_mb = self.waiting_disk_mb.max(disk);
+            self.waiting_mem_mb = self.waiting_mem_mb.max(mem);
+        }
     }
 
     /// Releases the needs of `spec`.
@@ -229,7 +249,7 @@ pub fn free_mem_mb(host: &HostState, adjust: &Adjust) -> i64 {
         .snapshot
         .as_ref()
         .map_or(0, |s| s.mem_free_mb as i64);
-    free - unreflected(host).mem_mb - adjust.mem_mb
+    free - unreflected(host).mem_mb - adjust.mem_mb - adjust.waiting_mem_mb
 }
 
 /// Admission of one more task on `host` (7.2.2), with `adjust` on top of
@@ -305,7 +325,7 @@ pub fn admit(
     let Some(disk) = work_root else {
         return Err(Inadmissible::NoWorkRoot);
     };
-    let free_mb = disk.free_mb as i64 - pending.disk_mb - adjust.disk_mb;
+    let free_mb = disk.free_mb as i64 - pending.disk_mb - adjust.disk_mb - adjust.waiting_disk_mb;
     let need_mb = req.disk_mb as i64 + i64::from(host.view.policy.disk_floor_gb) * 1024;
     if free_mb < need_mb {
         return Err(Inadmissible::Disk { free_mb, need_mb });
@@ -623,6 +643,7 @@ mod tests {
         run_on(&mut h, &shard("r", Arch::Aarch64, &["x"]), 5);
         assert_eq!(adm(&t, &h), Ok(()));
         h.active.push(ActiveTask {
+            may_stop: false,
             spec: shard("l", Arch::Aarch64, &["y"]).spec,
             state: TaskState::Leased,
             class: fleet_proto::PriorityClass::Lane,
@@ -671,6 +692,7 @@ mod tests {
         let mut leased = shard("l", Arch::Aarch64, &["y"]).spec;
         leased.requirements.mem_mb = 2049;
         h.active.push(ActiveTask {
+            may_stop: false,
             spec: leased,
             state: TaskState::Leased,
             class: fleet_proto::PriorityClass::Lane,

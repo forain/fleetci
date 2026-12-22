@@ -47,6 +47,13 @@ pub struct MachineModel {
     pub build_speed: Vec<BuildSpeed>,
     /// Seconds to send one image set to this machine.
     pub transfer_s: Option<f64>,
+    /// Free disk, of which running tasks use little.
+    #[serde(default = "d_free")]
+    pub free_disk_gb: u64,
+}
+
+fn d_free() -> u64 {
+    200
 }
 
 impl MachineModel {
@@ -121,6 +128,7 @@ impl Default for FleetModel {
                 factor: 450.0 / 3286.0,
             }],
             transfer_s: Some(60.0),
+            free_disk_gb: d_free(),
         };
         FleetModel {
             machines: vec![
@@ -141,6 +149,7 @@ impl Default for FleetModel {
                     guest_speed: vec![gs(X86_64, Kvm, 1.0), gs(Aarch64, Tcg, 0.4 / 6.3)],
                     build_speed: vec![],
                     transfer_s: None,
+                    free_disk_gb: d_free(),
                 },
                 MachineModel {
                     name: "mac".to_string(),
@@ -159,6 +168,7 @@ impl Default for FleetModel {
                     guest_speed: vec![gs(Aarch64, Hvf, 1.0)],
                     build_speed: vec![],
                     transfer_s: None,
+                    free_disk_gb: d_free(),
                 },
                 MachineModel {
                     name: "laptop".to_string(),
@@ -180,6 +190,7 @@ impl Default for FleetModel {
                         factor: 0.4,
                     }],
                     transfer_s: None,
+                    free_disk_gb: d_free(),
                 },
                 pi("pi1", 20, vec![TesterA64, DevicePi]),
                 pi("pi2", 12, vec![TesterA64]),
@@ -273,6 +284,7 @@ impl FleetModel {
                         guest_speed: vec![],
                         build_speed: vec![],
                         transfer_s: None,
+                        free_disk_gb: d_free(),
                     });
                     fleet.machines.len() - 1
                 }

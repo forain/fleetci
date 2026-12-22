@@ -289,6 +289,14 @@ impl Sim {
     }
 
     /// (c) Queue throughput, simulated against recorded.
+    /// Of every merged lane: seconds it waited, and when it merged.
+    pub fn merge_waits(&self) -> Vec<(i64, i64)> {
+        self.entries()
+            .iter()
+            .filter_map(|e| e.merged.map(|m| (m - e.arrival, m)))
+            .collect()
+    }
+
     pub fn queue_report(&self) -> QueueReport {
         let entries = self.entries();
         let mut r = QueueReport {

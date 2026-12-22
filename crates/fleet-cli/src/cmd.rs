@@ -86,6 +86,10 @@ pub struct Health {
     #[serde(default)]
     pub machines_online: usize,
     #[serde(default)]
+    pub jobs_running: usize,
+    #[serde(default)]
+    pub jobs_queued: usize,
+    #[serde(default)]
     pub alerts: Vec<HealthAlert>,
 }
 
@@ -178,11 +182,13 @@ async fn run_fleet(cli: &Cli, client: &Client, out: &mut dyn Write) -> Result<()
                 .sum();
             writeln!(
                 out,
-                "fleet: {}/{} machines online, {} task{} running, server {} (proto {})",
+                "fleet: {}/{} machines online, {} task{} running, jobs: {} running, {} queued, server {} (proto {})",
                 health.machines_online,
                 health.machines_total,
                 tasks,
                 if tasks == 1 { "" } else { "s" },
+                health.jobs_running,
+                health.jobs_queued,
                 health.version,
                 health.proto
             )

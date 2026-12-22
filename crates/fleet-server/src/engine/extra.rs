@@ -238,6 +238,7 @@ impl Core {
         rec: &super::types::JobRec,
     ) -> BTreeMap<TaskId, Vec<String>> {
         let eng = self.engine.lock().await;
+        let held = self.held_jobs(&eng);
         let mut out = BTreeMap::new();
         for t in rec.tasks.values().filter(|t| t.is_open() && !t.is_active()) {
             let mut lines = Vec::new();
@@ -246,6 +247,8 @@ impl Core {
             } else if t.state == TaskState::Blocked {
                 let on: Vec<&str> = t.spec.depends_on.iter().map(|d| d.as_str()).collect();
                 lines.push(format!("{} to end", on.join(", ")));
+            } else if let Some(why) = held.get(rec.id()) {
+                lines.push(why.clone());
             } else if let Some(why) = self.uploads_stopped().filter(|_| t.spec.upload) {
                 lines.push(format!("room on the server's disk: {why}"));
             } else if let Some(w) = eng.waiting.get(t.id()) {
@@ -437,6 +440,8 @@ impl Core {
                     env: BTreeMap::new(),
                     priority: NIGHTLY_PRIORITY,
                     card_key: None,
+                    lane: None,
+                    full: false,
                     keep: false,
                 };
                 self.create_job(spec, NIGHTLY_ACTOR, JobMeta::default())

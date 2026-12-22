@@ -22,6 +22,10 @@ pub struct ActiveTask {
     /// When it started running; `None` while only leased.
     pub started: Option<Ts>,
     pub lease_expires: Option<Ts>,
+    /// Work of a lane run that may be stopped and queued again for a queue
+    /// batch: no batch needs it, and it was not stopped too often already.
+    #[serde(default)]
+    pub may_stop: bool,
 }
 
 /// An exclusive lease on a machine (quiet or device).
@@ -137,6 +141,23 @@ pub struct QueuedTask {
     /// of the last infra failure).
     #[serde(default)]
     pub avoid_hosts: Vec<MachineId>,
+    /// Queue batches: since when nothing is left of the job but shards that
+    /// run alone.
+    #[serde(default)]
+    pub only_quiet_since: Option<Ts>,
+    /// Since when this task itself waits.
+    #[serde(default)]
+    pub waiting_since: Option<Ts>,
+    /// The lane the job is for, and how many more of its shards may start.
+    #[serde(default)]
+    pub lane: Option<LaneRoom>,
+}
+
+/// See [`QueuedTask::lane`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneRoom {
+    pub name: String,
+    pub shards: u32,
 }
 
 /// Everything one scheduler tick needs.

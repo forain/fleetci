@@ -77,6 +77,7 @@ async fn fleet_input(core: &Core) -> FleetInput {
         })
         .collect();
     FleetInput {
+        jobs: core.open_jobs().await,
         machines,
         alerts: core.alerts().await,
         now: core.now(),
@@ -143,13 +144,9 @@ async fn jobs_input(core: &Core, q: &JobsQuery) -> Result<JobsInput, ApiFail> {
         card: None,
         limit: JOBS_SHOWN,
     };
-    let found = core
-        .db()
-        .list_jobs(&filter)
-        .await
-        .map_err(|e| ApiFail::internal(format!("{e:#}")))?;
+    let found = core.list_jobs(&filter).await?;
     let mut jobs = Vec::with_capacity(found.len());
-    for (job, _) in found {
+    for job in found {
         // Only open jobs have times worth the extra load. The counts are
         // shown for ended ones too: a pass says what was not run.
         let detail = match job.state {
@@ -161,7 +158,8 @@ async fn jobs_input(core: &Core, q: &JobsQuery) -> Result<JobsInput, ApiFail> {
             None => core.db().ledger_summary(&job.id).await.ok(),
         };
         jobs.push(JobInput {
-            job,
+            // Read later than the list: its state goes with its times.
+            job: detail.as_ref().map_or(job, |d| d.job.clone()),
             ledger,
             remaining_s: detail.as_ref().and_then(|d| d.remaining_s),
             late: detail.is_some_and(|d| d.late),

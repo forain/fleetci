@@ -440,7 +440,29 @@ impl Core {
                 on == Some(&l.machine)
             });
             if wanted {
+                if let Some(q) = eng.quiet.get_mut(&l.machine) {
+                    q.lost = None;
+                }
                 continue;
+            }
+            // For the moment no machine at all can take the shard: a short
+            // spell of load, or a heartbeat that is late. What has been
+            // emptied so far is not thrown away for that.
+            let nowhere = eng.task(&l.holder).is_some_and(|t| {
+                t.is_open()
+                    && !t.is_active()
+                    && !is_bound(t)
+                    && eng
+                        .waiting
+                        .get(&l.holder)
+                        .is_some_and(|w| w.intended.is_none())
+            });
+            if nowhere {
+                if let Some(q) = eng.quiet.get_mut(&l.machine) {
+                    if now - *q.lost.get_or_insert(now) < DRAIN_GRACE_S {
+                        continue;
+                    }
+                }
             }
             opened = true;
             self.db.drop_lease(&l.resource).await?;
@@ -493,6 +515,7 @@ impl Core {
             super::QuietHold {
                 since: now,
                 drained,
+                lost: None,
             },
         );
         self.hold_lease(machine, Exclusive::Quiet, task, now + LEASE_S)
@@ -528,7 +551,8 @@ impl Core {
                 for t in j.tasks.values() {
                     if t.is_active() && t.machine.as_ref() == Some(&view.id) {
                         active.push(ActiveTask {
-                            spec: t.spec.clone(),
+                            may_stop: may_stop(eng, j, t),
+                            spec: by_measure(eng, t),
                             state: t.state,
                             class: super::base::class_of(j),
                             started: t.started,
@@ -574,10 +598,18 @@ impl Core {
             .into_iter()
             .map(|(m, _)| m)
             .collect();
+        let held = self.held_jobs(eng);
         let mut queued = Vec::new();
         for j in eng.jobs.values() {
+            let only_quiet_since = only_quiet_since(j);
+            let (waits, lane) = (held.contains_key(&j.job.id), self.lane_room(eng, j));
             for t in j.tasks.values() {
                 if t.state != TaskState::Queued || is_bound(t) != bound {
+                    continue;
+                }
+                // Over its lane's limit. A build may be what another job
+                // waits for.
+                if waits && matches!(t.spec.kind, TaskKind::Plan | TaskKind::TestShard) {
                     continue;
                 }
                 // It could not deliver what it builds.
@@ -605,8 +637,10 @@ impl Core {
                     }
                 }
                 queued.push(QueuedTask {
-                    spec: t.spec.clone(),
-                    class: super::base::class_of(j),
+                    waiting_since: Some(t.created),
+                    lane: lane.clone(),
+                    spec: by_measure(eng, t),
+                    class: needed_by(eng, j, t),
                     // Seconds of work that can save the rest of the batch.
                     priority: j.job.spec.priority
                         + if t.spec.kind == TaskKind::Check {
@@ -617,6 +651,7 @@ impl Core {
                     created: j.job.created,
                     excluded_hosts: excluded,
                     avoid_hosts: t.meta.avoid.clone(),
+                    only_quiet_since,
                 });
             }
         }
@@ -654,15 +689,20 @@ impl Core {
                 }
             }
         }
+        let need = |kind, declared| eng.disk_use.need_mb(kind, declared);
         Ok(SchedState {
             now,
             hosts,
             queued,
             build_kinds,
             prep: fleet_sched::state::PrepNeeds {
-                build_disk_mb: self.cfg.tasks.build_disk_mb,
+                build_disk_mb: need(TaskKind::Build, self.cfg.tasks.build_disk_mb),
+                // The first image set of a machine takes what it takes.
                 fetch_disk_mb: self.cfg.tasks.fetch_disk_mb,
-                fetch_delta_disk_mb: self.cfg.tasks.fetch_delta_disk_mb,
+                fetch_delta_disk_mb: need(
+                    TaskKind::FetchArtifact,
+                    self.cfg.tasks.fetch_delta_disk_mb,
+                ),
             },
             history: eng.history.clone(),
             speeds: eng.speeds.clone(),
@@ -724,6 +764,7 @@ impl Core {
                     return Ok(());
                 }
                 t.meta.preempted = true;
+                t.meta.stopped += 1;
                 let job = t.spec.job.clone();
                 self.save_t(eng, task).await?;
                 self.send_to(
@@ -954,7 +995,10 @@ impl Core {
                     .max(1),
             );
         }
+        let spec = by_measure(eng, t);
         let t = eng.task_mut(task).expect("checked above");
+        // The worker checks its disk by this too.
+        t.spec.requirements.disk_mb = spec.requirements.disk_mb;
         if let Some(total) = total {
             t.spec.command_timeouts = timeouts;
             t.spec.timeout_s = total;
@@ -1209,6 +1253,11 @@ impl Core {
             let wm = w.machine.clone().unwrap_or_else(|| from.clone());
             let class = state.host(&wm).map_or(&host.class, |h| &h.class);
             let full = est.task(&w.spec, &wm, class, None).seconds;
+            // One that has not begun waits itself.
+            if w.state == TaskState::Queued {
+                let start = eng.waiting.get(w.id()).and_then(|x| x.est_start_s);
+                wait_s += start.unwrap_or(0.0);
+            }
             wait_s += match (w.state, w.started) {
                 (TaskState::Running, Some(s)) => (full - (now - s) as f64).max(cfg.min_remaining_s),
                 _ => full,
@@ -1291,6 +1340,72 @@ impl Core {
             })
             .collect()
     }
+}
+
+/// How long a machine is kept for a shard that no machine can take.
+const DRAIN_GRACE_S: i64 = 180;
+/// A lane task is stopped for the merge queue at most this often.
+const MAX_STOPS: u32 = 2;
+
+/// The class of the job, or for a build or a transfer that of the most
+/// important job that waits for it: a lane run may have asked for the images
+/// of a queue batch first.
+fn needed_by(eng: &Engine, j: &super::types::JobRec, t: &TaskRow) -> fleet_proto::PriorityClass {
+    let own = super::base::class_of(j);
+    if !matches!(t.spec.kind, TaskKind::Build | TaskKind::FetchArtifact) {
+        return own;
+    }
+    eng.waiters(t.id())
+        .iter()
+        .filter_map(|w| eng.jobs.get(eng.task_job.get(w)?))
+        .map(super::base::class_of)
+        .fold(own, |a, b| a.max(b))
+}
+
+/// The task with the disk its kind really uses. A transfer says itself what
+/// it needs: that depends on what its machine has already.
+fn by_measure(eng: &Engine, t: &TaskRow) -> fleet_proto::TaskSpec {
+    let mut spec = t.spec.clone();
+    if matches!(spec.kind, TaskKind::TestShard | TaskKind::Build) {
+        let r = &mut spec.requirements;
+        r.disk_mb = eng.disk_use.need_mb(spec.kind, r.disk_mb);
+    }
+    spec
+}
+
+/// Lane work that may be stopped and queued again for a queue batch.
+fn may_stop(eng: &Engine, j: &super::types::JobRec, t: &TaskRow) -> bool {
+    super::base::class_of(j) == fleet_proto::PriorityClass::Lane
+        && t.meta.stopped < MAX_STOPS
+        && match t.spec.kind {
+            TaskKind::TestShard => true,
+            // Not if a batch waits for the images too.
+            TaskKind::Build => {
+                let mut queue = eng
+                    .jobs
+                    .values()
+                    .filter(|o| super::base::class_of(o) == fleet_proto::PriorityClass::Queue)
+                    .flat_map(|o| o.tasks.values());
+                !queue.any(|o| o.is_open() && t.spec.key.is_some() && o.spec.key == t.spec.key)
+            }
+            _ => false,
+        }
+}
+
+/// Since when a queue batch waits for nothing but shards that run alone.
+fn only_quiet_since(j: &super::types::JobRec) -> Option<Ts> {
+    let quiet = |t: &&TaskRow| fleet_sched::state::is_quiet_shard(&t.spec);
+    if super::base::class_of(j) != fleet_proto::PriorityClass::Queue
+        || !j.tasks.values().filter(|t| t.is_open()).all(|t| quiet(&t))
+    {
+        return None;
+    }
+    let ended = j.tasks.values().filter(|t| !quiet(t));
+    Some(
+        ended
+            .filter_map(|t| t.finished)
+            .fold(j.job.created, i64::max),
+    )
 }
 
 /// A shard that waits for a build or fetch on the host it is bound to.

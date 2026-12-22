@@ -238,6 +238,9 @@ pub fn shard(id: &str, arch: Arch, names: &[&str]) -> QueuedTask {
         created: NOW - 100,
         excluded_hosts: vec![],
         avoid_hosts: vec![],
+        only_quiet_since: None,
+        waiting_since: None,
+        lane: None,
     }
 }
 
@@ -259,6 +262,7 @@ pub fn run_on(h: &mut HostState, t: &QueuedTask, elapsed: i64) {
     s.mem_free_mb = s.mem_free_mb.saturating_sub(t.spec.requirements.mem_mb);
     s.mem_used_mb += t.spec.requirements.mem_mb;
     h.active.push(ActiveTask {
+        may_stop: t.class == PriorityClass::Lane,
         spec: t.spec.clone(),
         state: TaskState::Running,
         class: t.class,

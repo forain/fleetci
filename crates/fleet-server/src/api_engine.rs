@@ -19,9 +19,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use fleet_proto::{
     ArtifactManifest, ArtifactView, BatchSizeRequest, BuildKey, CancelRequest, CompareRequest,
-    Event, FlakeView, Job, JobDetail, JobId, JobResult, JobSpec, KeepRequest, LedgerRow, LogChunk,
-    LogInfo, MachineFlakes, PauseRequest, PushRequest, QueueAddRequest, QueueStatus, RetryRequest,
-    Sha, TaskId, WaitResult,
+    Event, FlakeView, Job, JobDetail, JobId, JobKind, JobResult, JobSpec, KeepRequest, LedgerRow,
+    LogChunk, LogInfo, MachineFlakes, PauseRequest, PushRequest, QueueAddRequest, QueueStatus,
+    RetryRequest, Sha, TaskId, WaitResult,
 };
 use futures_util::stream;
 use serde::de::DeserializeOwned;
@@ -169,8 +169,7 @@ async fn list_jobs(State(core): State<Arc<Core>>, Q(q): Q<JobsQuery>) -> ApiResu
         card: nonempty(q.card),
         limit: q.limit.unwrap_or(100).clamp(1, MAX_ROWS),
     };
-    let jobs = core.db().list_jobs(&filter).await.map_err(internal)?;
-    Ok(Json(jobs.into_iter().map(|(j, _)| j).collect()))
+    Ok(Json(core.list_jobs(&filter).await?))
 }
 
 async fn create_job(
@@ -183,6 +182,12 @@ async fn create_job(
     let c = core.clone();
     mutate(&core, &method, &uri, &headers, |actor| async move {
         let spec: JobSpec = body_json(&body)?;
+        let every_suite = spec.kind == JobKind::LaneRun && spec.suites.is_empty() && !spec.full;
+        if every_suite && c.config().lanes.refuse_full_runs {
+            return Err(ApiFail::usage(
+                "a lane run needs its suites (--suite, repeat for several): the merge queue does the full test of every lane; to run everything here all the same, say --full",
+            ));
+        }
         Ok(c.create_job(spec, &actor, JobMeta::default()).await?)
     })
     .await

@@ -9,9 +9,9 @@ use crate::exit;
 use crate::render::{self, age, kebab, table, utc};
 use clap::Subcommand;
 use fleet_proto::{
-    ArtifactManifest, ArtifactRecord, ArtifactView, Event, FlakeView, Job, JobDetail, JobResult,
-    LedgerRow, LegView, LogChunk, LogInfo, MachineFlakes, PushCheckReport, PushDone, QueueStatus,
-    Ts, Verdict, WaitResult,
+    ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, FlakeView, Job, JobDetail,
+    JobResult, JobState, LedgerRow, LegView, LogChunk, LogInfo, MachineFlakes, PushCheckReport,
+    PushDone, QueueStatus, StageState, TrainStage, Ts, Verdict, WaitResult,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -24,9 +24,16 @@ pub enum WorkCmd {
     Run {
         /// The full commit sha.
         sha: String,
-        /// Suite to run; repeat for several. Default: the server's.
+        /// Suite to run; repeat for several.
         #[arg(long = "suite", value_name = "K")]
         suites: Vec<String>,
+        /// Run every suite. The merge queue does that for each lane anyway.
+        #[arg(long, conflicts_with_all = ["suites", "checks", "board"])]
+        full: bool,
+        /// The lane this run is for. Default: the lane branch the commit is
+        /// on. A lane has a limited number of runs at once.
+        #[arg(long, value_name = "NAME")]
+        lane: Option<String>,
         /// both, x86_64 or aarch64.
         #[arg(long, default_value = "both")]
         arch: String,
@@ -60,7 +67,8 @@ pub enum WorkCmd {
     },
     /// List jobs, newest first.
     Jobs {
-        /// queued, running, finished or cancelled.
+        /// running: a task of it runs. queued: none does and it has not
+        /// ended. open: both of these. Or finished, or cancelled.
         #[arg(long)]
         state: Option<String>,
         /// lane-run, queue-batch, build, ...
@@ -302,7 +310,10 @@ pub fn job_detail(d: &JobDetail) -> String {
         j.id,
         kebab(&j.spec.kind),
         j.spec.sha,
-        verdict_text(j),
+        match &d.waits {
+            Some(why) => format!("{}: {why}", verdict_text(j)),
+            None => verdict_text(j),
+        },
         j.requested_by,
         age(d.age_s),
         utc(j.created),
@@ -478,6 +489,14 @@ pub fn result_text(r: &JobResult, bad_only: bool) -> String {
     s
 }
 
+/// The state of a stage; while it is tested, that of its job.
+fn stage_text(st: &TrainStage) -> String {
+    match (st.state, st.job_state) {
+        (StageState::Testing, Some(JobState::Queued)) => "queued".to_string(),
+        (s, _) => kebab(&s),
+    }
+}
+
 pub fn queue_text(q: &QueueStatus) -> String {
     let mut s = format!(
         "queue: {}{}  batch size {}  main {}\n",
@@ -505,7 +524,7 @@ pub fn queue_text(q: &QueueStatus) -> String {
             s += &format!(
                 "  {}. {}  [{}]{}{}{}\n",
                 i + 1,
-                kebab(&st.state),
+                stage_text(st),
                 st.lanes.join(" "),
                 st.tip
                     .as_ref()
@@ -531,7 +550,12 @@ pub fn queue_text(q: &QueueStatus) -> String {
             vec![
                 e.lane.clone(),
                 short(e.sha.as_str()).to_string(),
-                kebab(&e.state),
+                q.view
+                    .train
+                    .iter()
+                    .flat_map(|t| &t.stages)
+                    .find(|s| e.state == EntryState::Testing && s.lanes.contains(&e.lane))
+                    .map_or_else(|| kebab(&e.state), stage_text),
                 e.priority.to_string(),
                 e.strikes.to_string(),
                 e.added_by.clone(),
@@ -793,6 +817,8 @@ pub async fn run(
         WorkCmd::Run {
             sha,
             suites,
+            full,
+            lane,
             arch,
             kcfg,
             board,
@@ -823,6 +849,13 @@ pub async fn run(
                 "ref": sha, "suites": suites, "arches": arches, "kcfg": kcfg, "board": board,
                 "cmdline": cmdline, "machine": machine, "priority": priority, "card_key": card, "keep": keep,
             });
+            let mut body = body;
+            if *full {
+                body["full"] = json!(true);
+            }
+            if let Some(l) = lane {
+                body["lane"] = json!(l);
+            }
             let job: Job = client.post("/jobs", &body).await?;
             if json_out {
                 put_json(out, &job)?;

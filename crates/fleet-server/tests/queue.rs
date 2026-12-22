@@ -966,7 +966,11 @@ async fn without_an_answer_of_main_in_time_the_failure_counts() {
     eventually("both legs wait for the answer", || async {
         let open = r.f.core.job_detail(&job).await.unwrap();
         assert_eq!(open.job.verdict, None);
-        open.legs.iter().all(|l| l.state == "base-check")
+        // No task of the batch itself runs meanwhile, and it says what for.
+        let waits = open.waits.unwrap_or_default();
+        open.legs.iter().all(|l| l.state == "queued")
+            && open.job.state == JobState::Queued
+            && waits.contains("its failed commands on main (j-")
     })
     .await;
 

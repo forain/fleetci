@@ -101,6 +101,31 @@ impl Git {
         }
     }
 
+    /// The one branch under `prefix` that is at `sha`, or else the only one
+    /// that contains it, without the prefix.
+    pub fn branch_of(&self, prefix: &str, sha: &Sha) -> Option<String> {
+        for how in ["--points-at", "--contains"] {
+            let out = self
+                .run(&[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    how,
+                    sha.as_str(),
+                    prefix,
+                ])
+                .unwrap_or_default();
+            let names: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix(prefix)).collect();
+            match names[..] {
+                [] => {}
+                [one] => return Some(one.to_string()),
+                // Several lanes at one commit are one lane's work.
+                [first, ..] if how == "--points-at" => return Some(first.to_string()),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Merges `theirs` into `ours` in the object store only. `Ok(tree)` on a
     /// clean merge, `Err(detail)` on a conflict.
     pub fn merge_tree(

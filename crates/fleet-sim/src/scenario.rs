@@ -19,13 +19,15 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    pub const NAMES: [&'static str; 6] = [
+    pub const NAMES: [&'static str; 8] = [
         "mac-busy",
         "queue-culprit",
         "faults",
         "availability",
         "exclusives",
         "exclusives-off",
+        "queue-exclusives",
+        "queue-exclusives-before",
     ];
 
     pub fn by_name(name: &str, seed: u64) -> Option<Scenario> {
@@ -39,6 +41,8 @@ impl Scenario {
             "mac-busy-overflow" => mac_busy_overflow(Some(fleet_sched::BuildKind::Warm)),
             "exclusives" => exclusives(8, true),
             "exclusives-off" => exclusives(8, false),
+            "queue-exclusives" => queue_exclusives(false),
+            "queue-exclusives-before" => queue_exclusives(true),
             "queue-culprit" => queue_culprit(),
             "faults" => faults(),
             "availability" => availability(),
@@ -334,6 +338,84 @@ pub fn exclusives(n: usize, alone: bool) -> Scenario {
                     "{} starts beside a shard that runs alone",
                     q.not_alone
                 ));
+            }
+            bad
+        },
+    }
+}
+
+/// The merge queue on 2026-12-22: six lanes come in while full lane runs
+/// keep every machine busy, each with an aarch64 half the desktop emulates,
+/// and with new commands nobody has a time for. A batch has two short x86_64
+/// commands that run alone. `before` is the scheduler up to 0.2.6.
+pub fn queue_exclusives(before: bool) -> Scenario {
+    let mut w = Workload {
+        truth: Truth::new(30.0),
+        ..Default::default()
+    };
+    let batch = names("q", 40);
+    known(&mut w, &batch, 60.0);
+    let timing = names("timing", 2);
+    known(&mut w, &timing, 30.0);
+    for arch in Arch::ALL {
+        let mut all: Vec<String> = batch.clone();
+        if arch == Arch::X86_64 {
+            all.extend(timing.iter().cloned());
+        }
+        w.queue_commands
+            .insert(arch, all.iter().map(|c| command(c)).collect());
+    }
+    w.queue_exclusive = timing.into_iter().collect();
+    for i in 1..=6 {
+        let lane = format!("lane{i}");
+        w.entries.push(EntryInput {
+            sha: synth_sha(&lane),
+            lane,
+            arrival: 1800 + i * 600,
+            bad: false,
+            recorded_merge: None,
+        });
+    }
+    let tests = names("t", 50);
+    known(&mut w, &tests, 170.0);
+    for i in 0..8 {
+        // Estimated at a minute, and they take seven.
+        let new = names(&format!("new{i}"), 3);
+        for n in &new {
+            w.truth.set(n, Arch::X86_64, "desktop", Accel::Kvm, 420.0);
+        }
+        let all: Vec<String> = tests.iter().chain(&new).cloned().collect();
+        w.jobs.push(job(
+            &format!("run-{}", i + 1),
+            i * 900,
+            JobKind::LaneRun,
+            &Arch::ALL,
+            &all,
+        ));
+    }
+    let mut config = SimConfig::default();
+    if before {
+        config.sched.before_0_2_7();
+    }
+    Scenario {
+        name: "queue-exclusives",
+        about: "6 lanes in the queue beside full lane runs; batches have commands that run alone",
+        fleet: FleetModel::default(),
+        workload: w,
+        config,
+        check: |sim| {
+            let q = sim.queue_report();
+            let mut bad = Vec::new();
+            if q.merged != 6 {
+                bad.push(format!("6 lanes should merge, {} did", q.merged));
+            }
+            for j in sim.jobs().iter().filter(|j| j.name.starts_with("run-")) {
+                if j.verdict != Some(Verdict::Pass) {
+                    bad.push(format!("{} ended {:?} ({:?})", j.name, j.verdict, j.note));
+                }
+            }
+            if sim.quiet_report().not_alone > 0 {
+                bad.push("something started beside a shard that runs alone".to_string());
             }
             bad
         },

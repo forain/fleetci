@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 /// Filter of [`Db::list_jobs`].
 #[derive(Clone, Debug, Default)]
 pub struct JobFilter {
+    /// A stored state, or `open`. For what an open job does right now see
+    /// [`Core::list_jobs`](crate::hub::Core::list_jobs).
     pub state: Option<String>,
     pub kind: Option<String>,
     pub sha: Option<String>,
@@ -334,7 +336,7 @@ impl Db {
     pub async fn list_jobs(&self, f: &JobFilter) -> Result<Vec<(Job, JobMeta)>> {
         let rows = sqlx::query(&format!(
             "SELECT {JOB_COLS} FROM jobs
-             WHERE (?1 IS NULL OR state = ?1)
+             WHERE (?1 IS NULL OR state = ?1 OR (?1 = 'open' AND state IN ('queued', 'running')))
                AND (?2 IS NULL OR kind = ?2)
                AND (?3 IS NULL OR sha LIKE ?3 || '%')
                AND (?4 IS NULL OR instr(lane, ' ' || ?4 || ' ') > 0)

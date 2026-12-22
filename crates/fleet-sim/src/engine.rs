@@ -64,6 +64,34 @@ pub struct SimConfig {
     /// kind's seed from `sched.build_seeds`). `None`: its tree is unknown,
     /// so every build there is cold.
     pub overflow_kind: Option<fleet_sched::BuildKind>,
+    pub needs: Needs,
+    /// The suite's time limit of one command.
+    pub command_cap_s: Option<u64>,
+    /// Open jobs and running shards a lane may have; 0: no limit.
+    pub lane_jobs: usize,
+    pub lane_shards: u32,
+}
+
+/// What tasks declare, in MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Needs {
+    pub shard_mem: u64,
+    pub shard_disk: u64,
+    pub build_mem: u64,
+    pub build_disk: u64,
+    pub fetch_disk: u64,
+}
+
+impl Default for Needs {
+    fn default() -> Self {
+        Needs {
+            shard_mem: 2048,
+            shard_disk: 4096,
+            build_mem: 4096,
+            build_disk: 8192,
+            fetch_disk: 4096,
+        }
+    }
 }
 
 impl Default for SimConfig {
@@ -82,6 +110,10 @@ impl Default for SimConfig {
             stall_limit_s: 6 * 3600,
             seed_history: true,
             overflow_kind: None,
+            needs: Needs::default(),
+            command_cap_s: None,
+            lane_jobs: 0,
+            lane_shards: 0,
         }
     }
 }
@@ -101,6 +133,7 @@ enum Ev {
         token: u64,
     },
     Arrive(usize),
+    GiveUp(usize),
     QueueAdd(usize),
     Tick,
 }
@@ -124,6 +157,8 @@ enum Purpose {
 }
 
 struct Task {
+    /// Times it was stopped for a queue batch.
+    stops: u32,
     spec: TaskSpec,
     job: usize,
     purpose: Purpose,
@@ -313,24 +348,31 @@ pub struct Sim {
     /// The longest time from a job's arrival to the start of one of its
     /// shards that run alone.
     pub(crate) quiet_wait_s: f64,
+    queue_exclusive: BTreeSet<String>,
+    /// Lane shards stopped for a queue batch, and the seconds they had run.
+    pub stopped: (u32, f64),
+    /// Jobs with nothing left but shards that run alone, since when.
+    only_quiet: BTreeMap<usize, Ts>,
+    lane_active: BTreeMap<String, u32>,
     /// Starts beside a shard that should run alone. Must stay 0.
     pub(crate) not_alone: u32,
     pub(crate) alerts: Vec<String>,
     pub(crate) ledger_lines: u64,
     pub(crate) batch_jobs: u64,
     pub(crate) queue_errors: u64,
-    pub(crate) unsupported: u64,
     pub(crate) stalled: Vec<String>,
+    /// Times nothing at all moved until the simulator gave up on what waits.
+    pub standstills: u32,
     pub(crate) recorded: crate::workload::Recorded,
 }
 
-fn shard_requirements(arch: Arch, pin: Option<MachineId>) -> Requirements {
+fn shard_requirements(needs: &Needs, arch: Arch, pin: Option<MachineId>) -> Requirements {
     Requirements {
         arch,
         accel: vec![Accel::Hvf, Accel::Kvm, Accel::Tcg],
         cpus: 2,
-        mem_mb: 2048,
-        disk_mb: 4096,
+        mem_mb: needs.shard_mem,
+        disk_mb: needs.shard_disk,
         guests: 1,
         exclusive: Exclusive::None,
         image_policy: ImagePolicy::MayReceive,
@@ -368,6 +410,7 @@ fn why_kind(w: &WhyNot) -> String {
         }
         WhyNot::Busy { .. } => "busy".to_string(),
         WhyNot::Draining { .. } => "draining".to_string(),
+        WhyNot::LaneLimit { .. } => "lane-limit".to_string(),
         WhyNot::AwaitingPreemption => "awaiting-preemption".to_string(),
         WhyNot::LaterFinish { .. } => "later-finish".to_string(),
         WhyNot::TooSlow { .. } => "too-slow".to_string(),
@@ -470,13 +513,17 @@ impl Sim {
             held_back_s: BTreeMap::new(),
             max_wait: (0.0, String::new()),
             quiet_wait_s: 0.0,
+            queue_exclusive: workload.queue_exclusive.clone(),
+            stopped: (0, 0.0),
+            only_quiet: BTreeMap::new(),
+            lane_active: BTreeMap::new(),
             not_alone: 0,
             alerts: vec![],
             ledger_lines: 0,
             batch_jobs: 0,
             queue_errors: 0,
-            unsupported: 0,
             stalled: vec![],
+            standstills: 0,
             recorded: workload.recorded,
         };
         for (machine, sha, arch) in &workload.warm {
@@ -490,6 +537,9 @@ impl Sim {
         }
         for (i, j) in workload.jobs.into_iter().enumerate() {
             sim.push(j.arrival, Ev::Arrive(i));
+            if let Some(t) = j.cancel_at {
+                sim.push(t.max(j.arrival), Ev::GiveUp(i));
+            }
             sim.inputs.push(j);
         }
         for (i, e) in workload.entries.into_iter().enumerate() {
@@ -605,6 +655,12 @@ impl Sim {
                 let input = self.inputs[i].clone();
                 self.new_job(input, None);
             }
+            Ev::GiveUp(i) => {
+                let name = &self.inputs[i].name;
+                if let Some(j) = self.jobs.iter().position(|j| &j.input.name == name) {
+                    self.cancel_job(j);
+                }
+            }
             Ev::QueueAdd(i) => self.queue_add(i),
             Ev::Done { task, token } => {
                 if self.tasks[task].token != token || self.tasks[task].state != TState::Running {
@@ -696,6 +752,41 @@ impl Sim {
         }
         let stuck: Vec<usize> = self.queued.iter().copied().collect();
         self.refresh_state();
+        self.standstills += 1;
+        if std::env::var_os("FLEET_SIM_TRACE").is_some() {
+            eprintln!(
+                "standstill at {} s, nothing since {}",
+                self.now, self.last_progress
+            );
+            for h in &self.hosts {
+                let act: Vec<String> = h
+                    .active
+                    .iter()
+                    .map(|&i| {
+                        let t = &self.tasks[i];
+                        format!(
+                            "{} {:?} {:?} need {:?}",
+                            t.spec.id,
+                            t.purpose,
+                            t.state,
+                            t.need.is_some()
+                        )
+                    })
+                    .collect();
+                eprintln!("  {} leases {:?} active {act:?}", h.m.name, h.leases);
+            }
+            for w in &fleet_sched::plan(&self.st).waiting {
+                eprintln!(
+                    "  {} for {:?}: {:?}",
+                    w.task,
+                    w.intended,
+                    w.why
+                        .iter()
+                        .map(|(m, y)| format!("{m} {y}"))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
         let plan = fleet_sched::plan(&self.st);
         for t in stuck {
             let j = self.tasks[t].job;
@@ -743,6 +834,11 @@ impl Sim {
         };
         for &i in &h.active {
             let t = &self.tasks[i];
+            // As on the server: a shard that waits for its images takes
+            // nothing of its machine.
+            if t.need.is_some() {
+                continue;
+            }
             let r = &t.spec.requirements;
             let mut spec = t.spec.clone();
             guests += r.guests;
@@ -761,6 +857,7 @@ impl Sim {
             }
             running.push(t.spec.id.clone());
             active.push(fleet_sched::ActiveTask {
+                may_stop: self.jobs[t.job].input.kind == JobKind::LaneRun && t.stops < 2,
                 spec,
                 state: if t.state == TState::Running {
                     TaskState::Running
@@ -821,7 +918,7 @@ impl Sim {
                     system_disks: vec![],
                     disks: vec![DiskFree {
                         root: "/farm".to_string(),
-                        free_mb: 200 * 1024,
+                        free_mb: m.free_disk_gb * 1024,
                         total_mb: 500 * 1024,
                     }],
                     temp_c: None,
@@ -844,24 +941,112 @@ impl Sim {
         }
     }
 
+    /// The class of the job, or for images that of the most important job
+    /// that waits for them.
+    fn class_for(&self, i: usize) -> fleet_proto::PriorityClass {
+        let t = &self.tasks[i];
+        let own = self.jobs[t.job].input.kind.priority_class();
+        if !matches!(t.purpose, Purpose::Build | Purpose::Fetch) {
+            return own;
+        }
+        let images = t.spec.key.as_ref().map(|k| (k, t.spec.requirements.arch));
+        self.hosts
+            .iter()
+            .flat_map(|h| &h.active)
+            .map(|&o| &self.tasks[o])
+            .filter(|o| o.need.as_ref().map(|(k, a)| (k, *a)) == images)
+            .map(|o| self.jobs[o.job].input.kind.priority_class())
+            .fold(own, |a, b| a.max(b))
+    }
+
     fn queued_task(&self, i: usize) -> QueuedTask {
         let t = &self.tasks[i];
         let job = &self.jobs[t.job];
         let boost = i32::from(matches!(t.purpose, Purpose::Build | Purpose::Fetch));
         QueuedTask {
             spec: t.spec.clone(),
-            class: job.input.kind.priority_class(),
+            class: self.class_for(i),
             priority: job.input.priority + boost,
             created: job.created,
             excluded_hosts: t.excluded.clone(),
             avoid_hosts: t.avoid.clone(),
+            only_quiet_since: self.only_quiet.get(&t.job).copied(),
+            waiting_since: Some(t.queued_since),
+            lane: match &job.input.lane {
+                Some(l) if self.cfg.lane_shards > 0 && job.input.kind == JobKind::LaneRun => {
+                    Some(fleet_sched::state::LaneRoom {
+                        name: l.clone(),
+                        shards: self
+                            .cfg
+                            .lane_shards
+                            .saturating_sub(self.lane_active.get(l).copied().unwrap_or(0)),
+                    })
+                }
+                _ => None,
+            },
         }
     }
 
+    fn note_only_quiet(&mut self) {
+        let mut open: BTreeMap<usize, bool> = BTreeMap::new();
+        for t in &self.tasks {
+            if !matches!(t.state, TState::Done | TState::Cancelled) {
+                *open.entry(t.job).or_insert(true) &= is_quiet_shard(&t.spec);
+            }
+        }
+        self.only_quiet.retain(|j, _| open.get(j) == Some(&true));
+        for (j, _) in open.into_iter().filter(|(_, only)| *only) {
+            self.only_quiet.entry(j).or_insert(self.now);
+        }
+    }
+
+    /// Jobs over the limit of their lane: the oldest go first.
+    fn held_jobs(&self) -> BTreeSet<usize> {
+        let mut open: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut held = BTreeSet::new();
+        for (j, job) in self.jobs.iter().enumerate() {
+            let Some(lane) = &job.input.lane else {
+                continue;
+            };
+            if self.cfg.lane_jobs == 0
+                || job.verdict.is_some()
+                || job.input.kind != JobKind::LaneRun
+            {
+                continue;
+            }
+            let n = open.entry(lane).or_default();
+            *n += 1;
+            if *n > self.cfg.lane_jobs {
+                held.insert(j);
+            }
+        }
+        held
+    }
+
     fn refresh_state(&mut self) {
+        self.note_only_quiet();
         self.st.now = self.now;
         self.st.hosts = self.hosts.iter().map(|h| self.host_state(h)).collect();
-        self.st.queued = self.queued.iter().map(|&i| self.queued_task(i)).collect();
+        let held = self.held_jobs();
+        self.lane_active.clear();
+        for h in &self.hosts {
+            for &i in &h.active {
+                let t = &self.tasks[i];
+                if let (Purpose::Shard, Some(l)) = (t.purpose, &self.jobs[t.job].input.lane) {
+                    *self.lane_active.entry(l.clone()).or_default() += 1;
+                }
+            }
+        }
+        self.st.queued = self
+            .queued
+            .iter()
+            .filter(|&&i| {
+                let t = &self.tasks[i];
+                // A build may be what another job waits for.
+                !held.contains(&t.job) || matches!(t.purpose, Purpose::Build | Purpose::Fetch)
+            })
+            .map(|&i| self.queued_task(i))
+            .collect();
         self.st.build_kinds.clear();
         if let Some(kind) = self.cfg.overflow_kind {
             for h in self.hosts.iter().filter(|h| is_overflow(&h.m)) {
@@ -897,6 +1082,51 @@ impl Sim {
         }
     }
 
+    /// Shards tied to a machine whose build or transfer of their images has
+    /// not begun after a minute are placed anew, like the server does when
+    /// another machine is done sooner; what nobody waits for is dropped.
+    fn let_go(&mut self) {
+        let waiting = |s: &Self, i: usize| {
+            let t = &s.tasks[i];
+            t.state == TState::Queued && s.now - t.queued_since >= 60
+        };
+        let mut late: Vec<(usize, usize)> = Vec::new(); // (machine, preparing task)
+        for (&(h, _, _), &f) in &self.open_fetches {
+            if waiting(self, f) {
+                late.push((h, f));
+            }
+        }
+        for &b in self.open_builds.values().flatten() {
+            let pin = self.tasks[b].spec.requirements.pin.as_ref();
+            if let (true, Some(m)) = (waiting(self, b), pin) {
+                late.push((self.host_ix[m.as_str()], b));
+            }
+        }
+        for (h, prep) in late {
+            let (key, arch) = {
+                let s = &self.tasks[prep].spec;
+                (s.key.clone(), s.requirements.arch)
+            };
+            for i in 0..self.tasks.len() {
+                let t = &self.tasks[i];
+                let same = t
+                    .need
+                    .as_ref()
+                    .is_some_and(|(k, a)| Some(k) == key.as_ref() && *a == arch);
+                if t.state != TState::Leased || t.host != Some(h) || !same {
+                    continue;
+                }
+                self.release(i);
+                let t = &mut self.tasks[i];
+                t.state = TState::Queued;
+                t.host = None;
+                t.need = None;
+                self.queued.insert(i);
+            }
+            self.cancel_task(prep);
+        }
+    }
+
     fn place(&mut self) -> bool {
         let zombies = self
             .hosts
@@ -907,6 +1137,7 @@ impl Sim {
         if self.queued.is_empty() && !zombies {
             return false;
         }
+        self.let_go();
         self.refresh_state();
         let plan = fleet_sched::plan(&self.st);
         self.plans += 1;
@@ -1094,10 +1325,29 @@ impl Sim {
                 });
                 false
             }
-            Decision::Preempt { .. } => {
-                // The simulator runs no soak tasks.
-                self.unsupported += 1;
-                false
+            Decision::Preempt { task, .. } => {
+                let Some(&i) = self.task_ix.get(task) else {
+                    return false;
+                };
+                let ran = self.tasks[i].started.map_or(0, |s| self.now - s) as f64;
+                self.stopped.0 += 1;
+                self.stopped.1 += ran;
+                if self.tasks[i].purpose != Purpose::Shard {
+                    self.lost(i);
+                    return true;
+                }
+                self.release(i);
+                self.forget_prep(i);
+                let t = &mut self.tasks[i];
+                t.state = TState::Queued;
+                t.host = None;
+                t.started = None;
+                t.need = None;
+                t.token += 1;
+                t.stops += 1;
+                t.queued_since = self.now;
+                self.queued.insert(i);
+                true
             }
         }
     }
@@ -1152,6 +1402,7 @@ impl Sim {
             lineage,
             excluded: vec![],
             avoid: vec![],
+            stops: 0,
             need: None,
             fault: None,
             drop_idx: None,
@@ -1177,7 +1428,10 @@ impl Sim {
         if is_quiet_shard(&self.tasks[i].spec) {
             let waited = (self.now - self.jobs[self.tasks[i].job].created) as f64;
             self.quiet_wait_s = self.quiet_wait_s.max(waited);
-            let others = self.hosts[h].active.len() > 1;
+            let others = self.hosts[h]
+                .active
+                .iter()
+                .any(|&o| o != i && self.tasks[o].state == TState::Running);
             self.not_alone += u32::from(others);
         } else if self.hosts[h]
             .active
@@ -1231,6 +1485,18 @@ impl Sim {
                             .seconds(&c.name, arch, &m.class, accel, factor, &class_factor)
                     })
                     .collect();
+                // No command runs past its time limit, where there is one.
+                let class = fleet_sched::HostClass::new(m.class.clone());
+                let id = MachineId::new(m.name.clone());
+                let speed = fleet_sched::SpeedClass::of(&self.tasks[i].spec, Some(accel));
+                let est = self.st.estimator();
+                for (s, c) in secs.iter_mut().zip(&self.tasks[i].spec.commands) {
+                    let e = est.command(&c.name, &id, &class, Some(accel), speed);
+                    if let Some(cap) = self.cfg.command_cap_s {
+                        let limit = fleet_sched::command_timeout_s(e.seconds, cap, &self.cfg.sched);
+                        *s = s.min(limit as f64);
+                    }
+                }
                 for s in &mut secs {
                     *s *= 1.0 + self.cfg.noise * (2.0 * self.rng.next_f64() - 1.0);
                 }
@@ -1426,8 +1692,19 @@ impl Sim {
                 .iter()
                 .any(|a| a.key == key && a.arch == arch);
             let job = self.tasks[i].job;
-            if has && is_quiet_shard(&self.tasks[i].spec) {
-                // Its images are there: now it waits for an empty host.
+            // Held for shards that run alone, or without a free slot.
+            let guests = self.hosts[h]
+                .active
+                .iter()
+                .filter(|&&o| self.tasks[o].state == TState::Running)
+                .map(|&o| self.tasks[o].spec.requirements.guests)
+                .sum::<u32>();
+            let held = self.hosts[h].leases.iter().any(|l| l.shards)
+                || guests >= self.hosts[h].m.max_guests;
+            if has && (held || is_quiet_shard(&self.tasks[i].spec)) {
+                // Its images are there: now it waits for an empty host, or
+                // for one that opens again.
+                self.release(i);
                 let t = &mut self.tasks[i];
                 t.state = TState::Queued;
                 t.host = None;
@@ -1474,8 +1751,8 @@ impl Sim {
             arch,
             accel: vec![],
             cpus: 4,
-            mem_mb: 4096,
-            disk_mb: 8192,
+            mem_mb: self.cfg.needs.build_mem,
+            disk_mb: self.cfg.needs.build_disk,
             guests: 0,
             exclusive: Exclusive::None,
             image_policy: ImagePolicy::NoImages,
@@ -1512,7 +1789,7 @@ impl Sim {
             accel: vec![],
             cpus: 1,
             mem_mb: 256,
-            disk_mb: 4096,
+            disk_mb: self.cfg.needs.fetch_disk,
             guests: 0,
             exclusive: Exclusive::None,
             image_policy: ImagePolicy::MayReceive,
@@ -1693,7 +1970,7 @@ impl Sim {
             j,
             Purpose::Shard,
             TaskKind::TestShard,
-            shard_requirements(arch, pin),
+            shard_requirements(&self.cfg.needs, arch, pin),
             commands,
             Some(key),
             attempt,
@@ -2038,7 +2315,7 @@ impl Sim {
                 job: job.id.clone(),
                 kind: TaskKind::TestShard,
                 sha: job.sha.clone(),
-                requirements: shard_requirements(arch, None),
+                requirements: shard_requirements(&self.cfg.needs, arch, None),
                 depends_on: vec![],
                 commands: vec![c.clone()],
                 argv: vec![],
@@ -2056,6 +2333,9 @@ impl Sim {
             created: job.created,
             excluded_hosts: vec![],
             avoid_hosts: vec![],
+            only_quiet_since: None,
+            waiting_since: None,
+            lane: None,
         };
         self.hosts
             .iter()
@@ -2245,7 +2525,7 @@ impl Sim {
             }
         }
         let input = JobInput {
-            exclusive: BTreeSet::new(),
+            exclusive: self.queue_exclusive.clone(),
             name: format!("batch-{}[{}]", stage.0, lanes.join(" ")),
             arrival: self.now,
             kind: JobKind::QueueBatch,
@@ -2260,6 +2540,8 @@ impl Sim {
             priority: 0,
             recorded_wall_s: None,
             recorded_host: None,
+            lane: None,
+            cancel_at: None,
         };
         let j = self.new_job(input, Some(stage));
         self.stage_job.insert(stage, j);

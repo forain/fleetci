@@ -199,6 +199,7 @@ impl Core {
                     t.started = Some(now);
                     t.lease_expires = Some(now + LEASE_S);
                     let job_id = t.spec.job.clone();
+                    Self::note_beside(&mut eng, machine, &task);
                     self.save_t(&eng, &task).await?;
                     if let Some(j) = eng.jobs.get_mut(&job_id) {
                         if j.job.state == JobState::Queued {
@@ -493,12 +494,14 @@ impl Core {
         .await?;
 
         if t.meta.preempted && result.outcome == TaskOutcome::Cancelled {
-            // A preempted soak task: queue it again, it is nobody's failure.
+            // Stopped for something more urgent: queue it again, it is
+            // nobody's failure and counts as no try.
             self.respawn(eng, &id, t.meta.excluded.clone(), t.meta.avoid.clone(), now)
                 .await?;
             return Ok(());
         }
         self.record_durations(eng, &t, &result, now).await?;
+        self.learn_disk(eng, &t, now).await?;
         match t.spec.kind {
             TaskKind::Plan => self.on_plan_done(eng, &t, &result, now).await,
             TaskKind::Build | TaskKind::FetchArtifact => {
@@ -542,6 +545,7 @@ impl Core {
         n.meta.bound = None;
         n.meta.wait_for = None;
         n.meta.preempted = false;
+        n.meta.beside = false;
         n.meta.cancel_reason = None;
         n.meta.refused.clear();
         if n.spec.kind == TaskKind::TestShard {
@@ -1082,30 +1086,6 @@ impl Core {
 
     // ------------------------------------------------------ build and fetch
 
-    /// Open shards (of any job) that wait for `prep`, directly or through a
-    /// fetch that depends on it.
-    fn waiters(eng: &Engine, prep: &TaskId) -> Vec<TaskId> {
-        let fetches: Vec<&TaskId> = eng
-            .all_tasks()
-            .filter(|t| {
-                t.is_open()
-                    && t.spec.kind == TaskKind::FetchArtifact
-                    && t.spec.depends_on.contains(prep)
-            })
-            .map(|t| t.id())
-            .collect();
-        eng.all_tasks()
-            .filter(|t| {
-                t.is_open()
-                    && t.meta
-                        .wait_for
-                        .as_ref()
-                        .is_some_and(|w| w == prep || fetches.contains(&w))
-            })
-            .map(|t| t.id().clone())
-            .collect()
-    }
-
     async fn unbind(&self, eng: &mut Engine, shard: &TaskId) -> Result<()> {
         if let Some(t) = eng.task_mut(shard) {
             t.meta.bound = None;
@@ -1129,7 +1109,7 @@ impl Core {
         } else {
             "fetch"
         };
-        let waiters = Self::waiters(eng, &id);
+        let waiters = eng.waiters(&id);
         // (job, leg) pairs this task matters to.
         let mut legs: BTreeSet<(JobId, String)> = waiters
             .iter()
@@ -2108,7 +2088,7 @@ impl Core {
         for tid in open {
             let kind = eng.task(&tid).map(|t| t.spec.kind);
             let heir = if matches!(kind, Some(TaskKind::Build | TaskKind::FetchArtifact)) {
-                Self::waiters(eng, &tid)
+                eng.waiters(&tid)
                     .iter()
                     .filter_map(|w| eng.task(w))
                     .map(|w| w.spec.job.clone())

@@ -63,6 +63,13 @@ max_replans            = 3
 quiet_drain_max_s      = 900.0  # a shard that runs alone empties a host only if that takes no longer
 quiet_pause_s          = 1800   # ... and not again this soon after the last time; an empty host is used at any time
 quiet_patience_s       = 3600   # ... or if its job is older than this
+# A queue batch waits for none of that: a machine is emptied for its shards that
+# run alone at once, and nothing starts beside that which could take longer.
+quiet_queue_first          = true
+quiet_preempt_after_s      = 180   # a batch that waits only for them this long has lane work there stopped and queued again, at no cost of a try; -1: never
+queue_share                = 1.0   # of a machine's guest slots the merge queue may take: lane shards are stopped and queued again for it; 0: never
+queue_stop_after_s         = 60    # ... once a task of a batch has waited this long
+quiet_preempt_build_left_s = 300.0 # ... but no build that is done this soon
 flaky_fallback_class_aarch64 = "mac"
 flaky_fallback_class_x86_64  = "desktop"
 
@@ -137,6 +144,13 @@ command    = "host:example-x86-only-test.py"
 arch       = "aarch64"
 reason     = "example entry: boots an x86_64 guest of its own"
 whole_arch = true
+
+# What one lane may take of the fleet. A lane is what `fleet run --lane` names,
+# else the card, else the lane branch the commit is on, else the commit.
+[lanes]
+max_open_jobs      = 2     # further runs of the lane wait; 0: no limit
+max_running_shards = 8     # 0: no limit
+refuse_full_runs   = true  # a run without --suite needs --full
 
 # The merge queue (design 12).
 #   mode = "off"     nothing runs (default)

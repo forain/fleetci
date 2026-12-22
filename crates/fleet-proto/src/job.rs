@@ -72,6 +72,13 @@ pub struct JobSpec {
     pub priority: i32,
     #[serde(default)]
     pub card_key: Option<String>,
+    /// The lane the run is for. Without it the server looks for the lane
+    /// branch the commit is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    /// A lane run of every suite, on purpose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
     /// Keep workspaces after the job (design 10.5).
     #[serde(default)]
     pub keep: bool,
@@ -94,10 +101,24 @@ impl JobSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum JobState {
+    /// Not finished, and none of its tasks runs right now: also between two
+    /// tasks of a job that has started.
     Queued,
+    /// At least one of its tasks runs.
     Running,
     Finished,
     Cancelled,
+}
+
+impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::Running => "running",
+            JobState::Finished => "finished",
+            JobState::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// A job's verdict. Computed from the command ledger only (design 8.4).

@@ -189,7 +189,7 @@ async fn human_tables_against_the_real_server() {
     assert_eq!(
         lines.next().unwrap(),
         format!(
-            "fleet: 1/2 machines online, 1 task running, server {} (proto 1)",
+            "fleet: 1/2 machines online, 1 task running, jobs: 0 running, 0 queued, server {} (proto 1)",
             env!("CARGO_PKG_VERSION")
         )
     );

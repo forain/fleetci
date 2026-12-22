@@ -30,6 +30,8 @@ pub struct JobMeta {
     /// This job asks the base about failures of a leg of that batch.
     pub base_of: Option<JobId>,
     pub base_leg: Option<String>,
+    /// The lane of a lane run, for its limits ([`super::lanes`]).
+    pub lane: Option<String>,
     /// The merge queue has been told the verdict.
     pub queue_reported: bool,
 }
@@ -160,6 +162,10 @@ pub struct TaskMeta {
     pub wait_for: Option<TaskId>,
     /// A soak task asked to stop for a higher class; it is queued again.
     pub preempted: bool,
+    /// How often it was stopped for something more urgent.
+    pub stopped: u32,
+    /// Another task ran on its machine at the same time.
+    pub beside: bool,
     /// A flaky re-run (8.6).
     pub rerun: bool,
     pub cancel_reason: Option<String>,

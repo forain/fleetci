@@ -54,6 +54,9 @@ pub struct TrainStage {
     pub tip: Option<Sha>,
     pub job: Option<JobId>,
     pub state: StageState,
+    /// What the stage's job does while it is tested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_state: Option<crate::JobState>,
     /// The checks the batch needs besides both architectures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_legs: Vec<String>,

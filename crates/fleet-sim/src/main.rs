@@ -67,6 +67,19 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
+    /// Replay a recorded stretch of a real fleet (see `night`): the rules up
+    /// to 0.2.6, the merge queue first, and lane limits on top.
+    Night {
+        file: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        seeds: u64,
+        /// One set of rules only: before, queue-first or lane-limits.
+        #[arg(long)]
+        rules: Option<String>,
+        /// Change a scheduler setting: `queue_share=0`.
+        #[arg(long = "set", value_name = "KEY=JSON")]
+        set: Vec<String>,
+    },
     /// Run a built-in scenario: mac-busy, queue-culprit, faults, availability.
     Scenario {
         name: String,
@@ -236,7 +249,10 @@ fn scenario(name: &str, common: Common) -> Result<()> {
             .extend(f.availability.iter().cloned());
         s.fleet = f;
     }
+    let sched = s.config.sched.clone();
     s.config = config(&common);
+    s.config.sched.quiet_queue_first = sched.quiet_queue_first;
+    s.config.sched.quiet_preempt_after_s = sched.quiet_preempt_after_s;
     if name == "faults" && common.inject.is_empty() {
         // Every fault in turn, once per first attempt and on every attempt.
         println!(
@@ -316,6 +332,36 @@ fn main() -> Result<()> {
             no_lanes,
             common,
         } => replay(batchq, lanes, runtests, no_queue, no_lanes, common),
+        Cmd::Night {
+            file,
+            seeds,
+            rules: only,
+            set,
+        } => {
+            use fleet_sim::night::{Night, Rules};
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let night: Night = serde_json::from_str(&text).context("the recorded stretch")?;
+            let mut settings = serde_json::Map::new();
+            for s in &set {
+                let (k, v) = s.split_once('=').context("--set wants KEY=JSON")?;
+                settings.insert(k.to_string(), serde_json::from_str(v)?);
+            }
+            for (name, rules) in [
+                ("before", Rules::Before),
+                ("queue-first", Rules::QueueFirst),
+                ("lane-limits", Rules::LaneLimits),
+            ] {
+                if only.as_ref().is_some_and(|o| o != name) {
+                    continue;
+                }
+                for seed in 1..=seeds {
+                    let r = night.report(&night.run_with(rules, seed, &settings));
+                    println!("{rules:?} seed {seed}: {}", serde_json::to_string(&r)?);
+                }
+            }
+            Ok(())
+        }
         Cmd::Scenario { name, common } => scenario(&name, common),
     }
 }

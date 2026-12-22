@@ -47,6 +47,12 @@ pub struct JobInput {
     pub priority: i32,
     pub recorded_wall_s: Option<f64>,
     pub recorded_host: Option<String>,
+    /// The lane the job is for.
+    #[serde(default)]
+    pub lane: Option<String>,
+    /// Its owner gives up on it then.
+    #[serde(default)]
+    pub cancel_at: Option<Ts>,
 }
 
 impl JobInput {
@@ -66,6 +72,8 @@ impl JobInput {
             priority: 0,
             recorded_wall_s: None,
             recorded_host: None,
+            lane: None,
+            cancel_at: None,
         }
     }
 }
@@ -158,6 +166,10 @@ pub struct Recorded {
 /// Everything one simulation runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Workload {
+    /// Commands of queue batches that run while nothing else runs on their
+    /// machine.
+    #[serde(default)]
+    pub queue_exclusive: BTreeSet<String>,
     pub jobs: Vec<JobInput>,
     pub entries: Vec<EntryInput>,
     /// The command set of a queue batch job, per architecture.
@@ -264,6 +276,8 @@ impl Workload {
                 priority: 0,
                 recorded_wall_s: Some(j.wall_s),
                 recorded_host: j.host.clone(),
+                lane: None,
+                cancel_at: None,
             });
         }
         // Queue entries.

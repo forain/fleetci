@@ -10,11 +10,11 @@ use fleet_proto::{
 use fleet_sched::ledger::{CommandVerdict, ShardReport};
 use std::collections::BTreeMap;
 
-fn leg_view(l: &Leg) -> LegView {
+fn leg_view(rec: &JobRec, l: &Leg) -> LegView {
     LegView {
         leg: l.leg.clone(),
         arch: l.arch,
-        state: l.state.as_str().to_string(),
+        state: rec.leg_shown(l).to_string(),
         key: l.key.clone(),
         build_only: l.build_only,
         ledger: l.summary,
@@ -25,7 +25,7 @@ fn leg_view(l: &Leg) -> LegView {
 }
 
 fn legs_of(rec: &JobRec) -> (Vec<LegView>, LedgerSummary) {
-    let legs: Vec<LegView> = rec.legs.values().map(leg_view).collect();
+    let legs: Vec<LegView> = rec.legs.values().map(|l| leg_view(rec, l)).collect();
     let mut total = LedgerSummary::default();
     for l in &legs {
         total.add(&l.ledger);
@@ -59,6 +59,7 @@ impl Core {
             }
         }
         Ok(JobDetail {
+            waits: self.job_waits(&rec).await,
             remaining_s: timing.remaining_s.map(secs),
             late: timing.late,
             legs,
