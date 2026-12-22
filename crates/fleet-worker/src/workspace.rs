@@ -7,7 +7,7 @@
 
 use crate::guard::{FsGuard, GuardError, Manifest};
 use fleet_proto::{
-    BuildKey, CommandResult, InfraCause, MachinePolicy, TaskId, TaskResult, TaskSpec,
+    BuildKey, CommandResult, HeldImages, InfraCause, MachinePolicy, TaskId, TaskResult, TaskSpec,
 };
 use std::path::{Path, PathBuf};
 
@@ -172,6 +172,12 @@ pub trait TaskHooks: Send + Sync + 'static {
     /// kinds (`MachineInfo::capabilities`).
     fn capabilities(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// The complete image sets in the artifact cache. `None`: not known.
+    /// Called with every heartbeat, so it must be quick.
+    fn held(&self) -> Option<Vec<HeldImages>> {
+        None
     }
 
     /// The server sent a (new) machine policy.

@@ -935,7 +935,10 @@ impl Worker {
                 _ = hb.tick() => {
                     if let Link::Up { conn, .. } = &link {
                         // Best effort: a heartbeat that does not fit is skipped.
-                        let _ = conn.tx.try_send(WorkerMsg::Heartbeat { snapshot: self.snapshot() });
+                        let _ = conn.tx.try_send(WorkerMsg::Heartbeat {
+                            snapshot: self.snapshot(),
+                            held: self.opts.hooks.held(),
+                        });
                     }
                     self.collect_garbage();
                     self.collect_cache_if_low();

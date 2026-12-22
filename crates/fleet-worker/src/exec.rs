@@ -389,6 +389,41 @@ impl LogPump {
         }
     }
 
+    /// Shows the observer what the task wrote before this worker took it
+    /// over: the first `raw_offset` bytes, which end at a line. Nothing of
+    /// it is sent again, that was done (and stored) before the offset was.
+    /// Without this the result of an adopted task would only hold what came
+    /// after the restart.
+    fn replay(&mut self, scrub: &watch::Receiver<Arc<Scrubber>>) {
+        let Some(obs) = self.observer.as_mut().filter(|_| self.raw_offset > 0) else {
+            return;
+        };
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::error!(task = %self.task, "the output before the restart is gone: {e}");
+                return;
+            }
+        };
+        let scrubber = scrub.borrow().clone();
+        let mut lines = LineScrubber::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut at = 0;
+        while at < self.raw_offset {
+            let want = buf.len().min((self.raw_offset - at) as usize);
+            let n = file.read_at(&mut buf[..want], at).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            at += n as u64;
+            let mut out = String::new();
+            lines.push(&buf[..n], &scrubber, &mut out);
+            for line in out.lines() {
+                obs.line(line);
+            }
+        }
+    }
+
     /// A line from the worker itself, appended to the task's log.
     async fn note(&mut self, text: &str) {
         self.emit(format!("[fleet-worker] {text}\n")).await;
@@ -466,6 +501,7 @@ pub async fn supervise(mut a: SuperviseArgs) {
         observer: a.hooks.observer(&a.spec),
         events: a.events.clone(),
     };
+    pump.replay(&a.scrub);
     let (outcome, rc) = run(&mut a, &mut pump, &mut started).await;
     let finished = crate::now_ts();
     let mut result = TaskResult {

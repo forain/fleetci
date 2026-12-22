@@ -586,6 +586,31 @@ impl Cache {
         out
     }
 
+    /// Every complete image set; `None` when the cache cannot be read.
+    pub fn held(&self) -> Option<Vec<fleet_proto::HeldImages>> {
+        let mut out = Vec::new();
+        for arch in Arch::ALL {
+            let boards = match std::fs::read_dir(self.root.join(arch.as_str())) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for b in boards.flatten() {
+                let board = b.file_name().to_string_lossy().into_owned();
+                for k in std::fs::read_dir(b.path()).ok()?.flatten() {
+                    if k.path().join(COMPLETE).is_file() {
+                        out.push(fleet_proto::HeldImages {
+                            key: BuildKey::new(k.file_name().to_string_lossy().into_owned()),
+                            arch,
+                            board: (board != "-").then(|| board.clone()),
+                        });
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// The key of the image set used last.
     pub fn newest(&self) -> Option<BuildKey> {
         self.entries().pop().map(|e| e.2)

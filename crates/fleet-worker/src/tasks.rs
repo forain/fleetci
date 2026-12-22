@@ -565,6 +565,10 @@ impl TaskHooks for RunnerHooks {
         *self.policy.lock().expect("policy lock") = Some(policy.clone());
     }
 
+    fn held(&self) -> Option<Vec<fleet_proto::HeldImages>> {
+        self.cfg.cache().held()
+    }
+
     fn gc(&self, guard: &FsGuard, pinned: &[BuildKey], need: CacheNeed) {
         let cache = self.cfg.cache();
         let mut pinned = pinned.to_vec();

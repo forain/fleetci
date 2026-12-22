@@ -236,6 +236,7 @@ async fn insecure_mode_serves_plain_websocket_on_loopback() {
 
     // A full round over the socket: heartbeat, a seq message, its ack, a pushed drain.
     ws.send(send(WorkerMsg::Heartbeat {
+        held: None,
         snapshot: snapshot("mac", 42.0, vec![]),
     }))
     .await

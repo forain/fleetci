@@ -5,8 +5,10 @@
 
 use fleet_proto::*;
 use fleet_worker::exec::{signal_group, ProcRecord, SignalOutcome};
+use fleet_worker::ledger::LedgerObserver;
 use fleet_worker::outbox::seq_of;
 use fleet_worker::procs::{self, Identity};
+use fleet_worker::workspace::{LineObserver, TaskHooks};
 use fleet_worker::{
     memory_transport, shutdown_pair, MemoryListener, MemoryPeer, ShutdownTrigger, Worker,
     WorkerOptions,
@@ -26,6 +28,7 @@ struct Harness {
     trigger: Option<ShutdownTrigger>,
     run: Option<JoinHandle<anyhow::Result<()>>>,
     shim: Option<PathBuf>,
+    hooks: Option<std::sync::Arc<dyn TaskHooks>>,
 }
 
 impl Harness {
@@ -48,6 +51,7 @@ impl Harness {
             trigger: None,
             run: None,
             shim,
+            hooks: None,
         };
         h.start().await;
         h
@@ -67,6 +71,9 @@ impl Harness {
         o.greeting_timeout = Duration::from_secs(10);
         o.disk_floor_gb = 0;
         o.shim = self.shim.clone();
+        if let Some(h) = &self.hooks {
+            o.hooks = h.clone();
+        }
         o
     }
 
@@ -788,9 +795,10 @@ async fn heartbeats_carry_a_snapshot_with_the_running_tasks() {
             .unwrap()
             .unwrap()
         {
-            WorkerMsg::Heartbeat { snapshot }
-                if !snapshot.running_tasks.is_empty() && !snapshot.disks.is_empty() =>
-            {
+            WorkerMsg::Heartbeat {
+                snapshot,
+                held: None,
+            } if !snapshot.running_tasks.is_empty() && !snapshot.disks.is_empty() => {
                 break snapshot
             }
             m => ack(&peer, &m).await,
@@ -1024,4 +1032,150 @@ async fn a_missing_program_without_shim_is_an_infra_error() {
         "{:?}",
         r.outcome
     );
+}
+
+/// The ledger of a test shard, for a script that plays the task runner.
+struct ShardHooks {
+    report: PathBuf,
+}
+
+impl TaskHooks for ShardHooks {
+    fn observer(&self, spec: &TaskSpec) -> Option<Box<dyn LineObserver>> {
+        Some(Box::new(LedgerObserver::new(
+            spec.id.clone(),
+            MachineId::new(NAME),
+            spec.attempt,
+            true,
+            self.report.clone(),
+            [("/bin/rep".to_string(), 3)].into(),
+        )))
+    }
+}
+
+/// Two boot groups. The script stops at each `wait N` until the test lets
+/// it go on: in the middle of a line, between the runs of a repeated
+/// command, between a row and its footer, and between the two groups.
+const SHARD_SH: &str = r#"
+wait() { while [ ! -e "$GATES/$1" ]; do sleep 0.02; done; }
+echo "runtests: arch=x86_64 accel=kvm gpu=none"
+echo "=== /bin/a: RC=1 [ok, 1.0s] fails=1 boom"
+echo "=== /bin/rep: RC=0 [ok, 1.0s] fails=0"
+printf '=== /bin/b: RC=0 [o'; touch "$GATES/at1"; wait 1
+echo 'k, 2.0s] fails=0'
+echo "=== /bin/rep: RC=0 [ok, 1.0s] fails=0"
+touch "$GATES/at2"; wait 2
+echo "=== /bin/rep: RC=0 [ok, 1.0s] fails=0"
+echo "boots failed: 0/1; overall: FAIL"
+touch "$GATES/at3"; wait 3
+echo "runtests rc=1 9s"
+touch "$GATES/at4"; wait 4
+echo "=== /bin/c: RC=0 [ok, 3.0s] fails=0"
+echo "boots failed: 0/1; overall: PASS"
+echo "runtests rc=0 3s"
+exit 1
+"#;
+
+/// Runs the script and restarts the worker at the gates named.
+async fn shard_with_restarts(restart_at: &[u32]) -> (Vec<WorkerMsg>, TaskResult) {
+    let shim = PathBuf::from(env!("CARGO_BIN_EXE_fleet-worker"));
+    let mut h = Harness::with_shim(Some(shim)).await;
+    h.crash().await;
+    let gates = h.farm.parent().unwrap().join("gates");
+    std::fs::create_dir_all(&gates).unwrap();
+    let report = gates.join("report.json");
+    std::fs::write(&report, r#"{"invocations": 2}"#).unwrap();
+    h.hooks = Some(std::sync::Arc::new(ShardHooks { report }));
+    h.start().await;
+    let mut peer = h.connect().await;
+    let mut s = spec("j-16.t1", &["sh", "-c", SHARD_SH]);
+    s.kind = TaskKind::TestShard;
+    s.env
+        .insert("GATES".into(), gates.to_str().unwrap().to_string());
+    peer.tx.send(offer(s)).await.unwrap();
+    let mut all: Vec<WorkerMsg> = Vec::new();
+    let mut acked = 0;
+    for gate in 1..=4u32 {
+        let at = gates.join(format!("at{gate}"));
+        // Read what comes while the script runs up to the gate, and a bit
+        // longer, so that most of it was seen before the restart.
+        let end = tokio::time::Instant::now() + WAIT;
+        let mut quiet = 0;
+        while quiet < 5 {
+            assert!(tokio::time::Instant::now() < end, "gate {gate} not reached");
+            match tokio::time::timeout(Duration::from_millis(30), peer.rx.recv()).await {
+                Ok(Some(WorkerMsg::Heartbeat { .. })) | Err(_) => {
+                    quiet += u32::from(at.exists());
+                }
+                Ok(Some(m)) => {
+                    ack(&peer, &m).await;
+                    acked = seq_of(&m).unwrap_or(acked);
+                    all.push(m);
+                }
+                Ok(None) => panic!("worker hung up"),
+            }
+        }
+        if restart_at.contains(&gate) {
+            h.crash().await;
+            drop(peer);
+            h.start().await;
+            let (p, running, _) = h.accept().await;
+            assert_eq!(running, vec![TaskId::new("j-16.t1")]);
+            p.tx.send(h.welcome(acked, vec![])).await.unwrap();
+            peer = p;
+        }
+        std::fs::write(gates.join(gate.to_string()), "").unwrap();
+    }
+    let (msgs, result) = until_done(&mut peer, "j-16.t1", true).await;
+    all.extend(msgs);
+    (all, result)
+}
+
+/// A worker that was replaced while a shard ran reported only the commands
+/// that ended after the restart, and no complete final lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shard_keeps_all_its_results_across_restarts() {
+    let (_, whole) = shard_with_restarts(&[]).await;
+    let rows = |r: &TaskResult| -> Vec<(String, CommandStatus, u32)> {
+        r.commands
+            .iter()
+            .map(|c| (c.name.clone(), c.status, c.runs))
+            .collect()
+    };
+    use CommandStatus::*;
+    assert_eq!(
+        rows(&whole),
+        [
+            ("/bin/a".to_string(), Fail, 1),
+            ("/bin/b".to_string(), Ok, 1),
+            ("/bin/rep".to_string(), Ok, 3),
+            ("/bin/c".to_string(), Ok, 1),
+        ]
+    );
+    for at in [&[1][..], &[2], &[3], &[4], &[1, 3], &[1, 2, 3, 4]] {
+        let (msgs, r) = shard_with_restarts(at).await;
+        assert_eq!(r.commands, whole.commands, "restarts at {at:?}");
+        assert_eq!(
+            (r.boots_seen, r.final_lines_seen),
+            (Some(2), true),
+            "{at:?}"
+        );
+        assert_eq!((r.rc, &r.outcome), (Some(1), &TaskOutcome::Completed));
+        // Every row was sent once, and the log has no gap and no double.
+        let sent: Vec<CommandResult> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                WorkerMsg::Command { result, .. } => Some(result.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, whole.commands, "restarts at {at:?}");
+        let mut log = String::new();
+        for m in &msgs {
+            if let WorkerMsg::Log { offset, data, .. } = m {
+                assert_eq!(*offset, log.len() as u64, "restarts at {at:?}");
+                log.push_str(data);
+            }
+        }
+        assert_eq!(log.matches("=== ").count(), 6, "{log}");
+    }
 }

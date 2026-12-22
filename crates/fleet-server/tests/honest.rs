@@ -780,3 +780,56 @@ async fn images_dropped_from_a_cache_are_made_again() {
     let done = f.finished(&job.id).await;
     assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
 }
+
+/// The workers say what is in their caches: a shard is not sent for images
+/// that were dropped since.
+#[tokio::test]
+async fn no_shard_is_sent_for_images_a_machine_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    let first = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.finished(&first.id).await;
+    let builds = |f: &Fleet| {
+        let is = |s: &TaskSpec| s.kind == TaskKind::Build;
+        f.offers().iter().filter(|(_, s)| is(s)).count()
+    };
+    assert_eq!(builds(&f), 1);
+    let key = fake_key(&Sha::new(SHA_A), Arch::X86_64);
+    let here = HeldImages {
+        key: key.clone(),
+        arch: Arch::X86_64,
+        board: None,
+    };
+    let say = |held: Vec<HeldImages>| {
+        f.held.lock().unwrap().insert("desktop".into(), held);
+    };
+    let known = || async {
+        let all = f.core.db().host_artifacts(None).await.unwrap();
+        all.iter()
+            .any(|(m, k, ..)| m.as_str() == "desktop" && k == &key)
+    };
+    // Still there, and one heartbeat that misses it: nothing is built again.
+    say(vec![here.clone()]);
+    f.advance(10).await;
+    f.advance(10).await;
+    say(vec![]);
+    f.beat().await;
+    say(vec![here]);
+    f.advance(10).await;
+    assert!(known().await);
+    // Gone for good.
+    say(vec![]);
+    f.advance(10).await;
+    f.advance(10).await;
+    assert!(!known().await);
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard && s.attempt > 1 {
+            r.commands.clear();
+        }
+        Do::Send
+    });
+    let again = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.held.lock().unwrap().clear();
+    assert_eq!(f.finished(&again.id).await.verdict, Some(Verdict::Pass));
+    assert_eq!(builds(&f), 2, "built again before the shard was sent");
+}

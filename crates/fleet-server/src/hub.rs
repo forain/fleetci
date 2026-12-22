@@ -414,7 +414,7 @@ impl Core {
                 tracing::warn!(%machine, "second Hello on one connection; closing");
                 Ok(Handled::Close)
             }
-            WorkerMsg::Heartbeat { snapshot } => {
+            WorkerMsg::Heartbeat { snapshot, held } => {
                 if &snapshot.machine != machine {
                     tracing::warn!(%machine, claimed = %snapshot.machine, "snapshot for another machine ignored");
                     return Ok(Handled::Continue);
@@ -463,6 +463,9 @@ impl Core {
                 self.bump();
                 drop(inner);
                 self.note_running(machine, &running_now).await?;
+                if let Some(held) = held {
+                    self.note_held(machine, &held).await?;
+                }
                 // A fresh snapshot can make a waiting task admissible (7.2).
                 self.schedule().await?;
                 Ok(Handled::Continue)

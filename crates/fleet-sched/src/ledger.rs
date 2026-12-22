@@ -25,6 +25,8 @@
 //!   tries like any other: they count for the flaky rule;
 //! - a shard that did not finish properly (no final lines, wrong boot count,
 //!   infra failure) proves nothing: all its commands are planned again;
+//! - tries are counted against a command only when its shard ran to its end:
+//!   a shard that was refused or lost says nothing about its commands;
 //! - an empty planned set is an error, never a PASS.
 
 use crate::config::SchedConfig;
@@ -297,6 +299,19 @@ struct Tally {
     last_failure: Option<(u32, MachineId)>,
     last_gap: Option<ReplanReason>,
     skips: Vec<(MachineId, String)>,
+    /// Results from shards that ran but whose report has a defect. They
+    /// prove no pass.
+    unproven_oks: u32,
+    unproven_failures: u32,
+}
+
+impl Tally {
+    /// Tries a command may use up without a final status. One that did give
+    /// results, only not in a shard that can be trusted, gets twice as many.
+    fn limit(&self, config: &SchedConfig) -> u32 {
+        let seen = self.unproven_oks + self.unproven_failures > 0;
+        config.max_replans.max(1) * if seen { 2 } else { 1 }
+    }
 }
 
 /// Computes the state of a job from its ledger (8.4).
@@ -361,11 +376,25 @@ pub fn verdict_with_skips(
         let given: BTreeSet<&str> = shard.planned.iter().map(String::as_str).collect();
         for name in given {
             let tally = tallies.get_mut(name).expect("checked above");
-            tally.planned += 1;
-            if defect.is_some() {
+            if let Some(defect) = &defect {
                 tally.last_gap = Some(ReplanReason::ShardIncomplete);
+                // A shard that never ran to its end used up no try of its
+                // commands: those have their own bound (8.5).
+                if *defect != ShardDefect::NotFinished {
+                    tally.planned += 1;
+                    for r in shard.results.iter().filter(|r| r.name == name) {
+                        match r.status {
+                            CommandStatus::Ok => tally.unproven_oks += 1,
+                            CommandStatus::Fail | CommandStatus::Timeout => {
+                                tally.unproven_failures += 1;
+                            }
+                            CommandStatus::Skip | CommandStatus::NotRun => {}
+                        }
+                    }
+                }
                 continue;
             }
+            tally.planned += 1;
             let rows: Vec<&CommandResult> =
                 shard.results.iter().filter(|r| r.name == name).collect();
             let repeat = tally.repeat;
@@ -452,8 +481,16 @@ pub fn verdict_with_skips(
                 reason: s.reason.clone(),
                 accepted: s.accepted,
             }
-        } else if t.planned - t.skips.len() as u32 >= config.max_replans.max(1) {
-            CommandVerdict::Unrunnable { planned: t.planned }
+        } else if t.planned - t.skips.len() as u32 >= t.limit(config) {
+            // It ran again and again and never passed: that is a failure,
+            // not a command nobody could run.
+            if t.unproven_failures > 0 && t.unproven_oks == 0 {
+                CommandVerdict::Failed {
+                    failures: t.unproven_failures,
+                }
+            } else {
+                CommandVerdict::Unrunnable { planned: t.planned }
+            }
         } else {
             CommandVerdict::NeedsReplan {
                 reason: t.last_gap.unwrap_or(ReplanReason::NeverPlanned),
@@ -1065,6 +1102,41 @@ mod tests {
         // Only accepted skips and nothing passed: no PASS.
         let only = shard("t1", "m1", &["x"], vec![skipped("x", "m1", "no GPU")]);
         let v = verdict_with_skips(&p[1..], &[only], &cfg, &settle(&[("x", true)])).unwrap();
+        assert_eq!(v.outcome, LedgerOutcome::InfraError);
+    }
+
+    #[test]
+    fn a_shard_that_did_not_run_uses_up_no_try() {
+        let refused = |t: &str| ShardReport {
+            finished: false,
+            final_lines_seen: false,
+            boots_seen: None,
+            results: vec![],
+            ..all(t, "m1", &["x"], Ok)
+        };
+        let cut = |t: &str, s: CommandStatus| ShardReport {
+            final_lines_seen: false,
+            ..all(t, "m2", &["x"], s)
+        };
+        // Refused however often: still to be planned. How often a shard may
+        // be refused is bounded elsewhere.
+        let many: Vec<ShardReport> = (0..8).map(|i| refused(&format!("t{i}"))).collect();
+        assert_eq!(judge(&["x"], &many).replan, ["x"]);
+        // Two refusals and one result that is not proven, as recorded once.
+        let mut three = vec![refused("t1"), refused("t2"), cut("t3", Fail)];
+        assert_eq!(judge(&["x"], &three).replan, ["x"]);
+        three.push(all("t4", "m1", &["x"], Ok));
+        assert_eq!(judge(&["x"], &three).outcome, LedgerOutcome::Pass);
+
+        // Results in every try, none of them proven.
+        let tries = |n: usize, s| -> Vec<ShardReport> {
+            (0..n).map(|i| cut(&format!("t{i}"), s)).collect()
+        };
+        assert_eq!(judge(&["x"], &tries(5, Fail)).replan, ["x"]);
+        let v = judge(&["x"], &tries(6, Fail));
+        assert_eq!(v.commands["x"], CommandVerdict::Failed { failures: 6 });
+        // A pass that is never proven is no pass.
+        let v = judge(&["x"], &tries(6, Ok));
         assert_eq!(v.outcome, LedgerOutcome::InfraError);
     }
 

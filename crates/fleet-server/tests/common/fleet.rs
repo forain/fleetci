@@ -36,8 +36,12 @@ pub struct Seen {
 /// Free MB per machine; the others have plenty.
 pub type Disks = Arc<Mutex<BTreeMap<String, u64>>>;
 
+/// What machines say their cache holds; the others do not say.
+pub type Held = Arc<Mutex<BTreeMap<String, Vec<HeldImages>>>>;
+
 pub struct Fleet {
     pub disks: Disks,
+    pub held: Held,
     pub core: Arc<Core>,
     pub clock: Arc<ManualClock>,
     pub seen: Arc<Mutex<Seen>>,
@@ -230,6 +234,7 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
 
 struct Worker {
     disks: Disks,
+    held: Held,
     id: String,
     core: Arc<Core>,
     clock: Arc<ManualClock>,
@@ -289,6 +294,7 @@ impl Worker {
             other => panic!("no welcome: {other:?}"),
         }
         w.send(WorkerMsg::Heartbeat {
+            held: None,
             snapshot: fake_snapshot(&self.id, self.clock.now(), &self.disks),
         });
         let _ = ready.send(());
@@ -353,7 +359,7 @@ impl Worker {
                     Some(Ctl::Beat) => {
                         let mut snapshot = fake_snapshot(&self.id, self.clock.now(), &self.disks);
                         snapshot.running_tasks = held.keys().cloned().collect();
-                        w.send(WorkerMsg::Heartbeat { snapshot });
+                        w.send(WorkerMsg::Heartbeat { snapshot, held: self.held.lock().unwrap().get(&self.id).cloned() });
                     }
                     Some(Ctl::Release(task)) => {
                         if let Some((spec, result)) = held.remove(&task) {
@@ -398,6 +404,7 @@ impl Fleet {
         let core = Core::open(cfg, clock.clone()).await.unwrap();
         let mut f = Fleet {
             disks: Disks::default(),
+            held: Held::default(),
             core,
             clock,
             seen: Arc::default(),
@@ -428,6 +435,7 @@ impl Fleet {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let w = Worker {
             disks: self.disks.clone(),
+            held: self.held.clone(),
             id: name.to_string(),
             core: self.core.clone(),
             clock: self.clock.clone(),

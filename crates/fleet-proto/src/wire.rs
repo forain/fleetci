@@ -8,8 +8,8 @@
 //! a repeated `seq` as a no-op.
 
 use crate::{
-    CommandResult, JobId, MachineId, MachineInfo, MachinePolicy, Snapshot, TaskId, TaskResult,
-    TaskSpec, Ts,
+    Arch, BuildKey, CommandResult, JobId, MachineId, MachineInfo, MachinePolicy, Snapshot, TaskId,
+    TaskResult, TaskSpec, Ts,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,15 @@ pub const HEARTBEAT_S: u64 = 10;
 pub const OFFLINE_AFTER_S: u64 = 90;
 /// Leases of an offline machine expire after this long (design 9).
 pub const LEASE_GRACE_S: u64 = 300;
+
+/// One complete image set in a worker's cache.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldImages {
+    pub key: BuildKey,
+    pub arch: Arch,
+    #[serde(default)]
+    pub board: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -34,6 +43,11 @@ pub enum WorkerMsg {
     },
     Heartbeat {
         snapshot: Snapshot,
+        /// The image sets in the worker's cache right now. `None` from a
+        /// worker that does not say. The server believes what builds and
+        /// transfers reported; this tells it what was dropped since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<Vec<HeldImages>>,
     },
     /// The worker accepted an offer and holds the lease.
     TaskAccepted {

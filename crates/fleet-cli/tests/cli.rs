@@ -143,6 +143,7 @@ async fn real_fleet() -> Fleet {
         Some(ServerMsg::Welcome { .. })
     ));
     worker.send(WorkerMsg::Heartbeat {
+        held: None,
         snapshot: snapshot("mac", 37.0),
     });
     for _ in 0..1000 {

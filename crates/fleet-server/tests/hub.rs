@@ -44,6 +44,7 @@ async fn three_workers_register_and_their_snapshots_show_in_the_api() {
             other => panic!("{id}: expected Welcome, got {other:?}"),
         }
         assert!(w.send(WorkerMsg::Heartbeat {
+            held: None,
             snapshot: snapshot(id, 10.0 * (i + 1) as f32, vec![])
         }));
         workers.push(w);
@@ -264,6 +265,7 @@ async fn heartbeat_silence_makes_a_machine_offline_and_later_raises_one_alert() 
     let (core, clock) = open(tmp.path(), &three()).await;
     let (mut w, _) = connect(&core, "pi1").await;
     assert!(w.send(WorkerMsg::Heartbeat {
+        held: None,
         snapshot: snapshot("pi1", 5.0, vec![])
     }));
     eventually("snapshot stored", || async {
@@ -336,6 +338,7 @@ async fn heartbeats_keep_a_machine_online() {
     for i in 1..=12 {
         clock.advance(HEARTBEAT_S as i64 * 6);
         assert!(w.send(WorkerMsg::Heartbeat {
+            held: None,
             snapshot: snapshot("mac", i as f32, vec![])
         }));
         let now = core.now();
@@ -352,9 +355,11 @@ async fn heartbeats_keep_a_machine_online() {
     assert_eq!(detail.history.last().unwrap().cpu_pct, 12.0);
     // A snapshot that names another machine is ignored.
     assert!(w.send(WorkerMsg::Heartbeat {
+        held: None,
         snapshot: snapshot("pi1", 99.0, vec![])
     }));
     assert!(w.send(WorkerMsg::Heartbeat {
+        held: None,
         snapshot: snapshot("mac", 13.0, vec![])
     }));
     eventually("next snapshot", || async {
@@ -381,6 +386,7 @@ async fn health_flags_raise_and_clear_events() {
     let (core, clock) = open(tmp.path(), &three()).await;
     let (w, _) = connect(&core, "mac").await;
     let beat = |cpu: f32, flags: Vec<HealthFlag>| WorkerMsg::Heartbeat {
+        held: None,
         snapshot: snapshot("mac", cpu, flags),
     };
     let seen = |cpu: f32| {

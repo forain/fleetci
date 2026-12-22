@@ -115,6 +115,7 @@ async fn worker(core: Arc<Core>, script: Arc<Mutex<Script>>) {
         seq
     };
     w.send(WorkerMsg::Heartbeat {
+        held: None,
         snapshot: snapshot(T0),
     });
     let mut held: Vec<TaskSpec> = Vec::new();

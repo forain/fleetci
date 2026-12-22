@@ -10,9 +10,9 @@ use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::LedgerSummary;
 use fleet_proto::{
-    Arch, CommandResult, CommandStatus, Exclusive, InfraCause, Job, JobId, JobState, KeyInput,
-    MachineId, MachineState, PlannedCommand, ServerMsg, TaskId, TaskKind, TaskOutcome, TaskResult,
-    TaskState, Ts, Verdict, WorkerMsg,
+    Arch, CommandResult, CommandStatus, Exclusive, HeldImages, InfraCause, Job, JobId, JobState,
+    KeyInput, MachineId, MachineState, PlannedCommand, ServerMsg, TaskId, TaskKind, TaskOutcome,
+    TaskResult, TaskState, Ts, Verdict, WorkerMsg,
 };
 use fleet_sched::estimate::task_history_name;
 use fleet_sched::ledger::{CommandVerdict, LedgerOutcome, ShardReport};
@@ -290,6 +290,37 @@ impl Core {
             )
             .await?;
             self.complete_task(&mut eng, result, now).await?;
+        }
+        Ok(())
+    }
+
+    /// The image sets a worker still has. What the server believes is there
+    /// and two heartbeats in a row do not list was dropped to make room: no
+    /// shard is sent there for it any more. One miss is tolerated, because
+    /// a heartbeat can be composed just before a build or transfer ends.
+    pub(crate) async fn note_held(&self, machine: &MachineId, held: &[HeldImages]) -> Result<()> {
+        let mut eng = self.engine.lock().await;
+        let missing: Vec<fleet_sched::LocalArtifact> = eng
+            .host_arts
+            .iter()
+            .filter(|(m, _)| m == machine)
+            .map(|(_, a)| a.clone())
+            .filter(|a| {
+                !held
+                    .iter()
+                    .any(|h| h.key == a.key && h.arch == a.arch && h.board == a.board)
+            })
+            .collect();
+        let before = eng
+            .not_held
+            .insert(machine.clone(), missing.clone())
+            .unwrap_or_default();
+        for a in missing.iter().filter(|a| before.contains(a)) {
+            eng.host_arts.retain(|(m, x)| !(m == machine && x == a));
+            self.db
+                .drop_host_artifact(machine, &a.key, a.arch, a.board.as_deref())
+                .await?;
+            tracing::info!(%machine, key = %a.key, "image set dropped by the worker");
         }
         Ok(())
     }
@@ -1427,6 +1458,24 @@ impl Core {
                 Some(only) => vec![only],
                 None => self.tagged_machines(tester_tag(t.spec.requirements.arch)),
             };
+            if images_gone(r) {
+                let note = format!(
+                    "shard {}: its images were gone {} times when it was to start; last: {}",
+                    t.lineage(),
+                    Self::times_gone(eng, t),
+                    outcome_text(r)
+                );
+                return self
+                    .finish_leg(
+                        eng,
+                        &job_id,
+                        &leg_name,
+                        Verdict::InfraError,
+                        Some(note),
+                        now,
+                    )
+                    .await;
+            }
             if let Err(why) = self.retry_infra(eng, t, &eligible, now).await? {
                 return self
                     .finish_leg(

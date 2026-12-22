@@ -1913,6 +1913,15 @@ async fn low_disk_collects_the_cache_but_not_pinned_keys() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(cache.lookup(&h.id(&k2, None)).is_some());
 
+    let held = |c: &Cache| {
+        let mut k: Vec<BuildKey> = c.held().unwrap().into_iter().map(|h| h.key).collect();
+        k.sort();
+        k
+    };
+    let mut both = vec![k1.clone(), k2.clone()];
+    both.sort();
+    assert_eq!(held(&cache), both);
+
     // Room for the next task: the older set goes, however much is asked for;
     // the one used last stays as the base of the next transfer.
     {
@@ -1926,6 +1935,7 @@ async fn low_disk_collects_the_cache_but_not_pinned_keys() {
         let guard = FsGuard::new(&[h.farm.to_str().unwrap()], &[]);
         hooks.gc(&guard, &[], CacheNeed::Room(1));
         assert!(cache.lookup(&h.id(&k1, None)).is_none(), "the oldest goes");
+        assert_eq!(held(&cache), [k2.clone()], "and the server hears of it");
         hooks.gc(&guard, &[], CacheNeed::Room(u64::MAX));
         assert!(cache.lookup(&h.id(&k2, None)).is_some());
         // Back as it was.

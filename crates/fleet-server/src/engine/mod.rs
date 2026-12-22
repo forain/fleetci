@@ -88,6 +88,9 @@ pub struct Engine {
     pub(crate) skips: SkipLists,
     /// Image sets complete on each host.
     pub(crate) host_arts: Vec<(MachineId, LocalArtifact)>,
+    /// Image sets the last heartbeat of a machine did not list although
+    /// they should be there.
+    pub(crate) not_held: BTreeMap<MachineId, Vec<LocalArtifact>>,
     /// The last tick's balance metric and waiting reasons.
     pub(crate) idle: Vec<MachineId>,
     pub(crate) waiting: BTreeMap<TaskId, Waiting>,
