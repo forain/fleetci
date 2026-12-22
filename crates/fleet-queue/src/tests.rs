@@ -183,6 +183,7 @@ impl Sim {
     fn finish_with(&mut self, idx: usize, verdict: Verdict, arches: &[Arch]) -> Vec<Action> {
         let job = self.jobs.remove(idx);
         self.feed(Event::JobFinished {
+            summary: None,
             stage: job.stage,
             verdict,
             arches: arches.to_vec(),
@@ -708,6 +709,7 @@ fn t2_is_discarded_and_replanned_after_t1_fails() {
     let late = s.q.step(
         1,
         Event::JobFinished {
+            summary: None,
             stage: t2,
             verdict: Verdict::Pass,
             arches: Arch::ALL.to_vec(),
@@ -1042,6 +1044,7 @@ fn flaky_ok_counts_as_passed() {
     s.tick();
     let job = s.jobs.remove(0);
     let acts = s.feed(Event::JobFinished {
+        summary: None,
         stage: job.stage,
         verdict: Verdict::Pass,
         arches: Arch::ALL.to_vec(),

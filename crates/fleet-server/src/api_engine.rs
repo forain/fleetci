@@ -223,7 +223,12 @@ async fn job_wait(
     let (job, timed_out) = core
         .wait_job(&JobId::new(id), Duration::from_secs(secs))
         .await?;
-    Ok(Json(WaitResult { job, timed_out }))
+    let ledger = core.db().ledger_summary(&job.id).await.ok();
+    Ok(Json(WaitResult {
+        job,
+        timed_out,
+        ledger: ledger.filter(|l| l.planned > 0),
+    }))
 }
 
 async fn job_logs(

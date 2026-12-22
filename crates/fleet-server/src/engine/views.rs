@@ -99,10 +99,14 @@ impl Core {
                         .map(|r| ShardReport::from_task(&t.spec, r))
                 })
                 .collect();
-            let verdicts =
-                fleet_sched::ledger::verdict(&leg.planned, &reports, &self.cfg.admission)
-                    .map(|v| v.commands)
-                    .unwrap_or_default();
+            let verdicts = fleet_sched::verdict_with_skips(
+                &leg.planned,
+                &reports,
+                &self.cfg.admission,
+                &leg.skipped,
+            )
+            .map(|v| v.commands)
+            .unwrap_or_default();
             // Stored rows cover running shards too; finished ones are the same rows.
             let mut by_cmd: BTreeMap<&str, Vec<LedgerAttempt>> = BTreeMap::new();
             for row in &stored {
@@ -120,10 +124,25 @@ impl Core {
                         rc: row.result.rc,
                         seconds: row.result.seconds,
                         log: format!("/api/v1/jobs/{}/logs/{}", rec.job.id, row.task),
+                        prior_failures: row.result.prior_failures,
+                        detail: row.result.detail.clone(),
                     });
             }
             for c in &leg.planned {
+                let mut why = None;
                 let verdict = match verdicts.get(&c.name) {
+                    Some(CommandVerdict::NotApplicable { reason }) => {
+                        why = Some(reason.clone());
+                        "not-applicable"
+                    }
+                    Some(CommandVerdict::Skipped { reason, accepted }) => {
+                        why = Some(reason.clone());
+                        if *accepted {
+                            "skipped"
+                        } else {
+                            "unexpected-skip"
+                        }
+                    }
                     Some(CommandVerdict::Ok) => "ok",
                     Some(CommandVerdict::FlakyOk { .. }) => "flaky-ok",
                     Some(CommandVerdict::Failed { .. }) => "failed",
@@ -137,6 +156,7 @@ impl Core {
                     suite: c.suite.clone(),
                     verdict: verdict.to_string(),
                     attempts: by_cmd.remove(c.name.as_str()).unwrap_or_default(),
+                    reason: why,
                 });
             }
             // A failed build is shown as one row, so that "bad" is never empty
@@ -168,8 +188,11 @@ impl Core {
                                 .as_ref()
                                 .map_or(0.0, |r| (r.finished - r.started) as f64),
                             log: format!("/api/v1/jobs/{}/logs/{}", rec.job.id, t.id()),
+                            prior_failures: 0,
+                            detail: None,
                         })
                         .collect(),
+                    reason: None,
                 });
             }
         }
@@ -184,20 +207,21 @@ impl Core {
         // While a leg still runs, "failed" is only what the ledger already
         // calls final.
         let _ = LegState::Done;
+        let with = |verdicts: &[&str]| -> Vec<LedgerRow> {
+            commands
+                .iter()
+                .filter(|c| verdicts.contains(&c.verdict.as_str()))
+                .cloned()
+                .collect()
+        };
         Ok(JobResult {
             verdict: rec.job.verdict,
             legs,
             ledger,
-            bad: commands
-                .iter()
-                .filter(|c| c.verdict == "failed" || c.verdict == "unrunnable")
-                .cloned()
-                .collect(),
-            flaky_ok: commands
-                .iter()
-                .filter(|c| c.verdict == "flaky-ok")
-                .cloned()
-                .collect(),
+            bad: with(&["failed", "unrunnable", "unexpected-skip"]),
+            flaky_ok: with(&["flaky-ok"]),
+            skipped: with(&["skipped"]),
+            not_applicable: with(&["not-applicable"]),
             commands,
             job: rec.job,
         })

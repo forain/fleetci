@@ -4,7 +4,7 @@
 use clap::Parser;
 use fleet_cli::{exit, Cli, CliError, Client, Settings};
 use fleet_proto::*;
-use fleet_server::config::{MachineConfig, QueueMode, TokenConfig};
+use fleet_server::config::{AcceptedSkip, MachineConfig, QueueMode, TokenConfig};
 use fleet_server::git::testrepo::Repo;
 use fleet_server::net::WorkerSecurity;
 use fleet_server::{attach_in_process, Core, ManualClock, Peer, ServerConfig};
@@ -35,6 +35,8 @@ async fn fleet(url: &str, token: Option<&str>, args: &[&str]) -> (i32, String, O
 /// How the scripted worker misbehaves.
 #[derive(Default)]
 struct Script {
+    /// t2 is for the other architecture, t3 skips itself.
+    skips: bool,
     /// Commands that fail, at these shas.
     fail: Vec<(String, String)>,
     /// Plans report no commands.
@@ -201,6 +203,7 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
                         boot_group: String::new(),
                         self_boots: true,
                         needs_cargo: false,
+                        not_applicable: (s.skips && *n == "t2").then(|| "aarch64 only".into()),
                     })
                     .collect();
             }
@@ -234,7 +237,9 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
                     CommandResult {
                         task: spec.id.clone(),
                         name: c.name.clone(),
-                        status: if bad {
+                        status: if s.skips && c.name == "t3" {
+                            CommandStatus::Skip
+                        } else if bad {
                             CommandStatus::Fail
                         } else {
                             CommandStatus::Ok
@@ -244,6 +249,8 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
                         ran_host: "desktop".into(),
                         accel: Some(Accel::Kvm),
                         attempt: spec.attempt,
+                        prior_failures: 0,
+                        detail: (s.skips && c.name == "t3").then(|| "no GPU".into()),
                     }
                 })
                 .collect();
@@ -254,6 +261,10 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
 }
 
 async fn rig() -> Rig {
+    rig_with(|_| {}).await
+}
+
+async fn rig_with(tweak: impl FnOnce(&mut ServerConfig)) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let repo = Repo::new(tmp.path());
     let base = repo.commit(None, &[("README", b"base\n")], "base");
@@ -288,6 +299,7 @@ async fn rig() -> Rig {
         class: None,
         transfer_s: None,
     });
+    tweak(&mut cfg);
     let clock = Arc::new(ManualClock::new(T0));
     let core = Core::open(cfg, clock).await.unwrap();
     let running = fleet_server::server::start(core.clone(), WorkerSecurity::InsecureLoopback)
@@ -342,12 +354,15 @@ async fn run_wait_result_and_logs_with_their_exit_codes() {
     // PASS: exit 0 from wait and result.
     let id = r.run(SHA_A).await;
     let (code, out, _) = fleet(&r.url, None, &["wait", &id, "--timeout", "30s"]).await;
-    assert_eq!((code, out.as_str()), (0, format!("{id} PASS\n").as_str()));
+    assert_eq!(
+        (code, out.as_str()),
+        (0, format!("{id} PASS (3 planned: 3 passed)\n").as_str())
+    );
     let (code, out, _) = fleet(&r.url, None, &["result", &id]).await;
     assert_eq!(code, 0);
     assert!(
         out.starts_with(&format!(
-            "job {id}  aaaaaaaaaa  PASS\n3/3 ok, 0 flaky-ok, 0 failed, 0 pending\n"
+            "job {id}  aaaaaaaaaa  PASS\n3 planned: 3 passed\n"
         )),
         "{out}"
     );
@@ -422,7 +437,13 @@ async fn run_wait_result_and_logs_with_their_exit_codes() {
     r.script.lock().unwrap().fail = vec![(SHA_A.to_string(), "t2".to_string())];
     let bad = r.run(SHA_A).await;
     let (code, out, _) = fleet(&r.url, None, &["wait", &bad]).await;
-    assert_eq!((code, out.as_str()), (1, format!("{bad} FAIL\n").as_str()));
+    assert_eq!(
+        (code, out.as_str()),
+        (
+            1,
+            format!("{bad} FAIL (3 planned: 2 passed, 1 failed)\n").as_str()
+        )
+    );
     let (code, out, _) = fleet(&r.url, None, &["result", &bad, "--bad-only"]).await;
     assert_eq!(code, 1);
     assert!(
@@ -725,4 +746,57 @@ async fn the_queue_commands() {
     );
 
     r.running.stop().await;
+}
+
+/// What was not tested is said in every summary, and only an accepted skip
+/// leaves the exit code at 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skipped_and_not_applicable_commands_are_never_called_passed() {
+    let counts = "3 planned: 1 passed, 1 skipped, 1 not applicable";
+    let r = rig_with(|c| {
+        c.tasks.accepted_skips.push(AcceptedSkip {
+            command: "t3".into(),
+            arch: Arch::X86_64,
+            reason: "no GPU on the farm".into(),
+            whole_arch: false,
+        })
+    })
+    .await;
+    r.script.lock().unwrap().skips = true;
+    let id = r.run(SHA_A).await;
+    let (code, out, _) = fleet(&r.url, None, &["wait", &id, "--timeout", "30s"]).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.starts_with(&format!("{id} PASS ({counts}): ")) && out.contains("t3 (no GPU)"),
+        "{out}"
+    );
+    for args in [["job", &id], ["result", &id]] {
+        let out = r.ok(&args).await;
+        assert!(out.contains(counts), "{out}");
+    }
+    let out = r.ok(&["result", &id]).await;
+    assert!(
+        out.contains("not applicable, not tested:") && out.contains("aarch64 only"),
+        "{out}"
+    );
+    let res: JobResult = serde_json::from_str(&r.ok(&["result", &id, "--json"]).await).unwrap();
+    assert_eq!((res.ledger.ok, res.ledger.planned), (1, 3));
+    assert_eq!((res.skipped.len(), res.not_applicable.len()), (1, 1));
+
+    // The same without the config entry: no PASS, exit 3.
+    let r = rig().await;
+    r.script.lock().unwrap().skips = true;
+    let id = r.run(SHA_A).await;
+    let (code, out, _) = fleet(&r.url, None, &["wait", &id, "--timeout", "30s"]).await;
+    assert_eq!(code, exit::INFRA, "{out}");
+    assert!(
+        out.contains("INFRA-ERROR") && out.contains("1 skipped (1 unexpected)"),
+        "{out}"
+    );
+    let (code, out, _) = fleet(&r.url, None, &["result", &id, "--bad-only"]).await;
+    assert_eq!(code, exit::INFRA);
+    assert!(
+        out.contains("t3") && out.contains("unexpected-skip"),
+        "{out}"
+    );
 }

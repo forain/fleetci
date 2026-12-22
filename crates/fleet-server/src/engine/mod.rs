@@ -712,19 +712,27 @@ impl Core {
     }
 }
 
-/// The commands of each leg that failed for good, and the arches they are on.
+/// The commands of each leg that failed for good or were skipped without
+/// that being accepted, and the arches they are on.
 fn bad_by_leg(rec: &JobRec) -> (BTreeMap<String, Vec<String>>, Vec<Arch>) {
     let mut only = BTreeMap::new();
     let mut arches = Vec::new();
     for leg in rec.legs.values() {
-        if leg.failed.is_empty() || Arch::ALL.iter().all(|a| a.as_str() != leg.leg) {
+        let skipped = leg.skipped.iter().filter(|(_, s)| !s.accepted);
+        let bad: Vec<String> = leg
+            .failed
+            .iter()
+            .chain(skipped.map(|(n, _)| n))
+            .cloned()
+            .collect();
+        if bad.is_empty() || Arch::ALL.iter().all(|a| a.as_str() != leg.leg) {
             continue;
         }
         // A failed build is not a command: the whole leg runs again.
         let cmds: Vec<String> = if leg.failed.iter().any(|c| c.starts_with("build:")) {
             vec!["*".to_string()]
         } else {
-            leg.failed.clone()
+            bad
         };
         only.insert(leg.leg.clone(), cmds);
         arches.push(leg.arch);

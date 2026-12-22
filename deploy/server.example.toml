@@ -99,6 +99,22 @@ build_mem_mb        = 4096
 build_disk_mb       = 20480
 fetch_disk_mb       = 7168    # room to receive one image set
 
+# Commands that may skip themselves on an architecture. A command that skips
+# itself on one machine is tried on the others; if it is skipped on all of
+# them, the leg can still pass when it is listed here, and every summary says
+# "N skipped". A skip that is not listed ends the leg as an infra error.
+# Commands the harness itself limits to one architecture need no entry: they
+# are not applicable, are never sent out and are counted apart.
+#   arch        the architecture whose leg may lack the result
+#   reason      required: why nothing is lost
+#   whole_arch  true: the skip depends on the architecture alone, so no other
+#               machine is asked (default false)
+[[tasks.accepted_skips]]
+command    = "host:example-x86-only-test.py"
+arch       = "aarch64"
+reason     = "example entry: boots an x86_64 guest of its own"
+whole_arch = true
+
 # The merge queue (design 12).
 #   mode = "off"     nothing runs (default)
 #   mode = "shadow"  batches are merged and tested, but the verdict is only

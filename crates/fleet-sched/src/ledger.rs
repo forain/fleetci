@@ -3,9 +3,23 @@
 //! The verdict is computed from the planned command set and the per-command
 //! results only, never from a log's last line:
 //! - PASS needs every planned command to be `ok`, or `ok` on a re-run within
-//!   the flaky rule;
+//!   the flaky rule, except the two kinds below;
 //! - a command that is missing, `not-run` or `skip` is planned again
 //!   elsewhere and is never counted as passed;
+//! - a command that is not applicable to the architecture (known when the
+//!   job was planned) needs no result and is counted apart, neither as
+//!   passed nor as failed;
+//! - a command that skipped itself on every machine that could run it is
+//!   *settled* as skipped by the caller, which knows the machines
+//!   ([`verdict_with_skips`]). If the server config accepts the skip on
+//!   this architecture, the leg can still pass, and the counts say how many
+//!   were skipped. If not, the skip is unexpected and the outcome is
+//!   [`LedgerOutcome::InfraError`]: nothing is known about the command, so
+//!   it is no PASS, and no failure of the commit either;
+//! - a leg in which no command passed is never a PASS, however well every
+//!   skip is explained;
+//! - failures the harness retried away by itself (`flake=a/b`) are failed
+//!   tries like any other: they count for the flaky rule;
 //! - a shard that did not finish properly (no final lines, wrong boot count,
 //!   infra failure) proves nothing: all its commands are planned again;
 //! - an empty planned set is an error, never a PASS.
@@ -176,6 +190,25 @@ pub enum CommandVerdict {
     Unrunnable {
         planned: u32,
     },
+    /// Does not apply to the architecture. Not passed, not failed.
+    NotApplicable {
+        reason: String,
+    },
+    /// Skipped itself on every machine that could run it. Not passed, not
+    /// failed; without `accepted` the leg cannot pass.
+    Skipped {
+        reason: String,
+        accepted: bool,
+    },
+}
+
+/// The final word on a command that only ever skipped itself, given by the
+/// caller once no other machine can run it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledSkip {
+    pub reason: String,
+    /// The server config accepts this skip on this architecture.
+    pub accepted: bool,
 }
 
 impl CommandVerdict {
@@ -189,13 +222,15 @@ impl CommandVerdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LedgerOutcome {
-    /// planned == reported and every command passed.
+    /// Every applicable command passed or is an accepted skip, and at
+    /// least one passed.
     Pass,
     /// At least one command failed for good.
     Fail,
     /// Commands still have to be planned or run again. Not a verdict.
     Incomplete,
-    /// A command could not be brought to a final status: infra error.
+    /// A command could not be brought to a final status, was skipped
+    /// without the config accepting that, or nothing passed at all.
     InfraError,
 }
 
@@ -212,6 +247,12 @@ pub struct LedgerVerdict {
     pub flaky_ok: Vec<String>,
     pub failed: Vec<String>,
     pub unrunnable: Vec<String>,
+    pub not_applicable: Vec<String>,
+    pub skipped: Vec<String>,
+    /// Those of `skipped` that are not accepted.
+    pub unexpected_skips: Vec<String>,
+    /// Commands to plan again that skipped themselves: where, and why.
+    pub skip_reports: BTreeMap<String, Vec<(MachineId, String)>>,
     /// Shards whose reports count for nothing, with the reason.
     pub incomplete_shards: Vec<(TaskId, ShardDefect)>,
 }
@@ -250,6 +291,7 @@ struct Tally {
     planned: u32,
     last_failure: Option<(u32, MachineId)>,
     last_gap: Option<ReplanReason>,
+    skips: Vec<(MachineId, String)>,
 }
 
 /// Computes the state of a job from its ledger (8.4).
@@ -257,10 +299,25 @@ struct Tally {
 /// `planned` is the job's planned command set (`runtests --list` at the
 /// sha). `shards` are all shard attempts of the job so far, including
 /// re-plans and flaky re-runs, in any order.
+///
+/// A command that only skipped itself is always given back in `replan`,
+/// with its reports in `skip_reports`; see [`verdict_with_skips`].
 pub fn verdict(
     planned: &[PlannedCommand],
     shards: &[ShardReport],
     config: &SchedConfig,
+) -> Result<LedgerVerdict, LedgerError> {
+    verdict_with_skips(planned, shards, config, &BTreeMap::new())
+}
+
+/// [`verdict`] with the skips the caller has settled: commands that skipped
+/// themselves and that no further machine can run. A settled skip only
+/// counts for a command without any pass or failure.
+pub fn verdict_with_skips(
+    planned: &[PlannedCommand],
+    shards: &[ShardReport],
+    config: &SchedConfig,
+    settled: &BTreeMap<String, SettledSkip>,
 ) -> Result<LedgerVerdict, LedgerError> {
     if planned.is_empty() {
         return Err(LedgerError::EmptyPlan);
@@ -307,10 +364,11 @@ pub fn verdict(
                 (Some(r), None) => match r.status {
                     CommandStatus::Ok => {
                         tally.oks += 1;
+                        tally.failures += r.prior_failures;
                         continue;
                     }
                     CommandStatus::Fail | CommandStatus::Timeout => {
-                        tally.failures += 1;
+                        tally.failures += 1 + r.prior_failures;
                         if tally
                             .last_failure
                             .as_ref()
@@ -320,7 +378,14 @@ pub fn verdict(
                         }
                         continue;
                     }
-                    CommandStatus::Skip => ReplanReason::Skipped,
+                    CommandStatus::Skip => {
+                        let why = r.detail.clone();
+                        tally.skips.push((
+                            shard.machine.clone(),
+                            why.unwrap_or_else(|| "it skipped itself".to_string()),
+                        ));
+                        ReplanReason::Skipped
+                    }
                     CommandStatus::NotRun => ReplanReason::NotRun,
                 },
             };
@@ -336,12 +401,20 @@ pub fn verdict(
         flaky_ok: vec![],
         failed: vec![],
         unrunnable: vec![],
+        not_applicable: vec![],
+        skipped: vec![],
+        unexpected_skips: vec![],
+        skip_reports: BTreeMap::new(),
         incomplete_shards,
     };
     for c in planned {
         let t = &tallies[c.name.as_str()];
         let failures = t.failures;
-        let v = if failures > config.flaky_max_reruns {
+        let v = if let Some(reason) = &c.not_applicable {
+            CommandVerdict::NotApplicable {
+                reason: reason.clone(),
+            }
+        } else if failures > config.flaky_max_reruns {
             CommandVerdict::Failed { failures }
         } else if t.oks > 0 && failures == 0 {
             CommandVerdict::Ok
@@ -352,7 +425,12 @@ pub fn verdict(
                 failures,
                 failed_on: failed_on.clone(),
             }
-        } else if t.planned >= config.max_replans.max(1) {
+        } else if let (Some(s), false) = (settled.get(&c.name), t.skips.is_empty()) {
+            CommandVerdict::Skipped {
+                reason: s.reason.clone(),
+                accepted: s.accepted,
+            }
+        } else if t.planned - t.skips.len() as u32 >= config.max_replans.max(1) {
             CommandVerdict::Unrunnable { planned: t.planned }
         } else {
             CommandVerdict::NeedsReplan {
@@ -366,7 +444,17 @@ pub fn verdict(
             CommandVerdict::Failed { .. } => Some(&mut out.failed),
             CommandVerdict::NeedsReplan { .. } => Some(&mut out.replan),
             CommandVerdict::Unrunnable { .. } => Some(&mut out.unrunnable),
+            CommandVerdict::NotApplicable { .. } => Some(&mut out.not_applicable),
+            CommandVerdict::Skipped { accepted, .. } => {
+                if !accepted {
+                    out.unexpected_skips.push(c.name.clone());
+                }
+                Some(&mut out.skipped)
+            }
         };
+        if matches!(v, CommandVerdict::NeedsReplan { .. }) && !t.skips.is_empty() {
+            out.skip_reports.insert(c.name.clone(), t.skips.clone());
+        }
         if let Some(list) = list {
             list.push(c.name.clone());
         }
@@ -374,16 +462,25 @@ pub fn verdict(
     }
     out.outcome = if !out.failed.is_empty() {
         LedgerOutcome::Fail
-    } else if !out.unrunnable.is_empty() {
+    } else if !out.unrunnable.is_empty() || !out.unexpected_skips.is_empty() {
         LedgerOutcome::InfraError
     } else if !out.replan.is_empty() || !out.rerun.is_empty() {
         LedgerOutcome::Incomplete
+    } else if !out.commands.values().any(CommandVerdict::passed) {
+        // Nothing ran: that is no PASS, whatever the reasons.
+        LedgerOutcome::InfraError
     } else {
         LedgerOutcome::Pass
     };
     // The invariant of 8.4, checked rather than assumed.
     debug_assert!(
-        out.outcome != LedgerOutcome::Pass || out.commands.values().all(CommandVerdict::passed)
+        out.outcome != LedgerOutcome::Pass
+            || out.commands.values().all(|c| c.passed()
+                || matches!(
+                    c,
+                    CommandVerdict::NotApplicable { .. }
+                        | CommandVerdict::Skipped { accepted: true, .. }
+                ))
     );
     Ok(out)
 }
@@ -408,6 +505,8 @@ mod tests {
             ran_host: host.into(),
             accel: None,
             attempt,
+            prior_failures: 0,
+            detail: None,
         }
     }
 
@@ -858,6 +957,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn skipped(name: &str, host: &str, why: &str) -> CommandResult {
+        CommandResult {
+            rc: Some(0),
+            detail: Some(why.into()),
+            ..res(name, Skip, host, 1)
+        }
+    }
+
+    fn settle(names: &[(&str, bool)]) -> BTreeMap<String, SettledSkip> {
+        names
+            .iter()
+            .map(|(n, accepted)| {
+                let s = SettledSkip {
+                    reason: "x86_64 only".into(),
+                    accepted: *accepted,
+                };
+                (n.to_string(), s)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_command_of_the_other_arch_is_neither_passed_nor_failed() {
+        let cfg = SchedConfig::default();
+        let mut p = plan(&["a", "b"]);
+        p[1].not_applicable = Some("x86_64 only".into());
+        let v = verdict(&p, &[all("t1", "mac", &["a"], Ok)], &cfg).unwrap();
+        assert_eq!(v.outcome, LedgerOutcome::Pass);
+        assert_eq!(v.not_applicable, ["b"]);
+        assert!(!v.commands["b"].passed() && v.replan.is_empty() && v.failed.is_empty());
+        // Nothing but such commands: nothing was tested, so no PASS.
+        p[0].not_applicable = Some("x86_64 only".into());
+        let v = verdict(&p, &[], &cfg).unwrap();
+        assert_eq!(v.outcome, LedgerOutcome::InfraError);
+    }
+
+    #[test]
+    fn a_skip_is_planned_again_until_it_is_settled() {
+        let cfg = SchedConfig::default();
+        let p = plan(&["a", "x"]);
+        let on = |t: &str, m: &str| {
+            shard(
+                t,
+                m,
+                &["a", "x"],
+                vec![res("a", Ok, m, 1), skipped("x", m, "no GPU")],
+            )
+        };
+        // However often it is skipped, it is the caller who settles it.
+        let four = [
+            on("t1", "m1"),
+            on("t2", "m2"),
+            on("t3", "m3"),
+            on("t4", "m4"),
+        ];
+        let v = verdict(&p, &four, &cfg).unwrap();
+        assert_eq!(v.outcome, LedgerOutcome::Incomplete);
+        assert_eq!(v.replan, ["x"]);
+        assert_eq!(v.skip_reports["x"].len(), 4);
+        assert_eq!(v.skip_reports["x"][0], ("m1".into(), "no GPU".to_string()));
+
+        let v = verdict_with_skips(&p, &four, &cfg, &settle(&[("x", true)])).unwrap();
+        assert_eq!(v.outcome, LedgerOutcome::Pass);
+        assert_eq!((v.skipped.len(), v.unexpected_skips.len()), (1, 0));
+        assert!(!v.commands["x"].passed());
+        let v = verdict_with_skips(&p, &four, &cfg, &settle(&[("x", false)])).unwrap();
+        assert_eq!(v.outcome, LedgerOutcome::InfraError);
+        assert_eq!(v.unexpected_skips, ["x"]);
+
+        // A pass or a failure elsewhere outweighs any settled skip.
+        for (status, outcome) in [(Ok, LedgerOutcome::Pass), (Fail, LedgerOutcome::Incomplete)] {
+            let shards = [
+                on("t1", "m1"),
+                shard("t2", "m2", &["x"], vec![res("x", status, "m2", 2)]),
+            ];
+            let v = verdict_with_skips(&p, &shards, &cfg, &settle(&[("x", false)])).unwrap();
+            assert_eq!(v.outcome, outcome, "{status:?}");
+            assert!(v.skipped.is_empty());
+        }
+        // Only accepted skips and nothing passed: no PASS.
+        let only = shard("t1", "m1", &["x"], vec![skipped("x", "m1", "no GPU")]);
+        let v = verdict_with_skips(&p[1..], &[only], &cfg, &settle(&[("x", true)])).unwrap();
+        assert_eq!(v.outcome, LedgerOutcome::InfraError);
+    }
+
+    #[test]
+    fn failures_the_harness_retried_away_are_failed_tries() {
+        let ok_after = |t: &str, n: u32| {
+            let mut r = res("x", Ok, "m1", 1);
+            r.prior_failures = n;
+            shard(t, "m1", &["x"], vec![r])
+        };
+        let v = judge(&["x"], &[ok_after("t1", 1)]);
+        assert_eq!(v.commands["x"], CommandVerdict::FlakyOk { failures: 1 });
+        assert_eq!(v.flaky_ok, ["x"]);
+        // More failures than the flaky rule allows: failed, pass or not.
+        let v = judge(&["x"], &[ok_after("t1", 3)]);
+        assert_eq!(v.commands["x"], CommandVerdict::Failed { failures: 3 });
+        assert_eq!(v.outcome, LedgerOutcome::Fail);
     }
 
     #[test]

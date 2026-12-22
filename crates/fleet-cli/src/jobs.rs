@@ -273,14 +273,7 @@ fn legs_table(legs: &[LegView]) -> String {
                 if l.build_only {
                     "build only".to_string()
                 } else {
-                    format!(
-                        "{}/{} ok, {} flaky-ok, {} failed, {} pending",
-                        l.ledger.ok,
-                        l.ledger.planned,
-                        l.ledger.flaky_ok,
-                        l.ledger.failed,
-                        l.ledger.pending
-                    )
+                    l.ledger.text()
                 },
                 l.note.clone().unwrap_or_default(),
             ]
@@ -389,17 +382,17 @@ pub fn ledger_table(rows: &[LedgerRow]) -> String {
                 .attempts
                 .iter()
                 .map(|a| {
-                    format!(
-                        "{}@{}",
-                        kebab(&a.status),
-                        a.host.as_ref().map(|h| h.as_str()).unwrap_or("?")
-                    )
+                    let host = a.host.as_ref().map(|h| h.as_str()).unwrap_or("?");
+                    // Failures the harness retried away inside this run.
+                    let before = format!("fail@{host} ").repeat(a.prior_failures.min(9) as usize);
+                    format!("{before}{}@{host}", kebab(&a.status))
                 })
                 .collect();
             vec![
                 r.leg.clone(),
                 r.command.clone(),
                 r.verdict.clone(),
+                r.story(),
                 tries.join(" "),
                 r.attempts
                     .last()
@@ -409,7 +402,7 @@ pub fn ledger_table(rows: &[LedgerRow]) -> String {
         })
         .collect();
     table(
-        &["LEG", "COMMAND", "VERDICT", "ATTEMPTS", "LAST TASK"],
+        &["LEG", "COMMAND", "VERDICT", "WHAT", "ATTEMPTS", "LAST TASK"],
         &lines,
     )
 }
@@ -417,15 +410,11 @@ pub fn ledger_table(rows: &[LedgerRow]) -> String {
 pub fn result_text(r: &JobResult, bad_only: bool) -> String {
     let j = &r.job;
     let mut s = format!(
-        "job {}  {}  {}\n{}/{} ok, {} flaky-ok, {} failed, {} pending\n",
+        "job {}  {}  {}\n{}\n",
         j.id,
         short(j.spec.sha.as_str()),
         verdict_text(j),
-        r.ledger.ok,
-        r.ledger.planned,
-        r.ledger.flaky_ok,
-        r.ledger.failed,
-        r.ledger.pending
+        r.ledger.text()
     );
     if let Some(n) = &j.note {
         s += &format!("note: {n}\n");
@@ -440,9 +429,16 @@ pub fn result_text(r: &JobResult, bad_only: bool) -> String {
     } else if bad_only {
         s += "no bad commands\n";
     }
-    if !bad_only && !r.flaky_ok.is_empty() {
-        s += "\nflaky-ok:\n";
-        s += &ledger_table(&r.flaky_ok);
+    if !bad_only {
+        for (title, rows) in [
+            ("flaky-ok", &r.flaky_ok),
+            ("skipped, not tested", &r.skipped),
+            ("not applicable, not tested", &r.not_applicable),
+        ] {
+            if !rows.is_empty() {
+                s += &format!("\n{title}:\n{}", ledger_table(rows));
+            }
+        }
     }
     s
 }
@@ -591,6 +587,10 @@ pub fn flakes_table(list: &[FlakeView], now: Ts) -> String {
                     String::new()
                 },
                 age(now - f.last),
+                match (f.last_tries, f.last_failures) {
+                    (0, _) => "-".into(),
+                    (t, n) => format!("failed {n} of {t}"),
+                },
                 f.hosts
                     .iter()
                     .map(|h| h.to_string())
@@ -605,7 +605,7 @@ pub fn flakes_table(list: &[FlakeView], now: Ts) -> String {
         .collect();
     table(
         &[
-            "COMMAND", "ARCH", "7D", "TOTAL", "", "LAST", "HOSTS", "LAST JOB",
+            "COMMAND", "ARCH", "7D", "TOTAL", "", "LAST", "TRIES", "HOSTS", "LAST JOB",
         ],
         &rows,
     )
@@ -1006,9 +1006,13 @@ pub async fn run(
                 w(
                     out,
                     format!(
-                        "{} {}{}\n",
+                        "{} {}{}{}\n",
                         res.job.id,
                         verdict_text(&res.job),
+                        res.ledger
+                            .as_ref()
+                            .map(|l| format!(" ({})", l.text()))
+                            .unwrap_or_default(),
                         res.job
                             .note
                             .as_ref()

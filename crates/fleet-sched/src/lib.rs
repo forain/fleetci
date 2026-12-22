@@ -37,7 +37,10 @@ pub use estimate::{
     command_timeout_s, median, DurationHistory, Estimate, EstimateSource, Estimator, SpeedClass,
     SpeedFactors,
 };
-pub use ledger::{verdict, CommandVerdict, LedgerError, LedgerOutcome, LedgerVerdict, ShardReport};
+pub use ledger::{
+    verdict, verdict_with_skips, CommandVerdict, LedgerError, LedgerOutcome, LedgerVerdict,
+    SettledSkip, ShardReport,
+};
 pub use placement::{plan, Decision, PlaceReason, Plan, ReclaimReason, Waiting, WhyNot};
 pub use retry::{
     flaky_rerun_allowed, flaky_rerun_host, infra_retry, Attempt, AttemptOutcome, FlakyHost,

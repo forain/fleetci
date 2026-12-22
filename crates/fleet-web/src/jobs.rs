@@ -49,22 +49,15 @@ fn bar(l: &LedgerSummary) -> Option<Bar> {
         return None;
     }
     let share = |n: u32| (u64::from(n) * 100 / u64::from(l.planned)) as u32;
-    let mut text = format!("{} of {} passed", l.ok + l.flaky_ok, l.planned);
-    if l.failed > 0 {
-        text.push_str(&format!(" · {} failed", l.failed));
-    }
-    if l.flaky_ok > 0 {
-        text.push_str(&format!(" · {} flaky", l.flaky_ok));
-    }
     Some(Bar {
-        ok: share(l.ok + l.flaky_ok),
+        ok: share(l.passed()),
         // A single failure among hundreds must still be visible.
         bad: if l.failed > 0 {
             share(l.failed).max(1)
         } else {
             0
         },
-        text,
+        text: l.text(),
     })
 }
 
@@ -270,6 +263,8 @@ struct CommandVm {
     name: String,
     leg: String,
     verdict: String,
+    /// The tries, or why it did not run.
+    story: String,
     class: &'static str,
     host: String,
     seconds: String,
@@ -285,7 +280,7 @@ struct JobBody {
     links: Vec<(String, String)>,
     legs: Vec<LegVm>,
     tasks: Vec<TaskVm>,
-    /// Failed and flaky commands, always shown.
+    /// Failed, flaky and skipped commands, always shown.
     notable: Vec<CommandVm>,
     /// Everything else, folded.
     rest: Vec<CommandVm>,
@@ -362,11 +357,13 @@ fn command_vm(c: &LedgerRow) -> CommandVm {
     CommandVm {
         name: c.command.clone(),
         leg: c.leg.clone(),
-        verdict: c.verdict.clone(),
+        verdict: c.verdict.replace('-', " "),
+        story: c.story(),
         class: match c.verdict.as_str() {
             "ok" => "ok",
-            "flaky-ok" => "warn",
-            "failed" | "unrunnable" => "bad",
+            // Not tested, and never shown like a pass.
+            "flaky-ok" | "skipped" => "warn",
+            "failed" | "unrunnable" | "unexpected-skip" => "bad",
             _ => "",
         },
         host: last
@@ -520,11 +517,15 @@ mod tests {
             ok: 100,
             flaky_ok: 1,
             failed: 1,
-            pending: 127,
+            pending: 120,
+            not_applicable: 7,
+            ..Default::default()
         };
         let html = list(job("running", None), Some(l));
         assert!(html.contains("pill info\">running<"));
-        assert!(html.contains("101 of 229 passed · 1 failed · 1 flaky"));
+        assert!(html.contains(
+            "229 planned: 101 passed (1 only on a re-run), 1 failed, 7 not applicable, 120 pending"
+        ));
         assert!(html.contains("vfs · aarch64"));
         assert!(html.contains("href=\"/jobs/j-000007\""));
         assert!(!html.contains("<tester>"), "names are escaped");
@@ -592,6 +593,8 @@ mod tests {
             rc: Some(1),
             seconds: 12.34,
             log: String::new(),
+            prior_failures: 0,
+            detail: None,
         };
         let row = |c: &str, v: &str, a| LedgerRow {
             leg: "aarch64".into(),
@@ -600,6 +603,7 @@ mod tests {
             suite: "vfs".into(),
             verdict: v.into(),
             attempts: a,
+            reason: Some("x86_64 only".into()),
         };
         let html = job_page(&JobPageInput {
             detail: JobDetail {
@@ -617,6 +621,21 @@ mod tests {
             },
             commands: vec![
                 row("good", "ok", vec![attempt(CommandStatus::Ok)]),
+                row("other arch", "not-applicable", vec![]),
+                row(
+                    "third time",
+                    "flaky-ok",
+                    vec![
+                        attempt(CommandStatus::Fail),
+                        attempt(CommandStatus::Fail),
+                        attempt(CommandStatus::Ok),
+                    ],
+                ),
+                row(
+                    "no gpu",
+                    "unexpected-skip",
+                    vec![attempt(CommandStatus::Skip)],
+                ),
                 row(
                     "/bin/sh -c '<bad>'",
                     "failed",
@@ -636,6 +655,17 @@ mod tests {
             html.find(">good<").unwrap(),
         );
         assert!(bad < fold && fold < good);
+        let (na, skip) = (
+            html.find(">other arch<").unwrap(),
+            html.find(">no gpu<").unwrap(),
+        );
+        assert!(skip < fold && fold < na, "a skip is never folded away");
+        assert!(html.contains("passed on try 3 of 3") && html.contains("x86_64 only"));
+        assert!(html.contains(r#"pill bad">unexpected skip<"#));
+        assert!(
+            html.contains(r#"pill ">not applicable<"#),
+            "not shown as a pass"
+        );
         assert!(html.contains("/jobs/j-000007/logs/j-000007.t2"));
         assert!(html.contains("href=\"/jobs/j-000003\""));
     }

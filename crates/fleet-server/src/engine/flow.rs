@@ -18,10 +18,18 @@ use fleet_sched::estimate::task_history_name;
 use fleet_sched::ledger::{CommandVerdict, LedgerOutcome, ShardReport};
 use fleet_sched::{
     flaky_rerun_host, infra_retry, median, plan_shards, plan_shards_for_classes, Attempt,
-    Estimator, FlakyHost, HostClass, RetryDecision, ShardClass, SpeedClass,
+    Estimator, FlakyHost, HostClass, RetryDecision, SettledSkip, ShardClass, SpeedClass,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A machine that tests an architecture, for [`Core::settle_skip`].
+struct Tester {
+    id: MachineId,
+    class: HostClass,
+    has_cargo: bool,
+    online: bool,
+}
 
 /// An overflow "build" shorter than this found the key in the host's cache.
 const OVERFLOW_MIN_BUILD_S: f64 = 60.0;
@@ -85,6 +93,31 @@ pub fn key_input_diff(plan: &[KeyInput], build: &[KeyInput]) -> Vec<String> {
         .collect()
 }
 
+/// A pass that nothing shows to be one is not believed: a worker that does
+/// not read the logs of host commands reports a script that skipped itself
+/// as ok after 0.0 s. It is recorded as a skip, which another machine may
+/// still turn into a result.
+fn distrust(r: &mut CommandResult) {
+    if r.unproven() {
+        r.status = CommandStatus::Skip;
+        r.detail = Some("reported ok after 0.0 s, nothing shows that it ran".to_string());
+    }
+}
+
+/// Failures and tries of one command over the finished runs of a leg.
+fn tries_of<'a>(results: impl Iterator<Item = &'a CommandResult>, name: &str) -> (u32, u32) {
+    let (mut failures, mut oks) = (0, 0);
+    for c in results.filter(|c| c.name == name) {
+        failures += c.prior_failures;
+        match c.status {
+            CommandStatus::Fail | CommandStatus::Timeout => failures += 1,
+            CommandStatus::Ok => oks += 1,
+            CommandStatus::Skip | CommandStatus::NotRun => {}
+        }
+    }
+    (failures, failures + oks)
+}
+
 impl Core {
     /// One seq-carrying worker message. Everything it changes is stored
     /// before this returns; the caller acks afterwards. A resend of the same
@@ -136,7 +169,8 @@ impl Core {
                     .await?;
                 }
             }
-            WorkerMsg::Command { result, .. } => {
+            WorkerMsg::Command { mut result, .. } => {
+                distrust(&mut result);
                 let Some(t) = eng.task(&result.task) else {
                     return Ok(());
                 };
@@ -146,7 +180,8 @@ impl Core {
                 self.store_command(t, &result).await?;
                 self.bump();
             }
-            WorkerMsg::TaskDone { result, .. } => {
+            WorkerMsg::TaskDone { mut result, .. } => {
+                result.commands.iter_mut().for_each(distrust);
                 let ours = eng
                     .task(&result.task)
                     .is_some_and(|t| t.is_active() && t.machine.as_ref() == Some(machine));
@@ -725,9 +760,15 @@ impl Core {
         leg.planned = planned.clone();
         leg.state = LegState::Testing;
         leg.note = note;
+        // Commands of the other architecture stay in the plan and the
+        // ledger, and go to no machine.
+        let total = planned.len();
+        planned.retain(|p| p.not_applicable.is_none());
+        let not_applicable = total - planned.len();
         leg.summary = LedgerSummary {
-            planned: planned.len() as u32,
+            planned: total as u32,
             pending: planned.len() as u32,
+            not_applicable: not_applicable as u32,
             ..Default::default()
         };
         self.save_l(eng, &job_id, &leg_name).await?;
@@ -737,9 +778,13 @@ impl Core {
             Some(&job_id),
             Some(t.id()),
             "scheduler",
-            json!({"leg": leg_name, "key": key, "commands": planned.len()}),
+            json!({"leg": leg_name, "key": key, "commands": planned.len(),
+                   "not_applicable": not_applicable}),
         )
         .await?;
+        if planned.is_empty() {
+            return self.eval_leg(eng, &job_id, &leg_name, now).await;
+        }
         self.make_shards(eng, &job_id, &leg_name, planned, vec![], None, false, now)
             .await
     }
@@ -1339,7 +1384,34 @@ impl Core {
             .filter(|t| t.is_open())
             .flat_map(|t| t.spec.commands.iter().map(|c| c.name.as_str()))
             .collect();
-        let v = match fleet_sched::ledger::verdict(&leg.planned, &reports, &self.cfg.admission) {
+        // Skips are settled here, because only the server knows which
+        // machines are left to ask.
+        let mut settled = leg.skipped.clone();
+        let mut v =
+            fleet_sched::verdict_with_skips(&leg.planned, &reports, &self.cfg.admission, &settled);
+        if let Ok(first) = &v {
+            let testers = self.testers(arch, job.job.spec.machine.as_ref()).await;
+            let known = settled.len();
+            for (name, skips) in &first.skip_reports {
+                let Some(cmd) = leg.planned.iter().find(|c| &c.name == name) else {
+                    continue;
+                };
+                if !in_flight.contains(name.as_str()) {
+                    if let Some(s) = self.settle_skip(eng, arch, cmd, skips, &testers) {
+                        settled.insert(name.clone(), s);
+                    }
+                }
+            }
+            if settled.len() > known {
+                v = fleet_sched::verdict_with_skips(
+                    &leg.planned,
+                    &reports,
+                    &self.cfg.admission,
+                    &settled,
+                );
+            }
+        }
+        let v = match v {
             Ok(v) => v,
             Err(e) => {
                 return self
@@ -1363,15 +1435,31 @@ impl Core {
                 CommandVerdict::Ok => summary.ok += 1,
                 CommandVerdict::FlakyOk { .. } => summary.flaky_ok += 1,
                 CommandVerdict::Failed { .. } => summary.failed += 1,
+                CommandVerdict::NotApplicable { .. } => summary.not_applicable += 1,
+                CommandVerdict::Skipped { accepted, .. } => {
+                    summary.skipped += 1;
+                    summary.unexpected_skips += u32::from(!accepted);
+                }
                 _ => summary.pending += 1,
             }
         }
         let by_name: BTreeMap<&str, &PlannedCommand> =
             leg.planned.iter().map(|c| (c.name.as_str(), c)).collect();
+        // A command that skipped itself goes where it was not tried yet, so
+        // it is cut into shards apart from the others.
+        let mut skip_replans: BTreeMap<Vec<MachineId>, Vec<PlannedCommand>> = BTreeMap::new();
+        for (n, skips) in &v.skip_reports {
+            if let (false, Some(c)) = (in_flight.contains(n.as_str()), by_name.get(n.as_str())) {
+                let mut tried: Vec<MachineId> = skips.iter().map(|(m, _)| m.clone()).collect();
+                tried.sort();
+                tried.dedup();
+                skip_replans.entry(tried).or_default().push((*c).clone());
+            }
+        }
         let replan: Vec<PlannedCommand> = v
             .replan
             .iter()
-            .filter(|n| !in_flight.contains(n.as_str()))
+            .filter(|n| !in_flight.contains(n.as_str()) && !v.skip_reports.contains_key(*n))
             .filter_map(|n| by_name.get(n.as_str()).map(|c| (*c).clone()))
             .collect();
         // Hosts that were given these commands and gave no final status.
@@ -1396,13 +1484,25 @@ impl Core {
                     .push((*c).clone());
             }
         }
-        let idle = in_flight.is_empty() && replan.is_empty() && reruns.is_empty();
+        let idle = in_flight.is_empty()
+            && replan.is_empty()
+            && skip_replans.is_empty()
+            && reruns.is_empty();
         let outcome = v.outcome;
         let mut failed = v.failed.clone();
         failed.extend(extra_failed.iter().cloned());
         summary.failed += extra_failed.len() as u32;
         let flaky_ok = v.flaky_ok.clone();
         let unrunnable = v.unrunnable.clone();
+        let skip_list = |accepted: bool| -> String {
+            settled
+                .iter()
+                .filter(|(n, s)| s.accepted == accepted && v.skipped.contains(n))
+                .map(|(n, s)| format!("{n} ({})", s.reason))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let (accepted, unexpected) = (skip_list(true), skip_list(false));
         let defects = v.incomplete_shards.clone();
 
         let leg = eng
@@ -1413,9 +1513,11 @@ impl Core {
         leg.summary = summary;
         leg.failed = failed;
         leg.flaky_ok = flaky_ok;
+        leg.skipped = settled;
         self.save_l(eng, job_id, leg_name).await?;
 
-        if !replan.is_empty() {
+        let replans = std::iter::once((avoid, replan)).chain(skip_replans);
+        for (avoid, replan) in replans.filter(|(_, r)| !r.is_empty()) {
             self.emit_full(
                 "job.replan",
                 None,
@@ -1469,7 +1571,7 @@ impl Core {
             ),
             LedgerOutcome::Pass => (Verdict::Pass, None),
             LedgerOutcome::Fail => (Verdict::Fail, None),
-            LedgerOutcome::InfraError => (
+            LedgerOutcome::InfraError if !unrunnable.is_empty() => (
                 Verdict::InfraError,
                 Some(format!(
                     "no final status after {} tries: {}",
@@ -1477,13 +1579,97 @@ impl Core {
                     unrunnable.join(", ")
                 )),
             ),
+            LedgerOutcome::InfraError if !unexpected.is_empty() => (Verdict::InfraError, None),
+            LedgerOutcome::InfraError => (
+                Verdict::InfraError,
+                Some("nothing was tested: no command of the leg ran".to_string()),
+            ),
             LedgerOutcome::Incomplete => (
                 Verdict::InfraError,
                 Some("the ledger is incomplete and nothing is left to run".to_string()),
             ),
         };
+        let mut notes: Vec<String> = note.into_iter().collect();
+        if !unexpected.is_empty() {
+            notes.push(format!("skipped everywhere, unexpected: {unexpected}"));
+        }
+        if !accepted.is_empty() {
+            notes.push(format!("skipped: {accepted}"));
+        }
+        let note = (!notes.is_empty()).then(|| notes.join("; "));
         self.finish_leg(eng, job_id, leg_name, verdict, note, now)
             .await
+    }
+
+    /// The configured testers of `arch` with whether they can take work now.
+    async fn testers(&self, arch: Arch, only: Option<&MachineId>) -> Vec<Tester> {
+        self.machine_states()
+            .await
+            .into_iter()
+            .filter(|(v, _)| v.tags.contains(&tester_tag(arch)) && only.is_none_or(|m| m == &v.id))
+            .filter_map(|(v, connected)| {
+                Some(Tester {
+                    class: self.cfg.machine(&v.id)?.host_class(),
+                    has_cargo: v.info.as_ref().is_some_and(|i| i.has_cargo),
+                    online: connected && v.state == MachineState::Online,
+                    id: v.id,
+                })
+            })
+            .collect()
+    }
+
+    /// The final word on a command that skipped itself, or `None` while a
+    /// machine is left that could run it (design 8.4).
+    ///
+    /// It is final when every online machine that may run the command was
+    /// tried; when one was tried twice, because the others took no work;
+    /// or at the first skip when the config says that the skip depends on
+    /// the architecture alone. Machines that were not online are named in
+    /// the reason. Whether the skip is accepted is for the config to say
+    /// ([`AcceptedSkip`](crate::config::AcceptedSkip)).
+    fn settle_skip(
+        &self,
+        eng: &Engine,
+        arch: Arch,
+        cmd: &PlannedCommand,
+        skips: &[(MachineId, String)],
+        testers: &[Tester],
+    ) -> Option<SettledSkip> {
+        let config = self.cfg.tasks.accepted_skip(&cmd.name, arch);
+        let tried: BTreeSet<&MachineId> = skips.iter().map(|(m, _)| m).collect();
+        let left: Vec<&Tester> = testers
+            .iter()
+            .filter(|t| {
+                !tried.contains(&t.id)
+                    && (t.has_cargo || !cmd.needs_cargo || !t.online)
+                    && eng
+                        .skips
+                        .skip_reason(&cmd.name, &t.class, Some(&t.id))
+                        .is_none()
+            })
+            .collect();
+        let whole_arch = config.is_some_and(|c| c.whole_arch);
+        if !whole_arch && tried.len() == skips.len() && left.iter().any(|t| t.online) {
+            return None;
+        }
+        let mut reasons: Vec<&str> = skips.iter().map(|(_, r)| r.as_str()).collect();
+        reasons.dedup();
+        let mut reason = match reasons[..] {
+            [one] => one.to_string(),
+            _ => skips
+                .iter()
+                .map(|(m, r)| format!("{m}: {r}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        };
+        if !whole_arch && !left.is_empty() {
+            let names: Vec<&str> = left.iter().map(|t| t.id.as_str()).collect();
+            reason += &format!("; not tried on {}", names.join(", "));
+        }
+        Some(SettledSkip {
+            reason,
+            accepted: config.is_some(),
+        })
     }
 
     /// The last lines of a task's log as a note suffix ("" without a log).
@@ -1598,6 +1784,7 @@ impl Core {
         }
         let build_task = leg.build_task.clone();
         let note = leg.note.clone();
+        let summary = leg.summary.text();
         let stop: Vec<TaskId> = job
             .tasks
             .values()
@@ -1619,7 +1806,7 @@ impl Core {
             Some(job_id),
             None,
             "scheduler",
-            json!({"leg": leg_name, "verdict": verdict, "note": note}),
+            json!({"leg": leg_name, "verdict": verdict, "note": note, "summary": summary}),
         )
         .await?;
         let all_done = eng
@@ -1711,24 +1898,33 @@ impl Core {
         }
         rec.job.note = (!notes.is_empty()).then(|| notes.join("; "));
         let rec = rec.clone();
+        let mut summary = LedgerSummary::default();
+        rec.legs.values().for_each(|l| summary.add(&l.summary));
         self.db.save_job(&rec.job, &rec.meta).await?;
 
         if matches!(verdict, Verdict::Pass | Verdict::Fail) {
             for leg in rec.legs.values() {
                 for cmd in &leg.flaky_ok {
-                    let host = rec
-                        .tasks
-                        .values()
-                        .filter(|t| t.meta.leg == leg.leg)
-                        .filter_map(|t| t.result.as_ref())
-                        .flat_map(|r| r.commands.iter())
+                    let runs = || {
+                        rec.tasks
+                            .values()
+                            .filter(|t| t.meta.leg == leg.leg)
+                            .filter_map(|t| t.result.as_ref())
+                            .flat_map(|r| r.commands.iter())
+                    };
+                    let host = runs()
                         .find(|c| {
                             &c.name == cmd
-                                && matches!(c.status, CommandStatus::Fail | CommandStatus::Timeout)
+                                && (c.prior_failures > 0
+                                    || matches!(
+                                        c.status,
+                                        CommandStatus::Fail | CommandStatus::Timeout
+                                    ))
                         })
                         .map(|c| c.ran_host.clone());
+                    let (failures, tries) = tries_of(runs(), cmd);
                     self.db
-                        .add_flake(now, id, cmd, leg.arch, host.as_ref())
+                        .add_flake(now, id, cmd, leg.arch, host.as_ref(), (failures, tries))
                         .await?;
                     self.emit_full(
                         "job.flaky-ok",
@@ -1736,7 +1932,7 @@ impl Core {
                         Some(id),
                         None,
                         "scheduler",
-                        json!({"leg": leg.leg, "command": cmd}),
+                        json!({"leg": leg.leg, "command": cmd, "failures": failures, "tries": tries}),
                     )
                     .await?;
                 }
@@ -1787,7 +1983,7 @@ impl Core {
             Some(id),
             None,
             actor,
-            json!({"verdict": verdict, "note": rec.job.note, "kind": rec.job.spec.kind,
+            json!({"verdict": verdict, "note": rec.job.note, "summary": summary.text(), "kind": rec.job.spec.kind,
                    "seconds": now - rec.job.created}),
         )
         .await?;

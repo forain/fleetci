@@ -17,8 +17,8 @@ use crate::git::{Git, Ident};
 use crate::hub::Core;
 use anyhow::{anyhow, Context, Result};
 use fleet_proto::{
-    Arch, EntryState, Exclusive, GateCheck, JobId, JobKind, JobSpec, PushCheckReport, PushDone,
-    QueueAddRequest, QueueStatus, Sha, Verdict,
+    Arch, EntryState, Exclusive, GateCheck, JobId, JobKind, JobSpec, LedgerSummary,
+    PushCheckReport, PushDone, QueueAddRequest, QueueStatus, Sha, Verdict,
 };
 use fleet_queue::{
     glob_match, Action, Event, LaneMerge, LaneRef, MergeOutcome, NewEntry, Queue, QueueError,
@@ -725,7 +725,10 @@ impl Core {
                         })
                     })
                     .collect();
+                let mut summary = LedgerSummary::default();
+                rec.legs.values().for_each(|l| summary.add(&l.summary));
                 let ev = Event::JobFinished {
+                    summary: (summary.planned > 0).then(|| summary.text()),
                     stage: StageId(stage),
                     verdict,
                     arches,

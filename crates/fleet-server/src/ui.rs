@@ -150,14 +150,19 @@ async fn jobs_input(core: &Core, q: &JobsQuery) -> Result<JobsInput, ApiFail> {
         .map_err(|e| ApiFail::internal(format!("{e:#}")))?;
     let mut jobs = Vec::with_capacity(found.len());
     for (job, _) in found {
-        // Only open jobs have progress worth the extra load.
+        // Only open jobs have times worth the extra load. The counts are
+        // shown for ended ones too: a pass says what was not run.
         let detail = match job.state {
             JobState::Running | JobState::Queued => core.job_detail(&job.id).await.ok(),
             _ => None,
         };
+        let ledger = match &detail {
+            Some(d) => Some(d.ledger),
+            None => core.db().ledger_summary(&job.id).await.ok(),
+        };
         jobs.push(JobInput {
             job,
-            ledger: detail.as_ref().map(|d| d.ledger),
+            ledger,
             remaining_s: detail.as_ref().and_then(|d| d.remaining_s),
             late: detail.is_some_and(|d| d.late),
         });

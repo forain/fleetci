@@ -377,6 +377,7 @@ mod tests {
             boot_group: group.to_string(),
             self_boots: false,
             needs_cargo: false,
+            not_applicable: None,
         }
     }
     fn host_test(name: &str) -> PlannedCommand {

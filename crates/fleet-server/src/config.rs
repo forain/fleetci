@@ -176,6 +176,35 @@ pub struct TaskDefaults {
     pub build_disk_mb: u64,
     /// Room a host needs to receive one image set.
     pub fetch_disk_mb: u64,
+    /// Commands that may skip themselves on an architecture without the leg
+    /// losing its PASS. They are still counted and shown as skipped. Any
+    /// other command that skips itself on every machine that could run it
+    /// ends its leg as an infra error.
+    pub accepted_skips: Vec<AcceptedSkip>,
+}
+
+/// One entry of [`TaskDefaults::accepted_skips`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedSkip {
+    /// The exact command name.
+    pub command: String,
+    pub arch: Arch,
+    /// Why nothing is lost. Required.
+    pub reason: String,
+    /// The skip depends on the architecture alone: no other machine is
+    /// asked. Without it every machine that could run the command is tried
+    /// before the skip counts.
+    #[serde(default)]
+    pub whole_arch: bool,
+}
+
+impl TaskDefaults {
+    pub fn accepted_skip(&self, command: &str, arch: Arch) -> Option<&AcceptedSkip> {
+        self.accepted_skips
+            .iter()
+            .find(|s| s.arch == arch && s.command == command)
+    }
 }
 
 impl Default for TaskDefaults {
@@ -194,6 +223,7 @@ impl Default for TaskDefaults {
             build_mem_mb: 4096,
             build_disk_mb: 20 * 1024,
             fetch_disk_mb: 7 * 1024,
+            accepted_skips: Vec::new(),
         }
     }
 }
@@ -489,6 +519,14 @@ impl ServerConfig {
                 ),
             }
         }
+        for s in &self.tasks.accepted_skips {
+            if s.command.trim().is_empty() || s.reason.trim().is_empty() {
+                bail!(
+                    "[[tasks.accepted_skips]] {:?}: a command and a reason are required",
+                    s.command
+                );
+            }
+        }
         for p in &self.hygiene.attribution_patterns {
             regex::Regex::new(p).with_context(|| format!("hygiene.attribution_patterns {p:?}"))?;
         }
@@ -564,6 +602,25 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../../deploy/server.example.toml");
+
+    #[test]
+    fn accepted_skips_need_a_command_and_a_reason() {
+        let c = ServerConfig::from_toml(EXAMPLE).unwrap();
+        let name = "host:example-x86-only-test.py";
+        let s = c.tasks.accepted_skip(name, Arch::Aarch64).unwrap();
+        assert!(s.whole_arch);
+        assert!(c.tasks.accepted_skip(name, Arch::X86_64).is_none());
+        for (from, to) in [
+            ("reason     = \"example entry: boots", "why = \"boots"),
+            (
+                "reason     = \"example entry: boots an x86_64 guest of its own\"",
+                "reason = \" \"",
+            ),
+        ] {
+            assert!(EXAMPLE.contains(from));
+            assert!(ServerConfig::from_toml(&EXAMPLE.replace(from, to)).is_err());
+        }
+    }
 
     #[test]
     fn the_overflow_role_and_build_seeds_parse() {

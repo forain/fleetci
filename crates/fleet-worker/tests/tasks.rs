@@ -97,6 +97,22 @@ while IFS= read -r c; do
   fi
   # a test may scribble on its tree; the cached artifact must not see it
   [ "$c" = host:own.sh ] && echo "variant" >> $init
+  # like the real one: the line first, the script's whole output to a log right after it
+  case "$c" in host:*)
+    logs=$FFSESSION_OUT/tests-$tag/logs; mkdir -p "$logs"
+    log="$logs/$(printf %s "${c#host:}" | tr -c 'A-Za-z0-9_.-' '_').log"
+    says=$(eval "printf '%s' \"\$FAKE_SAYS_$(printf %s "${c#host:}" | tr -c 'A-Za-z0-9' '_')\"")
+    if [ -n "$says" ]; then
+      echo "=== $c: RC=0 [ok, ${FAKE_SECS:-0.1}s] fails=0"; sleep 0.2
+      [ "$says" = nolog ] || printf '%s\n' "$says" > "$log"
+      continue
+    fi;;
+  esac
+  case "$c" in host:*) echo "${c#host:}: PASS" > "$log";; esac
+  if [ "$FAKE_FAIL" = "$c" ] && [ "${RUNTESTS_RETRY_FAILED:-1}" != 0 ]; then
+    # its own retry, on by default, passes: only `flake=` tells
+    echo "--- retry $c: attempt 1/2 failed (rc=1 ok fails=['boom']), retrying"; echo "=== $c: RC=0 [ok, 0.2s] fails=0 flake=1/2"; continue
+  fi
   if [ "$FAKE_FAIL" = "$c" ]; then echo "=== $c: RC=1 [ok, 0.2s] fails=1 boom"; echo "    | FAIL boom"; bad=1
   else echo "=== $c: RC=0 [ok, 0.1s] fails=0"; fi
 done < $cmds
@@ -1104,6 +1120,127 @@ async fn a_shard_reports_one_row_per_command_and_both_final_lines() {
     assert!(h.run(s).await.infra().1.contains("no artifact"));
 }
 
+/// The harness calls every host script that exits with 0 ok. What the
+/// script's own log says decides (design 8.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_script_that_skipped_itself_is_a_skip_not_a_pass() {
+    let mut h = Host::desk().await;
+    let planned = h.plan().await.result.planned;
+    let key = h.build().await;
+    // (what host:own.sh and host:shared.sh print, seconds, their statuses)
+    use CommandStatus::*;
+    let cases = [
+        (
+            "own: SKIP (no GPU here)",
+            "shared: SKIP one check\nshared: PASS",
+            "0.1",
+            [Skip, Ok],
+        ),
+        // Printed nothing, took no time, left no log: nothing ran.
+        ("nolog", "own: PASS", "0.0", [NotRun, Ok]),
+        // No log, but it took its time: believed.
+        ("nolog", "RESULT: SKIP (x86_64 only)", "4.2", [Ok, Skip]),
+    ];
+    for (own, shared, secs, want) in cases {
+        let mut s = h.shard(&key, &planned);
+        s.env.insert("FAKE_SAYS_own_sh".into(), own.into());
+        s.env.insert("FAKE_SAYS_shared_sh".into(), shared.into());
+        s.env.insert("FAKE_SECS".into(), secs.into());
+        let d = h.run(s).await;
+        d.completed();
+        let got = ["host:own.sh", "host:shared.sh"].map(|n| d.status(n).unwrap());
+        assert_eq!(got, want, "{}", d.log);
+        assert_eq!(d.rows.len(), 4, "one row each: {}", d.log);
+        assert!(d.result.final_lines_seen, "{}", d.log);
+        assert!(
+            d.rows.iter().all(|r| !r.unproven()),
+            "a pass in no time says why it is believed: {:?}",
+            d.rows
+        );
+        let why = |n: &str| d.rows.iter().find(|r| r.name == n).unwrap().detail.clone();
+        if want[0] == Skip {
+            assert_eq!(why("host:own.sh").as_deref(), Some("no GPU here"));
+        }
+        if want[1] == Skip {
+            assert_eq!(why("host:shared.sh").as_deref(), Some("x86_64 only"));
+        }
+    }
+}
+
+/// The fake harness retries a failed command by itself, as the real one
+/// does, unless told not to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_harness_does_not_retry_by_itself() {
+    let mut h = Host::desk().await;
+    let planned = h.plan().await.result.planned;
+    let key = h.build().await;
+    let mut s = h.shard(&key, &planned);
+    s.env.insert("FAKE_FAIL".into(), "host:shared.sh".into());
+    // Not even when the task or the host asks for it.
+    s.env.insert("RUNTESTS_RETRY_FAILED".into(), "1".into());
+    let d = h.run(s).await;
+    assert_eq!(
+        d.status("host:shared.sh"),
+        Some(CommandStatus::Fail),
+        "{}",
+        d.log
+    );
+    assert!(!d.log.contains("--- retry"), "{}", d.log);
+}
+
+const HARNESS_PY: &str = r#"
+import sys
+HOST_ARCH_ONLY = {"own.sh": "aarch64", "shared.sh": "x86_64"}
+print("noise of a module that prints when it is loaded")
+def main():
+    print("/bin/vfstest\nhost:own.sh --deep\nhost:own.sh\nhost:shared.sh")
+if __name__ == "__main__":
+    main()
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_plan_marks_commands_of_the_other_architecture() {
+    let mut h = Host::desk().await;
+    // A harness that cannot be asked: said so, and nothing is guessed.
+    let d = h.plan().await;
+    assert!(d.log.contains("did not say which scripts"), "{}", d.log);
+    assert!(d.result.planned.iter().all(|c| c.not_applicable.is_none()));
+
+    let mut h = Host::new("desk", false, None, |c, _| {
+        c.harness = "harness/runtests.py".into();
+        c.harness_interpreter = "python3".into();
+    })
+    .await;
+    let m = h.mirror();
+    write(&m.join("harness/runtests.py"), HARNESS_PY, false);
+    h.sha = commit(&m, "a harness in python");
+    let d = h.plan().await;
+    d.completed();
+    let marks: Vec<(&str, Option<&str>)> = d
+        .result
+        .planned
+        .iter()
+        .map(|c| (c.name.as_str(), c.not_applicable.as_deref()))
+        .filter(|(n, _)| !n.starts_with("noise"))
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            ("/bin/vfstest", None),
+            ("host:own.sh --deep", Some("aarch64 only")),
+            ("host:own.sh", Some("aarch64 only")),
+            ("host:shared.sh", None),
+        ],
+        "{}",
+        d.log
+    );
+    assert!(
+        d.log.contains("2 of them not applicable to x86_64"),
+        "{}",
+        d.log
+    );
+}
+
 const INIT: &str = "userland/target/x86_64-unknown-none/release/init";
 
 /// The real kernel-module tests copy the tree and rebuild it with
@@ -1421,6 +1558,7 @@ async fn harness_faults_never_read_as_a_pass() {
         boot_group: "regress".into(),
         self_boots: false,
         needs_cargo: false,
+        not_applicable: None,
     });
     let s = h.shard(&key, &cmds);
     let d = h.run(s).await;

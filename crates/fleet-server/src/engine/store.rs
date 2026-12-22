@@ -6,8 +6,8 @@ use crate::db::Db;
 use anyhow::{Context, Result};
 use fleet_proto::{
     Accel, Arch, ArtifactKind, ArtifactRecord, ArtifactView, BuildKey, CommandResult,
-    CommandStatus, Exclusive, FlakeView, HostArtifact, Job, JobId, JobState, KeyInput, MachineId,
-    TaskId, TaskSpec, TaskState, Ts, Verdict,
+    CommandStatus, Exclusive, FlakeView, HostArtifact, Job, JobId, JobState, KeyInput,
+    LedgerSummary, MachineId, TaskId, TaskSpec, TaskState, Ts, Verdict,
 };
 use sqlx::Row;
 use std::collections::BTreeMap;
@@ -279,6 +279,21 @@ impl Db {
         })
     }
 
+    /// The ledger counts of a job, over its legs as last stored.
+    pub async fn ledger_summary(&self, job: &JobId) -> Result<LedgerSummary> {
+        let rows: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT json_extract(data, '$.summary') FROM job_legs WHERE job_id = ?1",
+        )
+        .bind(job.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut sum = LedgerSummary::default();
+        for r in rows.into_iter().flatten() {
+            sum.add(&serde_json::from_str(&r).unwrap_or_default());
+        }
+        Ok(sum)
+    }
+
     /// One job with its legs and tasks, in any state.
     pub async fn load_job(&self, id: &JobId) -> Result<Option<JobRec>> {
         let row = sqlx::query(&format!("SELECT {JOB_COLS} FROM jobs WHERE id = ?1"))
@@ -357,8 +372,9 @@ impl Db {
     ) -> Result<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO commands
-                 (task_id, idx, attempt, name, suite, planned_host, ran_host, accel, rc, status, seconds)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 (task_id, idx, attempt, name, suite, planned_host, ran_host, accel, rc, status, seconds,
+                  prior_failures, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )
         .bind(r.task.as_str())
         .bind(idx as i64)
@@ -371,6 +387,8 @@ impl Db {
         .bind(r.rc)
         .bind(wire_name(&r.status))
         .bind(r.seconds)
+        .bind(r.prior_failures as i64)
+        .bind(r.detail.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -379,7 +397,8 @@ impl Db {
     /// Every ledger row of a job, in task and command order.
     pub async fn commands_of_job(&self, job: &JobId) -> Result<Vec<CommandRow>> {
         let rows = sqlx::query(
-            "SELECT c.task_id, c.name, c.suite, c.ran_host, c.accel, c.rc, c.status, c.seconds, c.attempt
+            "SELECT c.task_id, c.name, c.suite, c.ran_host, c.accel, c.rc, c.status, c.seconds, c.attempt,
+                    c.prior_failures, c.detail
              FROM commands c JOIN tasks t ON t.id = c.task_id
              WHERE t.job_id = ?1 ORDER BY t.created, c.task_id, c.idx, c.attempt",
         )
@@ -404,6 +423,8 @@ impl Db {
                         .as_deref()
                         .and_then(from_wire::<Accel>),
                     attempt: r.get::<i64, _>(8) as u32,
+                    prior_failures: r.get::<i64, _>(9) as u32,
+                    detail: r.get(10),
                 },
             })
             .collect())
@@ -469,15 +490,19 @@ impl Db {
         command: &str,
         arch: Arch,
         machine: Option<&MachineId>,
+        (failures, tries): (u32, u32),
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO flakes (ts, job_id, command, arch, machine) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO flakes (ts, job_id, command, arch, machine, failures, tries)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(ts)
         .bind(job.as_str())
         .bind(command)
         .bind(arch.as_str())
         .bind(machine.map(|m| m.as_str()))
+        .bind(failures as i64)
+        .bind(tries as i64)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -486,9 +511,11 @@ impl Db {
     /// The flake ledger per command and arch. `chronic_at` flaky-ok results
     /// since `week_ago` make a command chronic (design 8.6).
     pub async fn flakes(&self, week_ago: Ts, chronic_at: u32) -> Result<Vec<FlakeView>> {
-        let rows = sqlx::query("SELECT ts, job_id, command, arch, machine FROM flakes ORDER BY id")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT ts, job_id, command, arch, machine, failures, tries FROM flakes ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut map: BTreeMap<(String, String), FlakeView> = BTreeMap::new();
         for r in &rows {
             let ts: Ts = r.get(0);
@@ -508,7 +535,11 @@ impl Db {
                     chronic: false,
                     hosts: Vec::new(),
                     last_job: None,
+                    last_tries: 0,
+                    last_failures: 0,
                 });
+            e.last_failures = r.get::<i64, _>(5) as u32;
+            e.last_tries = r.get::<i64, _>(6) as u32;
             e.total += 1;
             if ts >= week_ago {
                 e.count_7d += 1;

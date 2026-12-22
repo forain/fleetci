@@ -553,6 +553,8 @@ mod tests {
             ran_host: m("pi1"),
             accel: Some(Accel::Kvm),
             attempt: 1,
+            prior_failures: 0,
+            detail: None,
         };
         h.record_result(&r, &hc("pi"));
         r.status = CommandStatus::Fail;

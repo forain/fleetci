@@ -1,0 +1,330 @@
+//! A result never claims more than happened (design 8.4, 8.6): commands of
+//! the other architecture, commands that skip themselves, passes nothing
+//! shows to be one, failures the harness retried away, and commands that
+//! run alone on their machine.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::fleet::*;
+use common::*;
+use fleet_proto::*;
+use fleet_server::config::{AcceptedSkip, ServerConfig};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+const X: &str = "host:x.py";
+
+fn accepted(command: &str, whole_arch: bool) -> AcceptedSkip {
+    AcceptedSkip {
+        command: command.into(),
+        arch: Arch::Aarch64,
+        reason: "tested on x86_64".into(),
+        whole_arch,
+    }
+}
+
+async fn fleet(dir: &Path, tweak: impl FnOnce(&mut ServerConfig)) -> Fleet {
+    let mut cfg = fleet_config(dir);
+    tweak(&mut cfg);
+    let f = Fleet::start_with(dir, cfg, &["desktop", "mac", "pi1"], T0).await;
+    f.set_plan(&["t1", X]);
+    f
+}
+
+/// Lets `X` skip itself on the machines named.
+fn skip_on(f: &Fleet, machines: &'static [&'static str]) {
+    f.set_hook(move |m, _, r| {
+        if machines.contains(&m) {
+            for c in r.commands.iter_mut().filter(|c| c.name == X) {
+                c.status = CommandStatus::Skip;
+                c.detail = Some("no GPU".into());
+            }
+        }
+        Do::Send
+    });
+}
+
+/// The machines that were given `X`, in order.
+fn asked(f: &Fleet, job: &Job) -> Vec<String> {
+    f.offers_of(&job.id, TaskKind::TestShard)
+        .into_iter()
+        .filter(|(_, s)| s.commands.iter().any(|c| c.name == X))
+        .map(|(m, _)| m)
+        .collect()
+}
+
+fn row<'a>(r: &'a JobResult, name: &str) -> &'a LedgerRow {
+    r.commands.iter().find(|c| c.command == name).unwrap()
+}
+
+#[tokio::test]
+async fn a_command_of_the_other_architecture_is_never_sent_and_never_passed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    f.set_hook(|_, s, r| {
+        if s.requirements.arch == Arch::Aarch64 {
+            for p in r.planned.iter_mut().filter(|p| p.name == X) {
+                p.not_applicable = Some("x86_64 only".into());
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &[]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    for (_, s) in f.offers_of(&job.id, TaskKind::TestShard) {
+        assert!(
+            s.requirements.arch == Arch::X86_64 || s.commands.iter().all(|c| c.name != X),
+            "sent to an aarch64 tester"
+        );
+    }
+    let res = f.result(&job.id).await;
+    assert_eq!(res.ledger.text(), "4 planned: 3 passed, 1 not applicable");
+    assert_eq!((res.ledger.ok, res.ledger.not_applicable), (3, 1));
+    assert_eq!(res.not_applicable.len(), 1);
+    let r = &res.not_applicable[0];
+    assert_eq!((r.command.as_str(), r.arch), (X, Arch::Aarch64));
+    assert_eq!(r.verdict, "not-applicable");
+    assert_eq!(r.reason.as_deref(), Some("x86_64 only"));
+    assert!(r.attempts.is_empty());
+    let events = events_of(&f.core, "job.finished").await;
+    assert_eq!(
+        events[0].detail["summary"],
+        "4 planned: 3 passed, 1 not applicable"
+    );
+    let list = get(&f.core, "/jobs").await.text;
+    assert!(
+        list.contains("4 planned: 3 passed, 1 not applicable"),
+        "the list says it for ended jobs too"
+    );
+    let wait: WaitResult = get(&f.core, &format!("/api/v1/jobs/{}/wait?timeout=1", job.id))
+        .await
+        .parse();
+    assert_eq!(wait.ledger, Some(res.ledger));
+
+    // A leg of nothing else tested nothing: no PASS, and nothing was sent.
+    f.set_plan(&[X]);
+    let job = f.lane_run(SHA_B, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError));
+    assert!(done.note.unwrap().contains("nothing was tested"));
+    assert!(f.offers_of(&job.id, TaskKind::TestShard).is_empty());
+}
+
+#[tokio::test]
+async fn a_skip_is_tried_on_the_other_machines_before_it_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    skip_on(&f, &["mac", "desktop"]);
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let asked = asked(&f, &job);
+    assert_eq!(asked.last().map(String::as_str), Some("pi1"), "{asked:?}");
+    let res = f.result(&job.id).await;
+    assert_eq!(res.ledger.text(), "2 planned: 2 passed");
+    let r = row(&res, X);
+    assert_eq!(r.verdict, "ok");
+    assert_eq!(r.attempts[0].detail.as_deref(), Some("no GPU"));
+}
+
+#[tokio::test]
+async fn a_skip_on_every_machine_passes_only_when_the_config_accepts_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    skip_on(&f, &["mac", "desktop", "pi1"]);
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError), "no silent PASS");
+    let note = done.note.unwrap();
+    assert!(
+        note.contains("unexpected") && note.contains(X) && note.contains("no GPU"),
+        "{note}"
+    );
+    let mut all = asked(&f, &job);
+    all.sort();
+    assert_eq!(all, ["desktop", "mac", "pi1"], "each machine once");
+    let res = f.result(&job.id).await;
+    assert_eq!(
+        res.ledger.text(),
+        "2 planned: 1 passed, 1 skipped (1 unexpected)"
+    );
+    assert_eq!(res.bad.len(), 1);
+    assert_eq!(res.bad[0].verdict, "unexpected-skip");
+    // It can be run again like any other bad command.
+    let r = post(
+        &f.core,
+        &format!("/api/v1/jobs/{}/retry", job.id),
+        r#"{"only_bad": true}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // Accepted for the architecture: a PASS that says what it lacks. No
+    // other machine is asked when the config says that would be no use.
+    for whole_arch in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = fleet(tmp.path(), |c| {
+            c.tasks.accepted_skips.push(accepted(X, whole_arch));
+        })
+        .await;
+        skip_on(&f, &["mac", "desktop", "pi1"]);
+        let job = f.lane_run(SHA_A, &["aarch64"]).await;
+        let done = f.finished(&job.id).await;
+        assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+        assert!(done.note.unwrap().contains("skipped: host:x.py (no GPU)"));
+        assert_eq!(asked(&f, &job).len(), if whole_arch { 1 } else { 3 });
+        let res = f.result(&job.id).await;
+        assert_eq!(res.ledger.text(), "2 planned: 1 passed, 1 skipped");
+        assert!(res.bad.is_empty());
+        assert_eq!(res.skipped[0].verdict, "skipped");
+        // The entry is for aarch64 only.
+        f.set_hook(|_, _, r| {
+            for c in r.commands.iter_mut().filter(|c| c.name == X) {
+                c.status = CommandStatus::Skip;
+            }
+            Do::Send
+        });
+        let job = f.lane_run(SHA_B, &["x86_64"]).await;
+        assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::InfraError));
+    }
+}
+
+#[tokio::test]
+async fn a_machine_that_is_away_is_named_not_waited_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fleet_config(tmp.path());
+    let f = Fleet::start_with(tmp.path(), cfg, &["mac"], T0).await;
+    f.set_plan(&["t1", X]);
+    skip_on(&f, &["mac"]);
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError));
+    let note = done.note.unwrap();
+    assert!(
+        note.contains("not tried on") && note.contains("pi1") && note.contains("desktop"),
+        "{note}"
+    );
+}
+
+/// A worker from before the logs were read reports a script that did
+/// nothing as ok after 0.0 s.
+#[tokio::test]
+async fn a_pass_in_no_time_from_an_old_worker_is_not_believed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    f.set_hook(|_, _, r| {
+        for c in r.commands.iter_mut() {
+            c.seconds = 0.0;
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError), "{:?}", done.note);
+    let res = f.result(&job.id).await;
+    assert_eq!(row(&res, X).verdict, "unexpected-skip");
+    assert_eq!(row(&res, "t1").verdict, "ok", "a guest command has no log");
+    // A worker that read the log says so, and is believed.
+    f.set_hook(|_, _, r| {
+        for c in r.commands.iter_mut() {
+            c.seconds = 0.0;
+            c.detail = Some(RAN_BY_ITS_LOG.into());
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_B, &["x86_64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+}
+
+#[tokio::test]
+async fn every_try_is_counted_and_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    // Fails twice, passes on the third run.
+    let runs = Arc::new(AtomicU32::new(0));
+    let n = runs.clone();
+    f.set_hook(move |_, _, r| {
+        for c in r.commands.iter_mut().filter(|c| c.name == X) {
+            if n.fetch_add(1, Ordering::SeqCst) < 2 {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    let res = f.result(&job.id).await;
+    assert_eq!(res.flaky_ok[0].story(), "passed on try 3 of 3");
+    assert_eq!(
+        res.ledger.text(),
+        "2 planned: 2 passed (1 only on a re-run)"
+    );
+    let flakes: Vec<FlakeView> = get(&f.core, "/api/v1/flakes").await.parse();
+    assert_eq!((flakes[0].last_failures, flakes[0].last_tries), (2, 3));
+
+    // A failure the harness retried away by itself (flake=1/2) is no plain ok.
+    f.set_hook(|_, _, r| {
+        for c in r.commands.iter_mut().filter(|c| c.name == X) {
+            c.prior_failures = 1;
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_B, &["x86_64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    let res = f.result(&job.id).await;
+    assert_eq!((res.ledger.ok, res.ledger.flaky_ok), (1, 1));
+    assert_eq!(res.flaky_ok[0].story(), "passed on try 2 of 2");
+    let flakes: Vec<FlakeView> = get(&f.core, "/api/v1/flakes").await.parse();
+    assert_eq!(
+        (
+            flakes[0].total,
+            flakes[0].last_failures,
+            flakes[0].last_tries
+        ),
+        (2, 1, 2)
+    );
+}
+
+/// A job stored before there were skips: the records lack every new field.
+#[tokio::test]
+async fn jobs_from_before_still_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.finished(&job.id).await;
+    let file = f.core.config().db_path.clone();
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", file.display()))
+        .await
+        .unwrap();
+    for path in [
+        "$.skipped",
+        "$.summary.not_applicable",
+        "$.summary.skipped",
+        "$.summary.unexpected_skips",
+    ] {
+        sqlx::query("UPDATE job_legs SET data = json_remove(data, ?1)")
+            .bind(path)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // As the old server stored a script that did nothing: ok after 0.0 s.
+    sqlx::query("UPDATE commands SET seconds = 0.0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = f.result(&job.id).await;
+    assert_eq!(res.verdict, Some(Verdict::Pass));
+    assert_eq!(res.ledger.text(), "2 planned: 2 passed");
+    assert_eq!(
+        row(&res, X).verdict,
+        "ok",
+        "a closed ledger is not rewritten"
+    );
+    let page = get(&f.core, &format!("/jobs/{}", job.id)).await;
+    assert_eq!(page.status, StatusCode::OK);
+}

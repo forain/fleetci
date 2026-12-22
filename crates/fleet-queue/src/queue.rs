@@ -200,6 +200,9 @@ pub enum Event {
         flaky_ok: bool,
         #[serde(default)]
         culprit_commands: Vec<String>,
+        /// The ledger counts in words, for the queue's own ledger.
+        #[serde(default)]
+        summary: Option<String>,
     },
     /// The server could not perform an [`Action::FastForward`].
     FastForwardRefused {
@@ -292,6 +295,9 @@ struct Stage {
     infra_attempts: u32,
     culprit: Vec<String>,
     flaky_ok: bool,
+    /// The counts of the job that gave the verdict, in words.
+    #[serde(default)]
+    summary: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -603,7 +609,13 @@ impl Queue {
                 arches,
                 flaky_ok,
                 culprit_commands,
-            } => self.on_job_finished(stage, verdict, arches, flaky_ok, culprit_commands, &mut out),
+                summary,
+            } => {
+                if let Some(st) = self.stages.iter_mut().find(|s| s.id == stage) {
+                    st.summary = summary;
+                }
+                self.on_job_finished(stage, verdict, arches, flaky_ok, culprit_commands, &mut out)
+            }
             Event::FastForwardRefused { tip, reason } => self.on_ff_refused(tip, reason, &mut out),
         }
         self.settle(&mut out);
@@ -1004,7 +1016,13 @@ impl Queue {
                 // Later stages were built on this tip: void whatever they say.
                 self.discard_from(idx + 1, "the parent stage failed", out);
             }
-            Verdict::InfraError => self.inconclusive(idx, "infrastructure error".to_string(), out),
+            Verdict::InfraError => {
+                let why = match &self.stages[idx].summary {
+                    Some(s) => format!("infrastructure error ({s})"),
+                    None => "infrastructure error".to_string(),
+                };
+                self.inconclusive(idx, why, out)
+            }
             Verdict::Cancelled => {
                 self.stages[idx].state = StageState::Planned; // no job left to cancel
                 self.discard_from(idx, "its job was cancelled", out);
@@ -1090,16 +1108,20 @@ impl Queue {
         ledger(
             out,
             format!(
-                "MERGED [{}] main={} (tested x86_64+aarch64)",
+                "MERGED [{}] main={} (tested x86_64+aarch64{})",
                 lanes_fmt(&st.lanes),
-                s8(&tip)
+                s8(&tip),
+                st.summary
+                    .as_ref()
+                    .map(|s| format!("; {s}"))
+                    .unwrap_or_default()
             ),
         );
         record(
             out,
             "queue.merged",
             json!({"stage": st.id, "lanes": refs, "main": tip, "base": st.base, "job": st.job,
-                   "arches": ["x86_64", "aarch64"], "extra_legs": st.extra_legs, "flaky_ok": st.flaky_ok,
+                   "arches": ["x86_64", "aarch64"], "extra_legs": st.extra_legs, "flaky_ok": st.flaky_ok, "summary": st.summary,
                    "tested": true}),
         );
         self.merges.push(MergeRecord {
@@ -1308,6 +1330,7 @@ impl Queue {
                 infra_attempts: 0,
                 culprit: Vec::new(),
                 flaky_ok: false,
+                summary: None,
             };
             self.next_stage += 1;
             out.push(self.test_merge_action(&st));

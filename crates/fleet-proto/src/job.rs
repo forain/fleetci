@@ -212,6 +212,11 @@ pub struct PlannedCommand {
     pub self_boots: bool,
     #[serde(default)]
     pub needs_cargo: bool,
+    /// Why the command does not apply to the leg's architecture, known when
+    /// the job was planned. Such a command stays in the plan and the ledger,
+    /// is sent to no machine and counts neither as passed nor as failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_applicable: Option<String>,
 }
 
 /// What the worker is asked to run. `argv` is exec'd directly, never via a shell.
@@ -275,6 +280,34 @@ pub struct CommandResult {
     pub accel: Option<Accel>,
     /// 1 for the first run of this command in the job; re-runs count up.
     pub attempt: u32,
+    /// Runs that failed inside this one, because the harness retried by
+    /// itself. They are failed tries like any other.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prior_failures: u32,
+    /// `Skip` and `NotRun`: the reason. `Ok` after no measurable time: what
+    /// shows that the command ran ([`RAN_BY_ITS_LOG`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// [`CommandResult::detail`] of a host command that was ok in 0.0 s and
+/// whose own log was read and shows that it ran.
+pub const RAN_BY_ITS_LOG: &str = "ran, by its log";
+
+impl CommandResult {
+    /// A host command that took no measurable time and passed, from a worker
+    /// that did not say it had read the command's log. Nothing shows that it
+    /// ran: it most likely skipped itself.
+    pub fn unproven(&self) -> bool {
+        self.status == CommandStatus::Ok
+            && self.name.starts_with("host:")
+            && self.seconds < 0.05
+            && self.detail.is_none()
+    }
 }
 
 /// Why a task failed, classified by the worker (design 8.5).

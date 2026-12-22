@@ -137,6 +137,7 @@ pub fn planned(name: &str) -> PlannedCommand {
         boot_group: String::new(),
         self_boots: true,
         needs_cargo: false,
+        not_applicable: None,
     }
 }
 
@@ -150,6 +151,8 @@ pub fn command(spec: &TaskSpec, machine: &str, name: &str, status: CommandStatus
         ran_host: machine.into(),
         accel: None,
         attempt: spec.attempt,
+        prior_failures: 0,
+        detail: None,
     }
 }
 

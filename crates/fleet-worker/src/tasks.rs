@@ -23,11 +23,12 @@ use crate::cache::{ArtifactId, Cache, CacheError, Short12};
 use crate::guard::{expand_home, FsGuard};
 use crate::ledger::{self, LedgerObserver, LedgerParser, RunEnd};
 use crate::lock3::{self, Lock3Cfg};
+use crate::skips::HostRows;
 use crate::store::{self, ArtifactStore, HttpStore, HttpStoreCfg, StoreError};
 use crate::workspace::{LineObserver, PrepareError, TaskHooks, Workspace};
 use fleet_proto::{
-    ArtifactFile, ArtifactKind, ArtifactRecord, BuildKey, CommandStatus, InfraCause, KeyInput,
-    MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec,
+    Arch, ArtifactFile, ArtifactKind, ArtifactRecord, BuildKey, CommandStatus, InfraCause,
+    KeyInput, MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -642,19 +643,28 @@ fn exit_code(st: std::process::ExitStatus) -> i32 {
 impl Piped {
     /// Forwards the child's output until it exits. `on_line` sees every
     /// line; `watch` may ask to stop the child (it returns a reason).
+    /// `rows` corrects the harness's lines about host commands.
     fn run(
         mut self,
+        mut rows: Option<HostRows>,
         mut on_line: impl FnMut(&str),
         mut watch: impl FnMut() -> Option<String>,
     ) -> (i32, Option<String>) {
         let mut stopped: Option<(String, Instant)> = None;
         let mut eof = false;
+        let mut forward = |l: String| {
+            emit(&l);
+            on_line(&l);
+        };
+        let push = |rows: &mut Option<HostRows>, l: String| match rows {
+            Some(r) => r.push(&l),
+            None => vec![l],
+        };
         let rc = loop {
             if !eof {
                 match self.rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(l) => {
-                        emit(&l);
-                        on_line(&l);
+                        push(&mut rows, l).into_iter().for_each(&mut forward);
                         continue;
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -662,6 +672,9 @@ impl Piped {
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(50));
+            }
+            if let Some(l) = rows.as_mut().and_then(HostRows::poll) {
+                forward(l);
             }
             match self.child.try_wait() {
                 Ok(Some(st)) => break exit_code(st),
@@ -689,8 +702,10 @@ impl Piped {
         // What the child wrote last. Helpers it left behind may hold the
         // pipe open, so do not wait for its end.
         while let Ok(l) = self.rx.recv_timeout(Duration::from_millis(200)) {
-            emit(&l);
-            on_line(&l);
+            push(&mut rows, l).into_iter().for_each(&mut forward);
+        }
+        if let Some(l) = rows.as_mut().and_then(HostRows::flush) {
+            forward(l);
         }
         (rc, stopped.map(|s| s.0))
     }
@@ -814,7 +829,10 @@ impl Runner {
             .env(
                 "RUNTESTS_FLAKE_LEDGER",
                 ws.join("logs").join("flake-ledger.tsv"),
-            );
+            )
+            // Every try is one of ours, recorded and shown: the harness
+            // must not retry a failed command by itself.
+            .env("RUNTESTS_RETRY_FAILED", "0");
     }
 
     /// `program args...`, started through the host's wrapper when one is
@@ -1226,6 +1244,48 @@ impl Runner {
             .collect())
     }
 
+    /// The host scripts that the harness runs on one architecture only, as
+    /// `script -> architecture`, asked from the harness itself at the
+    /// commit under test. The harness calls such a script ok on the other
+    /// architecture without starting it.
+    fn arch_only(&self, tree: &Path) -> Result<BTreeMap<String, String>, String> {
+        // The question is a Python program. Another interpreter must never
+        // see it: a shell would run its lines as commands.
+        let interpreter = &self.tf.cfg.harness_interpreter;
+        let python = Path::new(interpreter)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("python"));
+        if !python {
+            return Err("its interpreter is not Python".into());
+        }
+        let harness = tree.join(&self.tf.cfg.harness);
+        let mut cmd = Command::new(interpreter);
+        cmd.args(["-B", "-c", ARCH_ONLY_PY])
+            .arg(&harness)
+            .current_dir(tree)
+            .stdin(std::process::Stdio::null());
+        self.child_env(&mut cmd, &self.run_id("-archonly"));
+        let out = cmd
+            .output()
+            .map_err(|e| format!("the interpreter does not start: {}", e.kind()))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let answer = text
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix(ARCH_ONLY_MARK));
+        let Some(answer) = answer.filter(|_| out.status.success()) else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let last = err.lines().last().unwrap_or("no answer");
+            return Err(last.chars().take(300).collect());
+        };
+        let map: BTreeMap<String, String> =
+            serde_json::from_str(answer).map_err(|e| format!("not understood: {e}"))?;
+        match map.iter().find(|(_, a)| a.parse::<Arch>().is_err()) {
+            Some((s, a)) => Err(format!("{s} is for the unknown architecture {a:?}")),
+            None => Ok(map),
+        }
+    }
+
     // ---- plan
 
     fn plan(&mut self) -> Result<i32, Fail> {
@@ -1248,6 +1308,13 @@ impl Runner {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        let arch_only = self.arch_only(&tree).unwrap_or_else(|why| {
+            say(format!(
+                "note: the harness did not say which scripts are for one architecture only ({why}); \
+                 such scripts are recognised when they skip themselves"
+            ));
+            BTreeMap::new()
+        });
         let mut seen = BTreeSet::new();
         let mut planned = Vec::new();
         for suite in &suites {
@@ -1271,7 +1338,15 @@ impl Runner {
                     ));
                     continue;
                 }
+                let script = name
+                    .strip_prefix("host:")
+                    .and_then(|r| r.split_whitespace().next());
+                let not_applicable = script
+                    .and_then(|s| arch_only.get(s))
+                    .filter(|a| a.as_str() != self.arch())
+                    .map(|a| format!("{a} only"));
                 planned.push(PlannedCommand {
+                    not_applicable,
                     self_boots: self_boots(&harness_dir, &name),
                     needs_cargo: compiles(&harness_dir, &name)
                         || self
@@ -1292,11 +1367,24 @@ impl Runner {
             say("plan FAILED: the planned command set is empty");
             return Ok(3);
         }
+        let apart: Vec<&str> = planned
+            .iter()
+            .filter(|p| p.not_applicable.is_some())
+            .map(|p| p.name.as_str())
+            .collect();
         say(format!(
             "planned {} command(s) in {} suite(s)",
             planned.len(),
             suites.len()
         ));
+        if !apart.is_empty() {
+            say(format!(
+                "{} of them not applicable to {}: {}",
+                apart.len(),
+                self.arch(),
+                apart.join(", ")
+            ));
+        }
         self.report.planned = planned;
         Ok(0)
     }
@@ -1449,6 +1537,7 @@ impl Runner {
         let mut compile_error = false;
         let mut enospc = false;
         let (rc, _) = piped.run(
+            None,
             |l| {
                 if l.starts_with("error: could not compile")
                     || l.starts_with("error: ")
@@ -1994,7 +2083,9 @@ impl Runner {
             Instant::now(),
             false,
         ));
+        let out_dir = self.tf.workspace.join("logs").join(format!("tests-{tag}"));
         let (rc, stopped) = piped.run(
+            Some(HostRows::new(out_dir.join("logs"))),
             |l| {
                 let mut s = state.borrow_mut();
                 if let Some(row) = s.0.feed(l) {
@@ -2106,6 +2197,23 @@ impl Runner {
         Ok(HarnessEnd::Done(rc))
     }
 }
+
+/// Before the answer of [`ARCH_ONLY_PY`], in case the harness prints
+/// something while it is loaded.
+const ARCH_ONLY_MARK: &str = "FLEET-ARCH-ONLY ";
+
+/// Loads the harness as a module and prints its `HOST_ARCH_ONLY`.
+const ARCH_ONLY_PY: &str = r#"
+import importlib.util, json, os, sys
+path = os.path.abspath(sys.argv[1])
+sys.argv = [path]
+sys.path.insert(0, os.path.dirname(path))
+spec = importlib.util.spec_from_file_location("runtests", path)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["runtests"] = mod
+spec.loader.exec_module(mod)
+print("FLEET-ARCH-ONLY " + json.dumps(dict(mod.HOST_ARCH_ONLY)))
+"#;
 
 enum HarnessEnd {
     Done(i32),

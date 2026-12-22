@@ -26,6 +26,7 @@ use crate::tasks::RunnerReport;
 use crate::workspace::LineObserver;
 use fleet_proto::{
     Accel, CommandResult, CommandStatus, InfraCause, MachineId, TaskId, TaskOutcome, TaskResult,
+    RAN_BY_ITS_LOG,
 };
 use regex::Regex;
 use std::path::PathBuf;
@@ -40,6 +41,20 @@ pub struct Row {
     pub seconds: f64,
     /// The harness's own status word (`ok`, `rc-file`, `timeout`, ...).
     pub raw_status: String,
+    /// Runs that failed before this one, in the same harness run.
+    pub prior_failures: u32,
+    /// Why it was skipped or not run; for an ok row, what proves it ran.
+    pub detail: Option<String>,
+}
+
+fn flake_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bflake=(\d+)/\d+").unwrap())
+}
+
+fn retry_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^--- retry (.+): attempt (\d+)/\d+ failed ").unwrap())
 }
 
 fn row_re() -> &'static Regex {
@@ -74,7 +89,9 @@ fn accel_re() -> &'static Regex {
 /// A command is `Ok` only with exit status 0, a status of `ok` or `rc-file`
 /// and no FAIL line counted in its output. A status the harness gives a
 /// command it could not run (`not-run`, `reboot failed`, `error ...`) is
-/// `NotRun`: the command is planned again, it is never a pass.
+/// `NotRun`: the command is planned again, it is never a pass. `flake=a/b`
+/// says that `a` runs failed before this one passed; they are kept in
+/// `prior_failures`.
 pub fn parse_row(line: &str) -> Option<Row> {
     if let Some(c) = row_re().captures(line) {
         let rc = c[2].parse::<i32>().ok();
@@ -89,7 +106,21 @@ pub fn parse_row(line: &str) -> Option<Row> {
             s if s.starts_with("error") => CommandStatus::NotRun,
             _ => CommandStatus::Fail,
         };
+        let rest = fails.split_once(' ').map_or("", |(_, r)| r.trim());
+        let detail = match status {
+            CommandStatus::Skip | CommandStatus::NotRun if !rest.is_empty() => {
+                Some(rest.to_string())
+            }
+            CommandStatus::Ok if rest.ends_with(RAN_BY_ITS_LOG) => Some(RAN_BY_ITS_LOG.into()),
+            _ => None,
+        };
+        let prior_failures = flake_re()
+            .captures(fails)
+            .and_then(|c| c[1].parse().ok())
+            .unwrap_or(0);
         return Some(Row {
+            prior_failures,
+            detail,
             name: c[1].to_string(),
             status,
             rc,
@@ -105,6 +136,8 @@ pub fn parse_row(line: &str) -> Option<Row> {
         rc: None,
         seconds: 0.0,
         raw_status: "guard".to_string(),
+        prior_failures: 0,
+        detail: None,
     })
 }
 
@@ -135,6 +168,8 @@ pub struct LedgerParser {
     pub overall_fail: bool,
     pub accel: Option<Accel>,
     pub signs: Signs,
+    /// The command the harness is retrying, and its failed runs so far.
+    retrying: Option<(String, u32)>,
 }
 
 impl LedgerParser {
@@ -142,9 +177,20 @@ impl LedgerParser {
     pub fn feed(&mut self, line: &str) -> Option<Row> {
         let line = line.trim_end_matches(['\r', '\n']);
         if line.starts_with("=== ") {
-            let row = parse_row(line)?;
+            let mut row = parse_row(line)?;
+            // The harness counts the failed runs only when the last one
+            // passed (`flake=`); its retry lines tell them in every case.
+            if let Some((name, n)) = self.retrying.take() {
+                if name == row.name {
+                    row.prior_failures = row.prior_failures.max(n);
+                }
+            }
             self.rows.push(row.clone());
             return Some(row);
+        }
+        if let Some(c) = retry_re().captures(line) {
+            self.retrying = Some((c[1].to_string(), c[2].parse().unwrap_or(1)));
+            return None;
         }
         if let Some(c) = footer_re().captures(line) {
             self.footers += 1;
@@ -362,6 +408,8 @@ impl LineObserver for LedgerObserver {
                     ran_host: self.machine.clone(),
                     accel: self.parser.accel,
                     attempt: self.attempt,
+                    prior_failures: row.prior_failures,
+                    detail: row.detail,
                 };
                 self.sent.push(r.clone());
                 vec![r]
@@ -409,6 +457,34 @@ impl LineObserver for LedgerObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_inside_the_harness_are_failed_tries() {
+        let r = parse_row("=== host:uartgaptest.py: RC=0 [ok, 4.8s] fails=0 flake=1/2").unwrap();
+        assert_eq!((r.status, r.prior_failures), (CommandStatus::Ok, 1));
+        // A command that failed every time carries no `flake=`.
+        let mut p = LedgerParser::default();
+        let retry = "--- retry host:uartgaptest.py: attempt 1/2 failed (rc=1 ok fails=['gap']), retrying (output kept: x)";
+        assert!(p.feed(retry).is_none());
+        let r = p
+            .feed("=== host:uartgaptest.py: RC=1 [ok, 4.8s] fails=1 gap")
+            .unwrap();
+        assert_eq!((r.status, r.prior_failures), (CommandStatus::Fail, 1));
+        assert!(p.feed(retry).is_none());
+        let r = p.feed("=== /bin/other: RC=0 [ok, 4.8s] fails=0").unwrap();
+        assert_eq!(r.prior_failures, 0, "of another command");
+    }
+
+    #[test]
+    fn a_skip_keeps_its_reason() {
+        let r = parse_row("=== host:x.py: RC=0 [skip, 0.0s] fails=0 no GPU here").unwrap();
+        assert_eq!(
+            (r.status, r.detail.as_deref()),
+            (CommandStatus::Skip, Some("no GPU here"))
+        );
+        let r = parse_row("=== host:x.py: RC=0 [skip, 0.0s] fails=0").unwrap();
+        assert_eq!((r.status, r.detail), (CommandStatus::Skip, None));
+    }
 
     #[test]
     fn rows_follow_the_harness_format() {

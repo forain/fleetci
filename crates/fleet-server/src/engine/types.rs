@@ -5,6 +5,7 @@ use fleet_proto::{
     Arch, BuildKey, Job, JobId, LedgerSummary, MachineId, PlannedCommand, Sha, TaskId, TaskKind,
     TaskResult, TaskSpec, TaskState, TaskView, Ts, Verdict,
 };
+use fleet_sched::SettledSkip;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -78,6 +79,10 @@ pub struct Leg {
     pub failed: Vec<String>,
     #[serde(default)]
     pub flaky_ok: Vec<String>,
+    /// Commands that skipped themselves on every machine that could run
+    /// them, with the final word on each.
+    #[serde(default)]
+    pub skipped: BTreeMap<String, SettledSkip>,
     /// Infra failures of builds and fetches for this leg, per host (8.5).
     #[serde(default)]
     pub prep_infra: BTreeMap<MachineId, u32>,
@@ -104,6 +109,7 @@ impl Leg {
             note: None,
             failed: Vec::new(),
             flaky_ok: Vec::new(),
+            skipped: BTreeMap::new(),
             prep_infra: BTreeMap::new(),
             build_task: None,
             summary: LedgerSummary::default(),

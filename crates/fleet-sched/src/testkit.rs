@@ -192,6 +192,7 @@ pub fn cmd(name: &str) -> PlannedCommand {
         boot_group: "g".to_string(),
         self_boots: false,
         needs_cargo: false,
+        not_applicable: None,
     }
 }
 

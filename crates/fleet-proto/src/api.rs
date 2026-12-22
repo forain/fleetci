@@ -39,6 +39,16 @@ pub struct LedgerSummary {
     pub failed: u32,
     /// No final status yet (running, to re-plan or to re-run).
     pub pending: u32,
+    /// Do not apply to the architecture; sent to no machine.
+    #[serde(default)]
+    pub not_applicable: u32,
+    /// Skipped themselves on every machine that could run them.
+    #[serde(default)]
+    pub skipped: u32,
+    /// Those of `skipped` that the server config does not accept. A leg
+    /// with one of them never passes.
+    #[serde(default)]
+    pub unexpected_skips: u32,
 }
 
 impl LedgerSummary {
@@ -48,6 +58,41 @@ impl LedgerSummary {
         self.flaky_ok += o.flaky_ok;
         self.failed += o.failed;
         self.pending += o.pending;
+        self.not_applicable += o.not_applicable;
+        self.skipped += o.skipped;
+        self.unexpected_skips += o.unexpected_skips;
+    }
+
+    /// Commands that ran and passed, at once or on a re-run.
+    pub fn passed(&self) -> u32 {
+        self.ok + self.flaky_ok
+    }
+
+    /// The counts in words, the same everywhere they are shown:
+    /// `229 planned: 222 passed, 7 not applicable`. Every command is in
+    /// exactly one of the counts, and what is zero is left out, except
+    /// `passed`.
+    pub fn text(&self) -> String {
+        let mut s = format!("{} planned: {} passed", self.planned, self.passed());
+        if self.flaky_ok > 0 {
+            s += &format!(" ({} only on a re-run)", self.flaky_ok);
+        }
+        if self.failed > 0 {
+            s += &format!(", {} failed", self.failed);
+        }
+        if self.skipped > 0 {
+            s += &format!(", {} skipped", self.skipped);
+            if self.unexpected_skips > 0 {
+                s += &format!(" ({} unexpected)", self.unexpected_skips);
+            }
+        }
+        if self.not_applicable > 0 {
+            s += &format!(", {} not applicable", self.not_applicable);
+        }
+        if self.pending > 0 {
+            s += &format!(", {} pending", self.pending);
+        }
+        s
     }
 }
 
@@ -94,6 +139,12 @@ pub struct LedgerAttempt {
     pub seconds: f64,
     /// The API path of the task's log.
     pub log: String,
+    /// Failed runs inside this one (the harness's own retry).
+    #[serde(default)]
+    pub prior_failures: u32,
+    /// Why it was skipped or did not run.
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 /// One planned command with everything that was reported for it
@@ -105,10 +156,61 @@ pub struct LedgerRow {
     pub command: String,
     #[serde(default)]
     pub suite: String,
-    /// `ok`, `flaky-ok`, `failed`, `pending` or `unrunnable`, by the ledger.
+    /// By the ledger: `ok`, `flaky-ok`, `failed`, `pending`, `unrunnable`,
+    /// `not-applicable`, `skipped` (accepted by the server config) or
+    /// `unexpected-skip`.
     pub verdict: String,
     #[serde(default)]
     pub attempts: Vec<LedgerAttempt>,
+    /// Why it is not applicable or was skipped.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl LedgerRow {
+    /// How often it failed, the harness's own retries included.
+    pub fn failures(&self) -> u32 {
+        self.attempts
+            .iter()
+            .map(|a| {
+                a.prior_failures
+                    + u32::from(matches!(
+                        a.status,
+                        CommandStatus::Fail | CommandStatus::Timeout
+                    ))
+            })
+            .sum()
+    }
+
+    /// How often it really ran to a result.
+    pub fn tries(&self) -> u32 {
+        let oks = self
+            .attempts
+            .iter()
+            .filter(|a| a.status == CommandStatus::Ok)
+            .count();
+        self.failures() + oks as u32
+    }
+
+    /// What happened in words: `passed on try 3 of 3`, `failed 3 of 3
+    /// tries`, or the reason it did not run. Empty when there is nothing to
+    /// add to the verdict.
+    pub fn story(&self) -> String {
+        match self.verdict.as_str() {
+            "flaky-ok" => {
+                let (failed, tries) = (self.failures(), self.tries());
+                if tries == failed + 1 {
+                    format!("passed on try {tries} of {tries}")
+                } else {
+                    format!("passed {} of {tries} tries", tries - failed)
+                }
+            }
+            "failed" if !self.attempts.is_empty() => {
+                format!("failed {} of {} tries", self.failures(), self.tries())
+            }
+            _ => self.reason.clone().unwrap_or_default(),
+        }
+    }
 }
 
 /// `GET /jobs/{id}/result`: the ledger verdict and what `fleet result` shows.
@@ -124,6 +226,12 @@ pub struct JobResult {
     pub bad: Vec<LedgerRow>,
     /// Commands that failed and then passed on a re-run (design 8.6).
     pub flaky_ok: Vec<LedgerRow>,
+    /// Commands that skipped themselves everywhere and whose skip the
+    /// server config accepts. Unexpected skips are in `bad`.
+    #[serde(default)]
+    pub skipped: Vec<LedgerRow>,
+    #[serde(default)]
+    pub not_applicable: Vec<LedgerRow>,
     /// The whole ledger.
     pub commands: Vec<LedgerRow>,
 }
@@ -134,6 +242,8 @@ pub struct WaitResult {
     pub job: Job,
     /// The job was still unfinished when the wait ended.
     pub timed_out: bool,
+    #[serde(default)]
+    pub ledger: Option<LedgerSummary>,
 }
 
 /// One task log (`GET /jobs/{id}/logs`).
@@ -290,6 +400,12 @@ pub struct FlakeView {
     pub hosts: Vec<MachineId>,
     #[serde(default)]
     pub last_job: Option<JobId>,
+    /// Tries and failures of the last flaky-ok result; 0 when it was
+    /// recorded before they were counted.
+    #[serde(default)]
+    pub last_tries: u32,
+    #[serde(default)]
+    pub last_failures: u32,
 }
 
 /// One artifact of the server's store (`GET /artifacts`).
@@ -330,4 +446,109 @@ pub struct ArtifactManifest {
     pub store: Vec<ArtifactRecord>,
     #[serde(default)]
     pub hosts: Vec<HostArtifact>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_counts_in_words() {
+        let mut l = LedgerSummary {
+            planned: 229,
+            ok: 222,
+            not_applicable: 7,
+            ..Default::default()
+        };
+        assert_eq!(l.text(), "229 planned: 222 passed, 7 not applicable");
+        l = LedgerSummary {
+            planned: 10,
+            ok: 2,
+            flaky_ok: 1,
+            failed: 1,
+            skipped: 3,
+            unexpected_skips: 2,
+            not_applicable: 1,
+            pending: 2,
+        };
+        assert_eq!(
+            l.text(),
+            "10 planned: 3 passed (1 only on a re-run), 1 failed, 3 skipped (2 unexpected), 1 not applicable, 2 pending"
+        );
+        // Counts of a server or database from before there were skips.
+        let old: LedgerSummary =
+            serde_json::from_str(r#"{"planned":3,"ok":3,"flaky_ok":0,"failed":0,"pending":0}"#)
+                .unwrap();
+        assert_eq!(old.text(), "3 planned: 3 passed");
+    }
+
+    #[test]
+    fn a_row_tells_every_try() {
+        let try_ = |status, prior_failures| LedgerAttempt {
+            task: "t".into(),
+            host: None,
+            status,
+            rc: None,
+            seconds: 1.0,
+            log: String::new(),
+            prior_failures,
+            detail: None,
+        };
+        let row = |verdict: &str, attempts| LedgerRow {
+            leg: "aarch64".into(),
+            arch: Arch::Aarch64,
+            command: "x".into(),
+            suite: String::new(),
+            verdict: verdict.into(),
+            attempts,
+            reason: Some("why".into()),
+        };
+        use CommandStatus::*;
+        let cases = [
+            (
+                "flaky-ok",
+                vec![try_(Fail, 0), try_(Timeout, 0), try_(Ok, 0)],
+                "passed on try 3 of 3",
+            ),
+            ("flaky-ok", vec![try_(Ok, 1)], "passed on try 2 of 2"),
+            // Two failures inside each failed run, as in five of six.
+            (
+                "flaky-ok",
+                vec![try_(Fail, 1), try_(Fail, 1), try_(Ok, 1)],
+                "passed on try 6 of 6",
+            ),
+            (
+                "flaky-ok",
+                vec![try_(Ok, 0), try_(Fail, 0), try_(Ok, 0)],
+                "passed 2 of 3 tries",
+            ),
+            (
+                "failed",
+                vec![try_(Fail, 0), try_(NotRun, 0), try_(Fail, 0)],
+                "failed 2 of 2 tries",
+            ),
+            ("not-applicable", vec![], "why"),
+        ];
+        for (verdict, attempts, want) in cases {
+            assert_eq!(row(verdict, attempts).story(), want);
+        }
+    }
+
+    #[test]
+    fn a_pass_in_no_time_needs_proof() {
+        let mut c: crate::CommandResult = serde_json::from_str(
+            r#"{"task":"t","name":"host:x.py","status":"ok","rc":0,"seconds":0.0,
+                "ran_host":"m","accel":null,"attempt":1}"#,
+        )
+        .unwrap();
+        assert!(c.unproven());
+        c.detail = Some(crate::RAN_BY_ITS_LOG.into());
+        assert!(!c.unproven());
+        c.detail = None;
+        c.seconds = 0.1;
+        assert!(!c.unproven());
+        c.seconds = 0.0;
+        c.name = "/bin/true".into();
+        assert!(!c.unproven(), "guest commands have no log of their own");
+    }
 }

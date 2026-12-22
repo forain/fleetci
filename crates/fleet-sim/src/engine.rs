@@ -1599,6 +1599,8 @@ impl Sim {
                     ran_host: machine.clone(),
                     accel: self.tasks[i].accel,
                     attempt: spec.attempt,
+                    prior_failures: 0,
+                    detail: None,
                 });
             }
         }
@@ -1943,6 +1945,7 @@ impl Sim {
             culprits.sort();
             culprits.dedup();
             self.queue_inbox.push_back(Event::JobFinished {
+                summary: None,
                 stage,
                 verdict,
                 arches: job.input.arches.clone(),
