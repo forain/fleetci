@@ -610,6 +610,10 @@ impl Core {
         if let Err(e) = self.mq_pump().await {
             tracing::error!("merge queue step failed: {e:#}");
         }
+        self.tell_stuck_tasks().await?;
+        if let Err(e) = self.nightly_pump().await {
+            tracing::error!("nightly board build step failed: {e:#}");
+        }
         // Ages ("last seen") move even when nothing else does.
         self.bump();
         Ok(())
@@ -732,8 +736,8 @@ impl Core {
     /// What the UI banner and `/health` show right now.
     pub async fn alerts(&self) -> Vec<Alert> {
         let now = self.clock.now();
+        let mut out = self.leg_alerts().await;
         let inner = self.inner.lock().await;
-        let mut out = Vec::new();
         for (id, m) in &inner.machines {
             let name = id.to_string();
             let mut push = |level, text: String| {

@@ -58,7 +58,7 @@ fn infra_result(
     }
 }
 
-fn outcome_text(r: &TaskResult) -> String {
+pub(super) fn outcome_text(r: &TaskResult) -> String {
     match &r.outcome {
         TaskOutcome::Completed => match r.rc {
             Some(rc) => format!("rc={rc}"),
@@ -425,6 +425,7 @@ impl Core {
                 self.on_prep_done(eng, &t, &result, now).await
             }
             TaskKind::TestShard => self.on_shard_done(eng, &t, &result, now).await,
+            TaskKind::Check => self.on_check_done(eng, &t, &result, now).await,
             _ => Ok(()),
         }
     }
@@ -476,6 +477,15 @@ impl Core {
         }
         n.meta.excluded = exclude;
         n.meta.avoid = avoid;
+        // The leg that one task decides follows the new attempt.
+        let leg = job
+            .legs
+            .values_mut()
+            .find(|l| l.build_task.as_ref() == Some(old));
+        if let Some(l) = leg {
+            l.build_task = Some(id.clone());
+            self.db.save_leg(&job.job.id, l).await?;
+        }
         Ok(Some(self.add_task(eng, n).await?))
     }
 
@@ -591,7 +601,7 @@ impl Core {
             .collect()
     }
 
-    fn tagged_machines(&self, tag: fleet_proto::MachineTag) -> Vec<MachineId> {
+    pub(super) fn tagged_machines(&self, tag: fleet_proto::MachineTag) -> Vec<MachineId> {
         self.cfg
             .machines
             .iter()
@@ -602,7 +612,7 @@ impl Core {
 
     /// The retry rule of 8.5 for a task that ended without a result that
     /// counts. Returns the new attempt, or `None` after giving up.
-    async fn retry_infra(
+    pub(super) async fn retry_infra(
         &self,
         eng: &mut Engine,
         t: &TaskRow,
@@ -1692,7 +1702,7 @@ impl Core {
     }
 
     /// The last lines of a task's log as a note suffix ("" without a log).
-    async fn log_tail(&self, task: &TaskId, lines: usize) -> String {
+    pub(super) async fn log_tail(&self, task: &TaskId, lines: usize) -> String {
         let text = match self.log_text(task).await {
             Ok(Some(t)) => t,
             _ => return String::new(),
@@ -1809,6 +1819,7 @@ impl Core {
         let build_task = leg.build_task.clone();
         let note = leg.note.clone();
         let summary = leg.summary.text();
+        let full_rpi5 = leg_name == super::LEG_RPI5_BUILD && verdict == Verdict::Pass;
         let stop: Vec<TaskId> = job
             .tasks
             .values()
@@ -1821,6 +1832,9 @@ impl Core {
             .map(|t| t.id().clone())
             .collect();
         self.save_l(eng, job_id, leg_name).await?;
+        if full_rpi5 {
+            self.note_rpi5_pass(eng, job_id, now).await?;
+        }
         for id in stop {
             self.cancel_task(eng, &id, "its leg has ended", now).await?;
         }

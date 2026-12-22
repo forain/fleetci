@@ -241,9 +241,12 @@ impl Core {
                         TaskKind::Build => super::builder_tag(t.spec.requirements.arch),
                         _ => super::tester_tag(t.spec.requirements.arch),
                     };
+                    let check = t.spec.kind == TaskKind::Check;
                     machines
                         .iter()
-                        .filter(|m| m.state == MachineState::Online && m.tags.contains(&tag))
+                        .filter(|m| m.state == MachineState::Online)
+                        .filter(|m| check || m.tags.contains(&tag))
+                        .filter(|m| super::extra::configured(m, &t.spec))
                         .collect()
                 }
             };

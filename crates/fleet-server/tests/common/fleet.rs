@@ -107,7 +107,12 @@ pub fn fake_info(id: &str) -> MachineInfo {
         os: "linux".into(),
         worker_version: "0.1.0-fake".into(),
         has_cargo: cargo,
-        capabilities: vec![],
+        // Set up for the Pi 5 checks and images.
+        capabilities: if id == "desktop" {
+            vec!["check:rpi5".into(), "board:rpi5".into()]
+        } else {
+            vec![]
+        },
     }
 }
 
@@ -369,6 +374,7 @@ impl KindName for TaskSpec {
             TaskKind::Build => "build",
             TaskKind::FetchArtifact => "fetch",
             TaskKind::TestShard => "shard",
+            TaskKind::Check => "check",
             _ => "other",
         }
     }

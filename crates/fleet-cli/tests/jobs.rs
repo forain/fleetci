@@ -104,7 +104,7 @@ async fn worker(core: Arc<Core>, script: Arc<Mutex<Script>>) {
             os: "linux".into(),
             worker_version: "0.1.0-test".into(),
             has_cargo: true,
-            capabilities: vec![],
+            capabilities: vec!["check:rpi5".into()],
         },
         running: vec![],
         last_seq: 0,
@@ -800,4 +800,29 @@ async fn skipped_and_not_applicable_commands_are_never_called_passed() {
         out.contains("t3") && out.contains("unexpected-skip"),
         "{out}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_by_hand_runs_nothing_else() {
+    let r = rig().await;
+    let id = r.ok(&["run", SHA_A, "--check", "rpi5"]).await;
+    let id = id.trim();
+    let (code, out, _) = fleet(&r.url, None, &["wait", id, "--timeout", "30s"]).await;
+    assert_eq!((code, out.as_str()), (0, format!("{id} PASS\n").as_str()));
+    let out = r.ok(&["job", id]).await;
+    assert!(
+        out.contains("cargo-check") && out.contains("rpi5-check  PASS"),
+        "{out}"
+    );
+    assert!(out.contains("compile check"), "{out}");
+    let d: JobDetail = serde_json::from_str(&r.ok(&["job", id, "--json"]).await).unwrap();
+    assert_eq!(d.tasks.len(), 1);
+    // It is a job of its own: the options of a test run do not go with it.
+    let (code, _, err) = fleet(
+        &r.url,
+        None,
+        &["run", SHA_A, "--check", "rpi5", "--suite", "boot"],
+    )
+    .await;
+    assert_ne!(code, 0, "{err:?}");
 }

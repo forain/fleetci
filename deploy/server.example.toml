@@ -100,6 +100,10 @@ build_cpus          = 2
 build_mem_mb        = 4096
 build_disk_mb       = 20480
 fetch_disk_mb       = 7168    # room to receive one image set
+check_cpus          = 2
+check_mem_mb        = 4096
+check_disk_mb       = 4096
+check_timeout_s     = 1800    # the first check on a host compiles from nothing
 
 # Commands (exact names) or whole suites whose result depends on timing. They
 # get shards of their own; such a shard, a flaky re-run included, runs while
@@ -139,6 +143,27 @@ committer_email = "fleet-queue@localhost"
 suites          = []
 depth           = 2
 # push_base_ref = "refs/remotes/origin/main"
+# The full Pi 5 image of main, at low priority while no other work waits,
+# when none passed or was tried for this many hours. Never twice for the same
+# main. A failure is an alert and does not stop the queue. 0 (default): never.
+rpi5_nightly_hours = 24
+
+# Checks a batch needs besides both architectures.
+#   rpi5-check  the Pi 5 kernel variant and the kernel's module variants
+#               compile. Seconds, in a tree the host keeps warm. When it
+#               fails, the batch fails at once and its other tasks stop.
+#   rpi5-build  the full Pi 5 image. Built in: for batches that touch
+#               drivers/src/{rpi,bcm,v3d,sdhci}*, arch/aarch64/, configs/,
+#               scripts/build-all.sh, scripts/mkfs-* or ports/mesa/.
+#               A list [[queue.tuning.leg_rules]] replaces the path rules.
+# They go only to workers whose worker.toml has them:
+#   [runner.checks.rpi5]
+#   tree = "/path/to/leandros-farm/check/rpi5/tree"
+#   [runner.boards.rpi5]     # an empty table: every setting has a default
+# While no such worker is online the batch waits, with an alert and without a
+# strike. Upgrade and configure a worker before turning a check on here.
+[queue.tuning]
+always_legs = ["rpi5-check"]
 
 # The server's artifact store (design 10.5). Default dir: <state_dir>/artifacts.
 [artifacts]

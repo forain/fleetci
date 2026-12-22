@@ -46,6 +46,16 @@ impl Core {
             }
         };
         let secs = |s: f64| s.round() as i64;
+        // A leg nothing online can run says so where its note would be.
+        let mut legs = legs;
+        for s in self.stuck_tasks().await {
+            if &s.job != id {
+                continue;
+            }
+            if let Some(l) = legs.iter_mut().find(|l| l.leg == s.leg) {
+                l.note.get_or_insert(s.why);
+            }
+        }
         Ok(JobDetail {
             remaining_s: timing.remaining_s.map(secs),
             late: timing.late,
@@ -159,9 +169,18 @@ impl Core {
                     reason: why,
                 });
             }
-            // A failed build is shown as one row, so that "bad" is never empty
+            // A failed build or check is shown as one row, so that "bad" is never empty
             // on a FAIL.
-            for f in leg.failed.iter().filter(|f| f.starts_with("build:")) {
+            for f in leg
+                .failed
+                .iter()
+                .filter(|f| f.starts_with("build:") || f.starts_with("check:"))
+            {
+                let kind = if f.starts_with("check:") {
+                    TaskKind::Check
+                } else {
+                    TaskKind::Build
+                };
                 out.push(LedgerRow {
                     leg: leg.leg.clone(),
                     arch: leg.arch,
@@ -172,7 +191,7 @@ impl Core {
                         .tasks
                         .values()
                         .filter(|t| {
-                            t.spec.kind == TaskKind::Build
+                            t.spec.kind == kind
                                 && t.state == TaskState::Done
                                 && t.result
                                     .as_ref()

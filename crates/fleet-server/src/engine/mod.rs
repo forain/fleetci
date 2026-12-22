@@ -13,6 +13,7 @@
 //! database before any answer leaves; a restart reloads them.
 
 pub(crate) mod eta;
+pub mod extra;
 pub mod flow;
 pub mod sched;
 pub mod store;
@@ -24,7 +25,7 @@ use anyhow::Result;
 use fleet_proto::{
     Accel, Arch, BuildKey, Exclusive, ImagePolicy, Job, JobId, JobKind, JobSpec, JobState,
     MachineId, MachineTag, Requirements, ServerMsg, Sha, TaskId, TaskKind, TaskSpec, TaskState, Ts,
-    Verdict, LEASE_GRACE_S,
+    Verdict, ENV_BASE, ENV_CHECK, LEASE_GRACE_S,
 };
 use fleet_sched::{DurationHistory, LocalArtifact, SkipLists, SpeedFactors, Waiting};
 use serde_json::json;
@@ -44,6 +45,22 @@ pub const WEEK_S: i64 = 7 * 24 * 3600;
 /// The extra legs a queue batch can ask for (design 12.4).
 pub const LEG_KVMGATE: &str = "kvmgate";
 pub const LEG_RPI5_BUILD: &str = "rpi5-build";
+/// A leg `<name>-check` runs the compile check `<name>`.
+pub const CHECK_LEG_SUFFIX: &str = "-check";
+
+/// The check a leg name stands for.
+pub fn check_of_leg(leg: &str) -> Option<&str> {
+    leg.strip_suffix(CHECK_LEG_SUFFIX).filter(|n| {
+        !n.is_empty()
+            && n.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
+}
+
+/// The extra legs the engine knows.
+pub fn is_extra_leg(leg: &str) -> bool {
+    matches!(leg, LEG_KVMGATE | LEG_RPI5_BUILD) || check_of_leg(leg).is_some()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -82,6 +99,12 @@ pub struct Engine {
     /// Overflow builds that failed for infrastructure reasons or ran over
     /// their limit: that host gets no build of that key again.
     pub(crate) overflow_failed: Vec<(MachineId, fleet_proto::BuildKey)>,
+    /// Waiting tasks an alert event has been written for: no machine that
+    /// is online can run them.
+    pub(crate) stuck_told: std::collections::BTreeSet<TaskId>,
+    /// Why the due nightly board build does not start, when a person has to
+    /// do something about it.
+    pub(crate) nightly_waits: Option<String>,
 }
 
 impl Engine {
@@ -217,6 +240,12 @@ impl Core {
             env.insert("LEANDROS_KCONFIG".to_string(), k.clone());
             env.insert("FLEET_KCFG".to_string(), k);
         }
+        if let Some(c) = l.and_then(|l| l.check.clone()) {
+            env.insert(ENV_CHECK.to_string(), c);
+        }
+        if let (TaskKind::Check | TaskKind::Build, Some(b)) = (kind, &job.meta.base) {
+            env.insert(ENV_BASE.to_string(), b.to_string());
+        }
         if let Some(c) = &spec.cmdline {
             env.insert("FLEET_CMDLINE".to_string(), c.clone());
         }
@@ -251,6 +280,16 @@ impl Core {
                     ImagePolicy::MayReceive,
                     false,
                     td.shard_timeout_max_s,
+                ),
+                TaskKind::Check => (
+                    td.check_cpus,
+                    td.check_mem_mb,
+                    td.check_disk_mb,
+                    0,
+                    vec![],
+                    ImagePolicy::NoImages,
+                    true,
+                    td.check_timeout_s,
                 ),
                 _ => (
                     1,
@@ -347,6 +386,8 @@ impl Core {
         }
         match spec.kind {
             JobKind::LaneRun | JobKind::QueueBatch | JobKind::Soak => {}
+            JobKind::Build if spec.board.is_some() => {}
+            JobKind::CargoCheck if !spec.checks.is_empty() => {}
             other => {
                 return Err(EngineError::Usage(format!(
                     "job kind {} is not available through this call",
@@ -354,7 +395,19 @@ impl Core {
                 )))
             }
         }
-        spec.arches = spec.effective_arches();
+        if let Some(c) = spec
+            .checks
+            .iter()
+            .find(|c| check_of_leg(&format!("{c}{CHECK_LEG_SUFFIX}")).is_none())
+        {
+            return Err(EngineError::Usage(format!("check name {c:?}")));
+        }
+        spec.arches = match (spec.kind, spec.board.as_deref()) {
+            (JobKind::CargoCheck, _) => vec![],
+            // The board has one architecture, whatever was asked for.
+            (_, Some("rpi5")) => vec![Arch::Aarch64],
+            _ => spec.effective_arches(),
+        };
         if let Some(m) = &spec.machine {
             let Some(mc) = self.cfg.machine(m) else {
                 return Err(EngineError::Usage(format!("no machine {m}")));
@@ -395,9 +448,13 @@ impl Core {
             leg.board = spec.board.clone();
             // A board image is never booted in QEMU (design 8.2): build only.
             leg.build_only = spec.board.is_some();
+            if spec.board.as_deref() == Some("rpi5") {
+                leg.leg = LEG_RPI5_BUILD.to_string();
+            }
             rec.legs.insert(leg.leg.clone(), leg);
         }
-        for extra in rec.meta.extra_legs.clone() {
+        let checks = spec.checks.iter().map(|c| format!("{c}{CHECK_LEG_SUFFIX}"));
+        for extra in rec.meta.extra_legs.clone().into_iter().chain(checks) {
             let mut leg = Leg::new(&extra, Arch::Aarch64);
             match extra.as_str() {
                 LEG_KVMGATE => leg.kcfg = Some("kvm".to_string()),
@@ -405,10 +462,18 @@ impl Core {
                     leg.board = Some("rpi5".to_string());
                     leg.build_only = true;
                 }
-                _ => {
-                    notes.push(format!("extra leg {extra:?} is not known to the engine"));
-                    continue;
-                }
+                other => match check_of_leg(other) {
+                    Some(c) => {
+                        leg.check = Some(c.to_string());
+                        leg.state = types::LegState::Checking;
+                    }
+                    None => {
+                        // Required and impossible: the job must not pass.
+                        notes.push(format!("extra leg {extra:?} is not known to the engine"));
+                        leg.state = types::LegState::Done;
+                        leg.verdict = Some(Verdict::InfraError);
+                    }
+                },
             }
             rec.legs.insert(leg.leg.clone(), leg);
         }
@@ -420,10 +485,22 @@ impl Core {
         let legs: Vec<String> = rec.legs.keys().cloned().collect();
         let mut plans = Vec::new();
         for leg in &legs {
+            if rec.legs[leg].state != types::LegState::Done {
+                let kind = match rec.legs[leg].check {
+                    Some(_) => TaskKind::Check,
+                    None => TaskKind::Plan,
+                };
+                let mut t = self.new_task(&mut rec, kind, leg, now);
+                t.spec.board = rec.legs[leg].board.clone();
+                if kind == TaskKind::Check {
+                    t.spec.requirements.pin = spec.machine.clone();
+                    if let Some(l) = rec.legs.get_mut(leg) {
+                        l.build_task = Some(t.spec.id.clone());
+                    }
+                }
+                plans.push(t);
+            }
             self.db.save_leg(&id, &rec.legs[leg]).await?;
-            let mut t = self.new_task(&mut rec, TaskKind::Plan, leg, now);
-            t.spec.board = rec.legs[leg].board.clone();
-            plans.push(t);
         }
         let job = rec.job.clone();
         eng.jobs.insert(id.clone(), rec);

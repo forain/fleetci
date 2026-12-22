@@ -178,6 +178,11 @@ pub struct TaskDefaults {
     pub build_disk_mb: u64,
     /// Room a host needs to receive one image set.
     pub fetch_disk_mb: u64,
+    pub check_cpus: u32,
+    pub check_mem_mb: u64,
+    pub check_disk_mb: u64,
+    /// The first check on a host compiles from nothing.
+    pub check_timeout_s: u64,
     /// Commands that may skip themselves on an architecture without the leg
     /// losing its PASS. They are still counted and shown as skipped. Any
     /// other command that skips itself on every machine that could run it
@@ -238,6 +243,10 @@ impl Default for TaskDefaults {
             fetch_disk_mb: 7 * 1024,
             accepted_skips: Vec::new(),
             exclusive_commands: Vec::new(),
+            check_cpus: 2,
+            check_mem_mb: 4096,
+            check_disk_mb: 4096,
+            check_timeout_s: 1800,
         }
     }
 }
@@ -289,6 +298,9 @@ pub struct QueueSettings {
     /// What `push-check` compares against before any push was recorded,
     /// e.g. `refs/remotes/origin/main`.
     pub push_base_ref: Option<String>,
+    /// Build the full Pi 5 image of main when no such build passed or was
+    /// tried for this many hours. 0: never.
+    pub rpi5_nightly_hours: u32,
 }
 
 impl Default for QueueSettings {
@@ -304,6 +316,7 @@ impl Default for QueueSettings {
             depth: 2,
             tuning: fleet_queue::QueueConfig::default(),
             push_base_ref: None,
+            rpi5_nightly_hours: 0,
         }
     }
 }
@@ -558,6 +571,19 @@ impl ServerConfig {
             || !self.queue.lane_ref_prefix.starts_with("refs/")
         {
             bail!("queue.main_ref and queue.lane_ref_prefix must start with refs/");
+        }
+        // A leg nobody knows could never pass: every batch would hang on it.
+        let tuning = &self.queue.tuning;
+        for leg in tuning
+            .always_legs
+            .iter()
+            .chain(tuning.leg_rules.iter().map(|r| &r.leg))
+        {
+            if !crate::engine::is_extra_leg(leg) {
+                bail!(
+                    "queue.tuning: unknown leg {leg:?} (known: kvmgate, rpi5-build, <check>-check)"
+                );
+            }
         }
         let mut seen = BTreeSet::new();
         for t in &self.tokens {

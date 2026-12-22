@@ -36,6 +36,13 @@ pub enum WorkCmd {
         /// Build a board image instead of testing, e.g. rpi5.
         #[arg(long)]
         board: Option<String>,
+        /// Only run this compile check, e.g. rpi5; repeat for several.
+        #[arg(
+            long = "check",
+            value_name = "NAME",
+            conflicts_with_all = ["suites", "arch", "kcfg", "board", "cmdline"]
+        )]
+        checks: Vec<String>,
         /// Extra kernel command line for the guests.
         #[arg(long)]
         cmdline: Option<String>,
@@ -272,6 +279,8 @@ fn legs_table(legs: &[LegView]) -> String {
                     .unwrap_or_else(|| "-".into()),
                 if l.build_only {
                     "build only".to_string()
+                } else if l.leg.ends_with("-check") {
+                    "compile check".to_string()
                 } else {
                     l.ledger.text()
                 },
@@ -468,7 +477,7 @@ pub fn queue_text(q: &QueueStatus) -> String {
         s += &format!("train {} on {}:\n", t.id, short(t.base.as_str()));
         for (i, st) in t.stages.iter().enumerate() {
             s += &format!(
-                "  {}. {}  [{}]{}{}\n",
+                "  {}. {}  [{}]{}{}{}\n",
                 i + 1,
                 kebab(&st.state),
                 st.lanes.join(" "),
@@ -480,6 +489,11 @@ pub fn queue_text(q: &QueueStatus) -> String {
                     .as_ref()
                     .map(|j| format!("  {j}"))
                     .unwrap_or_default(),
+                if st.extra_legs.is_empty() {
+                    String::new()
+                } else {
+                    format!("  + {}", st.extra_legs.join(" "))
+                },
             );
         }
     }
@@ -735,6 +749,7 @@ pub async fn run(
             arch,
             kcfg,
             board,
+            checks,
             cmdline,
             machine,
             card,
@@ -751,8 +766,13 @@ pub async fn run(
                     )))
                 }
             };
+            let kind = match (board, checks.is_empty()) {
+                (_, false) => "cargo-check",
+                (Some(_), _) => "build",
+                _ => "lane-run",
+            };
             let body = json!({
-                "kind": if board.is_some() { "build" } else { "lane-run" },
+                "kind": kind, "checks": checks,
                 "ref": sha, "suites": suites, "arches": arches, "kcfg": kcfg, "board": board,
                 "cmdline": cmdline, "machine": machine, "priority": priority, "card_key": card, "keep": keep,
             });

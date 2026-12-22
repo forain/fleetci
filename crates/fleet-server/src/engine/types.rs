@@ -38,6 +38,8 @@ pub enum LegState {
     Testing,
     /// A build-only leg waits for its build.
     Building,
+    /// A check leg waits for its check.
+    Checking,
     Done,
 }
 
@@ -47,6 +49,7 @@ impl LegState {
             LegState::Planning => "planning",
             LegState::Testing => "testing",
             LegState::Building => "building",
+            LegState::Checking => "checking",
             LegState::Done => "done",
         }
     }
@@ -64,6 +67,9 @@ pub struct Leg {
     /// The leg builds an image that no QEMU guest may boot (a board image).
     #[serde(default)]
     pub build_only: bool,
+    /// The leg is one compile check of this name: no plan, no key.
+    #[serde(default)]
+    pub check: Option<String>,
     #[serde(default)]
     pub state: LegState,
     #[serde(default)]
@@ -86,7 +92,7 @@ pub struct Leg {
     /// Infra failures of builds and fetches for this leg, per host (8.5).
     #[serde(default)]
     pub prep_infra: BTreeMap<MachineId, u32>,
-    /// Build-only legs: the build that decides the leg.
+    /// Build-only and check legs: the task that decides the leg.
     #[serde(default)]
     pub build_task: Option<TaskId>,
     /// The last ledger counts, for the API.
@@ -102,6 +108,7 @@ impl Leg {
             kcfg: None,
             board: None,
             build_only: false,
+            check: None,
             state: LegState::Planning,
             key: None,
             planned: Vec::new(),

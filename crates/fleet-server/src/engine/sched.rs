@@ -25,6 +25,9 @@ use fleet_sched::{
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Added to the priority of a compile check, within its class.
+const CHECK_PRIORITY: i32 = 1000;
+
 impl Core {
     /// One scheduling pass. Runs on every relevant event and from the tick.
     pub async fn schedule(&self) -> Result<()> {
@@ -412,7 +415,13 @@ impl Core {
                 queued.push(QueuedTask {
                     spec: t.spec.clone(),
                     class: j.job.spec.kind.priority_class(),
-                    priority: j.job.spec.priority,
+                    // Seconds of work that can save the rest of the batch.
+                    priority: j.job.spec.priority
+                        + if t.spec.kind == TaskKind::Check {
+                            CHECK_PRIORITY
+                        } else {
+                            0
+                        },
                     created: j.job.created,
                     excluded_hosts: excluded,
                     avoid_hosts: t.meta.avoid.clone(),
