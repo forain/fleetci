@@ -60,6 +60,7 @@ infra_max_total        = 3
 flaky_max_reruns       = 2
 max_replans            = 3
 quiet_drain_max_s      = 900.0  # a shard that runs alone empties a host only if that takes no longer
+quiet_pause_s          = 1800   # ... and not again this soon after the last time; an empty host is used at any time
 quiet_patience_s       = 3600   # ... or if its job is older than this
 flaky_fallback_class_aarch64 = "mac"
 flaky_fallback_class_x86_64  = "desktop"
@@ -107,7 +108,9 @@ check_timeout_s     = 1800    # the first check on a host compiles from nothing
 
 # Commands (exact names) or whole suites whose result depends on timing. They
 # get shards of their own; such a shard, a flaky re-run included, runs while
-# nothing else runs on its machine. The other machines go on.
+# nothing else runs on its machine. The other machines go on. The shards of all
+# jobs that wait run back to back, so a machine is emptied once for all of them
+# (see quiet_* in [admission]).
 exclusive_commands = ["host:example-latency-test.py", "example-latency-suite"]
 
 # Commands that may skip themselves on an architecture. A command that skips

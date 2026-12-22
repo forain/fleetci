@@ -44,6 +44,13 @@ struct Item {
     /// Machine and seconds left there, for every machine it may run on.
     options: Vec<(MachineId, f64)>,
     after: Vec<TaskId>,
+    /// Seconds before which the scheduler does not expect it to start: the
+    /// work of other jobs before it, a machine that empties, or the pause
+    /// before one may be emptied again.
+    not_before: f64,
+    /// It runs while nothing else runs on its machine: `not_before` is when
+    /// that is, and it takes no place beside others.
+    alone: bool,
 }
 
 /// Room on a machine for one sort of task: when each place becomes free.
@@ -83,10 +90,12 @@ fn finish_after(mut items: Vec<Item>, mut places: Places) -> Option<f64> {
             .after
             .iter()
             .filter_map(|d| done.get(d))
-            .fold(0.0, |a: f64, b| a.max(*b));
+            .fold(item.not_before, |a: f64, b| a.max(*b));
         let end = if item.running {
             // Its place is already taken in `places`.
             item.options.first()?.1
+        } else if item.alone {
+            ready + item.options.first()?.1
         } else {
             let (machine, place, end) = item
                 .options
@@ -271,6 +280,11 @@ impl Core {
             });
             // Planning takes seconds, but what follows is not known yet.
             known &= best.is_some() && t.spec.kind != TaskKind::Plan;
+            let alone = fleet_sched::state::is_quiet_shard(&t.spec) && !t.is_active();
+            let wait = eng.waiting.get(t.id()).filter(|_| !t.is_active());
+            let not_before = wait.and_then(|w| w.est_start_s);
+            // Without a machine in sight nobody knows when it starts.
+            known &= !(alone && wait.is_some() && not_before.is_none());
             out.late |= shown.late;
             if shown.late && d.is_empty() {
                 shown.remaining_s = None;
@@ -281,8 +295,14 @@ impl Core {
                 id: t.id().clone(),
                 build: t.spec.kind == TaskKind::Build,
                 running: t.is_active(),
+                not_before: not_before.unwrap_or(0.0),
+                alone,
                 options: times
                     .into_iter()
+                    .filter(|(m, _)| {
+                        let host = wait.filter(|_| alone).and_then(|w| w.intended.as_ref());
+                        host.is_none_or(|h| h == m)
+                    })
                     .filter_map(|(m, x)| x.remaining_s.map(|s| (m, s)))
                     .collect(),
                 after: t
@@ -324,6 +344,8 @@ mod tests {
             running,
             options: on.iter().map(|(m, s)| (MachineId::from(*m), *s)).collect(),
             after: after.iter().map(|a| TaskId::from(*a)).collect(),
+            not_before: 0.0,
+            alone: false,
         }
     }
 

@@ -41,6 +41,7 @@ impl Core {
         if !eng.has_work() {
             eng.idle.clear();
             eng.waiting.clear();
+            self.release_strays(eng, now).await?;
             return Ok(());
         }
         // A placement can create a build, and a build wants placing too.
@@ -70,11 +71,12 @@ impl Core {
                 .into_iter()
                 .map(|w| (w.task.clone(), w))
                 .collect();
-            if eng.task_job.len() == before {
+            // A machine that was opened again can take what just waited.
+            let opened = self.release_strays(eng, now).await?;
+            if eng.task_job.len() == before && !opened {
                 break;
             }
         }
-        self.release_strays(eng).await?;
         // Second pass: shards bound to a host that still builds or fetches.
         if eng.all_tasks().any(is_bound) {
             let state = self.sched_state(eng, now, true).await?;
@@ -258,6 +260,9 @@ impl Core {
                     l.expires = now + LEASE_S;
                     self.db.save_lease(&l).await?;
                 }
+            } else if eng.quiet.contains_key(&l.machine) {
+                // Other shards may still wait for the machine. The next
+                // plan says so, and release_strays acts on it.
             } else {
                 // The holder ended (or its job did): the lease ends with it.
                 self.db.drop_lease(&l.resource).await?;
@@ -275,43 +280,84 @@ impl Core {
         Ok(())
     }
 
-    /// Drops the leases of shards that run alone from every machine they no
-    /// longer wait for: they started elsewhere, wait for their images, or
-    /// the machine cannot take them any more. A machine is only kept empty
-    /// for a task that is about to run there.
-    async fn release_strays(&self, eng: &Engine) -> Result<()> {
+    /// Opens every machine held for shards that run alone that none of them
+    /// waits for or runs on any more, by the last plan: a machine is only
+    /// kept empty for a task that is about to run there. True when a
+    /// machine was opened.
+    async fn release_strays(&self, eng: &mut Engine, now: Ts) -> Result<bool> {
+        let mut opened = false;
         for l in self.db.leases().await? {
-            let Some(t) = eng.task(&l.holder) else {
+            let Some(hold) = eng.quiet.get(&l.machine).copied() else {
                 continue;
             };
-            if t.spec.kind != TaskKind::TestShard
-                || t.spec.requirements.exclusive == Exclusive::None
-            {
+            let wanted = eng.task(&l.holder).is_some_and(|t| {
+                let on = if t.is_active() {
+                    t.machine.as_ref()
+                } else if t.is_open() && !is_bound(t) {
+                    eng.waiting.get(&l.holder).and_then(|w| w.intended.as_ref())
+                } else {
+                    None
+                };
+                on == Some(&l.machine)
+            });
+            if wanted {
                 continue;
             }
-            let wanted = if t.is_active() {
-                t.machine.as_ref()
-            } else {
-                eng.waiting
-                    .get(&l.holder)
-                    .filter(|_| !is_bound(t))
-                    .and_then(|w| w.intended.as_ref())
-            };
-            if wanted == Some(&l.machine) {
-                continue;
-            }
+            opened = true;
             self.db.drop_lease(&l.resource).await?;
+            eng.quiet.remove(&l.machine);
+            if hold.drained {
+                eng.last_drain.insert(l.machine.clone(), now);
+                self.db
+                    .kv_set(&format!("last_drain:{}", l.machine), &now.to_string())
+                    .await?;
+            }
             self.emit_full(
                 "lease.released",
                 Some(&l.machine),
                 None,
                 Some(&l.holder),
                 "scheduler",
-                json!({"kind": l.kind}),
+                json!({"kind": l.kind, "drained": hold.drained, "seconds": now - hold.since}),
             )
             .await?;
         }
-        Ok(())
+        Ok(opened)
+    }
+
+    /// Holds a machine for shards that run alone, or names the next of them
+    /// in the lease that is already there.
+    async fn hold_for_shards(
+        &self,
+        eng: &mut Engine,
+        machine: &MachineId,
+        task: &TaskId,
+        now: Ts,
+    ) -> Result<()> {
+        if eng.quiet.contains_key(machine) {
+            for mut l in self.db.leases().await? {
+                if &l.machine == machine && l.kind == Exclusive::Quiet {
+                    l.holder = task.clone();
+                    l.expires = now + LEASE_S;
+                    self.db.save_lease(&l).await?;
+                    return Ok(());
+                }
+            }
+        }
+        let drained = eng.all_tasks().any(|t| {
+            t.is_active()
+                && t.machine.as_ref() == Some(machine)
+                && !fleet_sched::state::is_quiet_shard(&t.spec)
+        });
+        eng.quiet.insert(
+            machine.clone(),
+            super::QuietHold {
+                since: now,
+                drained,
+            },
+        );
+        self.hold_lease(machine, Exclusive::Quiet, task, now + LEASE_S)
+            .await
     }
 
     /// The scheduler's snapshot. `bound` selects which queued tasks are in
@@ -362,6 +408,8 @@ impl Core {
                         kind: l.kind,
                         holder: l.holder.clone(),
                         expires: l.expires,
+                        since: eng.quiet.get(&l.machine).map_or(now, |q| q.since),
+                        shards: eng.quiet.contains_key(&l.machine),
                     })
                     .collect(),
                 local_artifacts: eng
@@ -375,6 +423,7 @@ impl Core {
                     })
                     .collect(),
                 transfer_s: mc.transfer_s,
+                last_drain: eng.last_drain.get(&view.id).copied(),
                 view,
             });
         }
@@ -552,7 +601,16 @@ impl Core {
                 task,
                 machine,
                 kind,
-            } => self.hold_lease(machine, *kind, task, now + LEASE_S).await,
+            } => {
+                let shard = eng
+                    .task(task)
+                    .is_some_and(|t| fleet_sched::state::is_quiet_shard(&t.spec));
+                if shard {
+                    self.hold_for_shards(eng, machine, task, now).await
+                } else {
+                    self.hold_lease(machine, *kind, task, now + LEASE_S).await
+                }
+            }
             Decision::Error { task, error } => {
                 let Some(job) = eng.task(task).map(|t| t.spec.job.clone()) else {
                     return Ok(());

@@ -30,6 +30,18 @@ pub struct HeldLease {
     pub kind: Exclusive,
     pub holder: TaskId,
     pub expires: Ts,
+    /// Since when the machine is held.
+    #[serde(default)]
+    pub since: Ts,
+    /// Held for test shards that run alone: any of them may use it, one
+    /// after the other, and `holder` is only the next in line.
+    #[serde(default)]
+    pub shards: bool,
+}
+
+/// A test shard that has to run while nothing else runs on its machine.
+pub fn is_quiet_shard(spec: &TaskSpec) -> bool {
+    spec.kind == fleet_proto::TaskKind::TestShard && spec.requirements.exclusive == Exclusive::Quiet
 }
 
 /// An image set that is complete on a machine's own disk.
@@ -58,6 +70,10 @@ pub struct HostState {
     /// Measured seconds to send an image set to this machine, if known.
     #[serde(default)]
     pub transfer_s: Option<f64>,
+    /// When the machine was last opened again after it had been emptied for
+    /// shards that run alone.
+    #[serde(default)]
+    pub last_drain: Option<Ts>,
 }
 
 impl HostState {
@@ -94,6 +110,11 @@ impl HostState {
     }
 
     /// Leases that have not expired at `now`.
+    /// The machine is held for shards that run alone.
+    pub fn shard_lease(&self, now: Ts) -> Option<&HeldLease> {
+        self.live_leases(now).find(|l| l.shards)
+    }
+
     pub fn live_leases(&self, now: Ts) -> impl Iterator<Item = &HeldLease> {
         self.leases.iter().filter(move |l| l.expires > now)
     }

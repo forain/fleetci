@@ -19,7 +19,14 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    pub const NAMES: [&'static str; 4] = ["mac-busy", "queue-culprit", "faults", "availability"];
+    pub const NAMES: [&'static str; 6] = [
+        "mac-busy",
+        "queue-culprit",
+        "faults",
+        "availability",
+        "exclusives",
+        "exclusives-off",
+    ];
 
     pub fn by_name(name: &str, seed: u64) -> Option<Scenario> {
         let mut s = match name {
@@ -30,6 +37,8 @@ impl Scenario {
                 mac_alone_busy(Some(fleet_sched::BuildKind::Cold), true)
             }
             "mac-busy-overflow" => mac_busy_overflow(Some(fleet_sched::BuildKind::Warm)),
+            "exclusives" => exclusives(8, true),
+            "exclusives-off" => exclusives(8, false),
             "queue-culprit" => queue_culprit(),
             "faults" => faults(),
             "availability" => availability(),
@@ -276,6 +285,59 @@ fn check_queue_culprit(sim: &Sim) -> Vec<String> {
         bad.push("a batch verdict contradicts the truth".to_string());
     }
     bad
+}
+
+/// `n` full lane runs at once, on both architectures, the way they came on
+/// 2026-12-22: about 170 minutes of guests per architecture and run, and two
+/// short commands that depend on timing. With `alone` these two run while
+/// nothing else runs on their machine. Two runs share a commit.
+pub fn exclusives(n: usize, alone: bool) -> Scenario {
+    let mut w = Workload {
+        truth: Truth::new(30.0),
+        ..Default::default()
+    };
+    let tests = names("t", 60);
+    known(&mut w, &tests, 170.0);
+    let timing = names("timing", 2);
+    known(&mut w, &timing, 15.0);
+    let all: Vec<String> = timing.iter().chain(&tests).cloned().collect();
+    for i in 0..n {
+        let mut j = job(
+            &format!("run-{}", i + 1),
+            i as i64 * 60,
+            JobKind::LaneRun,
+            &Arch::ALL,
+            &all,
+        );
+        j.sha = synth_sha(&format!("commit-{}", i / 2));
+        if alone {
+            j.exclusive = timing.iter().cloned().collect();
+        }
+        w.jobs.push(j);
+    }
+    Scenario {
+        name: "exclusives",
+        about: "8 full lane runs at once, each with commands that run alone on their machine",
+        fleet: FleetModel::default(),
+        workload: w,
+        config: SimConfig::default(),
+        check: |sim| {
+            let mut bad = Vec::new();
+            for j in sim.jobs() {
+                if j.verdict != Some(Verdict::Pass) {
+                    bad.push(format!("{} ended {:?} ({:?})", j.name, j.verdict, j.note));
+                }
+            }
+            let q = sim.quiet_report();
+            if q.not_alone > 0 {
+                bad.push(format!(
+                    "{} starts beside a shard that runs alone",
+                    q.not_alone
+                ));
+            }
+            bad
+        },
+    }
 }
 
 /// Six two-architecture jobs for fault injection (`--inject`).

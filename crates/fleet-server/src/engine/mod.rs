@@ -99,12 +99,25 @@ pub struct Engine {
     /// Overflow builds that failed for infrastructure reasons or ran over
     /// their limit: that host gets no build of that key again.
     pub(crate) overflow_failed: Vec<(MachineId, fleet_proto::BuildKey)>,
+    /// Machines held for shards that run alone, with what the lease row does
+    /// not say.
+    pub(crate) quiet: BTreeMap<MachineId, QuietHold>,
+    /// When each machine was last opened after such a hold had emptied it.
+    pub(crate) last_drain: BTreeMap<MachineId, Ts>,
     /// Waiting tasks an alert event has been written for: no machine that
     /// is online can run them.
     pub(crate) stuck_told: std::collections::BTreeSet<TaskId>,
     /// Why the due nightly board build does not start, when a person has to
     /// do something about it.
     pub(crate) nightly_waits: Option<String>,
+}
+
+/// A machine held for shards that run alone, of any job, one after another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QuietHold {
+    pub since: Ts,
+    /// It had other work when the hold began and had to be emptied.
+    pub drained: bool,
 }
 
 impl Engine {
@@ -164,6 +177,28 @@ impl Core {
                 eng.task_job.insert(id.clone(), rec.job.id.clone());
             }
             eng.jobs.insert(rec.job.id.clone(), rec);
+        }
+        for l in self.db.leases().await? {
+            let shard = eng
+                .task(&l.holder)
+                .is_some_and(|t| fleet_sched::state::is_quiet_shard(&t.spec));
+            if shard {
+                let since = self.clock.now();
+                eng.quiet.insert(
+                    l.machine,
+                    QuietHold {
+                        since,
+                        drained: true,
+                    },
+                );
+            }
+        }
+        for m in &self.cfg.machines {
+            if let Some(t) = self.db.kv_get(&format!("last_drain:{}", m.name)).await? {
+                if let Ok(t) = t.parse() {
+                    eng.last_drain.insert(m.name.clone(), t);
+                }
+            }
         }
         for d in self.db.durations().await? {
             eng.history.record(

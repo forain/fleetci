@@ -453,3 +453,112 @@ async fn a_flaky_rerun_of_an_exclusive_command_is_exclusive_too() {
         .iter()
         .all(|(_, s)| s.requirements.exclusive == Exclusive::Quiet));
 }
+
+/// Runs the scheduler until `done` holds.
+async fn until<F: std::future::Future<Output = bool>>(what: &str, f: &Fleet, done: impl Fn() -> F) {
+    for _ in 0..400 {
+        if done().await {
+            return;
+        }
+        f.core.schedule().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("{what}: {:?}", f.offer_log());
+}
+
+fn is_lat(s: &TaskSpec) -> bool {
+    s.commands.iter().any(|c| c.name == "lat")
+}
+
+#[tokio::test]
+async fn exclusive_shards_of_all_jobs_share_one_drain_and_the_next_one_waits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |c| {
+        c.tasks.exclusive_commands = vec!["lat".into()];
+    })
+    .await;
+    // Recorded runs, so that there are estimates.
+    f.set_plan(&["t1", "lat"]);
+    let warm = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.finished(&warm.id).await;
+    let hold = |f: &Fleet| {
+        f.set_hook(|_, s, _| match s.kind {
+            TaskKind::TestShard => Do::Hold,
+            _ => Do::Send,
+        })
+    };
+    hold(&f);
+    f.set_plan(&["t1"]);
+    let busy = f.lane_run(SHA_A, &["x86_64"]).await;
+    let (_, running) = f
+        .offer_where("the busy shard", |_, s| {
+            s.job == busy.id && s.kind == TaskKind::TestShard
+        })
+        .await;
+    let held = || async { events_of(&f.core, "lease.held").await.len() };
+    let before = held().await;
+
+    // Three jobs with one exclusive shard each wait for the desktop.
+    f.set_plan(&["lat"]);
+    let mut jobs = Vec::new();
+    for _ in 0..3 {
+        jobs.push(f.lane_run(SHA_A, &["x86_64"]).await);
+    }
+    until("one hold", &f, || async { held().await == before + 1 }).await;
+    f.release("desktop", &running.id);
+    f.finished(&busy.id).await;
+    for n in 0..3 {
+        let mine = || {
+            let seen: Vec<TaskSpec> = f
+                .offers()
+                .into_iter()
+                .map(|(_, s)| s)
+                .filter(|s| is_lat(s) && jobs.iter().any(|j| j.id == s.job))
+                .collect();
+            seen
+        };
+        until("the next exclusive shard", &f, || async {
+            mine().len() == n + 1
+        })
+        .await;
+        // One at a time.
+        f.core.schedule().await.unwrap();
+        assert_eq!(mine().len(), n + 1);
+        f.release("desktop", &mine()[n].id);
+    }
+    for j in &jobs {
+        assert_eq!(f.finished(&j.id).await.verdict, Some(Verdict::Pass));
+    }
+    f.core.schedule().await.unwrap();
+    assert_eq!(held().await, before + 1, "one hold for all three");
+    assert!(f.core.db().leases().await.unwrap().is_empty());
+
+    // Soon after, the busy desktop is not emptied again ...
+    f.set_plan(&["t1"]);
+    let busy = f.lane_run(SHA_A, &["x86_64"]).await;
+    let (_, running) = f
+        .offer_where("the second busy shard", |_, s| {
+            s.job == busy.id && s.kind == TaskKind::TestShard
+        })
+        .await;
+    f.set_plan(&["lat"]);
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    until("it is planned", &f, || async {
+        let d: JobDetail = get(&f.core, &format!("/api/v1/jobs/{}", job.id))
+            .await
+            .parse();
+        // ... and the time left says so: the pause is half an hour.
+        d.remaining_s.is_some_and(|s| s > 1700)
+    })
+    .await;
+    assert_eq!(held().await, before + 1);
+    // ... but once it is empty by itself it takes the shard at once.
+    f.release("desktop", &running.id);
+    let (_, lat) = f
+        .offer_where("the shard on the empty desktop", |_, s| {
+            s.job == job.id && is_lat(s)
+        })
+        .await;
+    f.release("desktop", &lat.id);
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+}

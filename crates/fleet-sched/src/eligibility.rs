@@ -4,7 +4,7 @@
 //! that is admission (7.2.2).
 
 use crate::skip::SkipLists;
-use crate::state::{HostState, QueuedTask};
+use crate::state::{is_quiet_shard, HostState, QueuedTask};
 use crate::SchedError;
 use fleet_proto::{
     Accel, Arch, Exclusive, ImagePolicy, MachineId, MachineState, MachineTag, TaskId, TaskKind,
@@ -148,6 +148,28 @@ pub fn eligible(
     skips: &SkipLists,
     now: Ts,
 ) -> Result<Eligible, Ineligible> {
+    check(task, host, skips, now, false)
+}
+
+/// [`eligible`] for a host that empties for shards that run alone, or runs
+/// one: those shards and their lease are overlooked. The caller decides
+/// whether the task ends before the host is empty or waits for them.
+pub(crate) fn eligible_beside_drain(
+    task: &QueuedTask,
+    host: &HostState,
+    skips: &SkipLists,
+    now: Ts,
+) -> Result<Eligible, Ineligible> {
+    check(task, host, skips, now, true)
+}
+
+fn check(
+    task: &QueuedTask,
+    host: &HostState,
+    skips: &SkipLists,
+    now: Ts,
+    beside_drain: bool,
+) -> Result<Eligible, Ineligible> {
     let spec = &task.spec;
     let req = &spec.requirements;
 
@@ -169,7 +191,12 @@ pub fn eligible(
     }
     // A quiet lease shuts the host for everything else; so does a device
     // lease, because the machine is about to leave for its device boot.
-    if let Some(l) = host.live_leases(now).find(|l| l.holder != spec.id) {
+    // Shards that run alone share theirs: they run one after the other.
+    let quiet = is_quiet_shard(spec);
+    if let Some(l) = host
+        .live_leases(now)
+        .find(|l| l.holder != spec.id && !(l.shards && (quiet || beside_drain)))
+    {
         return Err(Ineligible::LeaseHeld {
             kind: l.kind,
             holder: l.holder.clone(),
@@ -178,11 +205,11 @@ pub fn eligible(
     // The same while such a task runs there, lease or not: it may have
     // started at once on an idle host.
     let alone = |s: &fleet_proto::TaskSpec| s.requirements.exclusive != Exclusive::None;
-    if let Some(t) = host
-        .active
-        .iter()
-        .find(|t| alone(&t.spec) && t.spec.id != spec.id)
-    {
+    if let Some(t) = host.active.iter().find(|t| {
+        alone(&t.spec)
+            && t.spec.id != spec.id
+            && !((quiet || beside_drain) && is_quiet_shard(&t.spec))
+    }) {
         return Err(Ineligible::LeaseHeld {
             kind: t.spec.requirements.exclusive,
             holder: t.spec.id.clone(),
@@ -527,6 +554,8 @@ mod tests {
                 kind,
                 holder: "perf".into(),
                 expires: NOW + 600,
+                since: 0,
+                shards: false,
             });
             // Everything else is shut out, whatever its priority.
             for class in [

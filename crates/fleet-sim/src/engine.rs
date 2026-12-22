@@ -26,6 +26,7 @@ use fleet_proto::*;
 use fleet_queue::{Action, Event, LaneMerge, MergeOutcome, NewEntry, Queue, QueueConfig, StageId};
 use fleet_sched::estimate::task_history_name;
 use fleet_sched::ledger::expected_boots;
+use fleet_sched::state::is_quiet_shard;
 use fleet_sched::{
     admit, eligible, flaky_rerun_host, infra_retry, plan_shards_for_classes, Adjust, Attempt,
     AttemptOutcome, CommandVerdict, Decision, FlakyHost, HeldLease, HostClass, HostState,
@@ -183,6 +184,12 @@ struct Host {
     stall: u32,
     dead_since: Option<Ts>,
     leases: Vec<HeldLease>,
+    /// The lease for shards that run alone made the machine drain.
+    drained: bool,
+    last_drain: Option<Ts>,
+    /// Guest-slot seconds left empty while the machine drained.
+    drain_idle_s: f64,
+    drains: u32,
     local: Vec<LocalArtifact>,
     active: Vec<usize>,
     busy_s: f64,
@@ -230,6 +237,19 @@ pub struct JobView {
     pub truth_failing: bool,
     /// Ground truth: planned commands that never really ran and passed.
     pub truth_missing: usize,
+}
+
+/// Shards that run alone, over a whole run.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct QuietReport {
+    /// Times a machine with work on it was emptied for them.
+    pub drains: u32,
+    /// Guest-slot seconds that stayed empty on machines held for them.
+    pub idle_slot_s: f64,
+    /// From a job's arrival to the start of such a shard, at most.
+    pub max_wait_s: f64,
+    /// Starts beside such a shard. Anything but 0 is a fault.
+    pub not_alone: u32,
 }
 
 /// One queue entry at the end of a run.
@@ -290,6 +310,11 @@ pub struct Sim {
     pub(crate) idle_flag_s: BTreeMap<(String, String), f64>,
     pub(crate) held_back_s: BTreeMap<(String, String), f64>,
     pub(crate) max_wait: (f64, String),
+    /// The longest time from a job's arrival to the start of one of its
+    /// shards that run alone.
+    pub(crate) quiet_wait_s: f64,
+    /// Starts beside a shard that should run alone. Must stay 0.
+    pub(crate) not_alone: u32,
     pub(crate) alerts: Vec<String>,
     pub(crate) ledger_lines: u64,
     pub(crate) batch_jobs: u64,
@@ -386,6 +411,10 @@ impl Sim {
                 stall: 0,
                 dead_since: None,
                 leases: vec![],
+                drained: false,
+                last_drain: None,
+                drain_idle_s: 0.0,
+                drains: 0,
                 local: vec![],
                 active: vec![],
                 busy_s: 0.0,
@@ -439,6 +468,8 @@ impl Sim {
             idle_flag_s: BTreeMap::new(),
             held_back_s: BTreeMap::new(),
             max_wait: (0.0, String::new()),
+            quiet_wait_s: 0.0,
+            not_alone: 0,
             alerts: vec![],
             ledger_lines: 0,
             batch_jobs: 0,
@@ -508,6 +539,9 @@ impl Sim {
                     h.busy_s += dt;
                 }
                 h.guest_s += f64::from(guests) * dt;
+                if h.leases.iter().any(|l| l.shards) {
+                    h.drain_idle_s += f64::from(h.m.max_guests.saturating_sub(guests)) * dt;
+                }
             }
             for (h, why) in &self.idle_now {
                 let key = (self.hosts[*h].m.name.clone(), why.clone());
@@ -519,6 +553,16 @@ impl Sim {
             }
         }
         self.now = t;
+    }
+
+    /// What the shards that run alone cost.
+    pub fn quiet_report(&self) -> QuietReport {
+        QuietReport {
+            drains: self.hosts.iter().map(|h| h.drains).sum(),
+            idle_slot_s: self.hosts.iter().map(|h| h.drain_idle_s).sum(),
+            max_wait_s: self.quiet_wait_s,
+            not_alone: self.not_alone,
+        }
     }
 
     /// Runs until nothing is left to do.
@@ -586,6 +630,8 @@ impl Sim {
                         kind: Exclusive::Quiet,
                         holder: TaskId::new(format!("perf-quiet-{i}")),
                         expires: end,
+                        since: self.now,
+                        shards: false,
                     }),
                 }
             }
@@ -791,6 +837,7 @@ impl Sim {
             leases: h.leases.clone(),
             local_artifacts: h.local.clone(),
             transfer_s: m.transfer_s,
+            last_drain: h.last_drain,
         }
     }
 
@@ -864,6 +911,7 @@ impl Sim {
         for d in &plan.decisions {
             changed |= self.apply(d);
         }
+        changed |= self.release_strays(&plan);
         // Balance metrics, from the scheduler's own answers.
         for m in &plan.idle_while_work_waits {
             let h = self.host_ix[m.as_str()];
@@ -917,6 +965,37 @@ impl Sim {
         changed
     }
 
+    /// Opens the machines that no shard waits for any more, like the server.
+    fn release_strays(&mut self, plan: &fleet_sched::Plan) -> bool {
+        let mut changed = false;
+        for h in 0..self.hosts.len() {
+            let Some(l) = self.hosts[h].leases.iter().find(|l| l.shards) else {
+                continue;
+            };
+            let name = &self.hosts[h].m.name;
+            let wanted = self.task_ix.get(&l.holder).is_some_and(|&i| {
+                let t = &self.tasks[i];
+                match t.state {
+                    TState::Running => t.host == Some(h),
+                    TState::Queued => plan
+                        .waiting_for(l.holder.as_str())
+                        .and_then(|w| w.intended.as_ref())
+                        .is_some_and(|m| m.as_str() == name),
+                    _ => false,
+                }
+            });
+            if !wanted {
+                let host = &mut self.hosts[h];
+                host.leases.retain(|l| !l.shards);
+                if host.drained {
+                    host.last_drain = Some(self.now);
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn apply(&mut self, d: &Decision) -> bool {
         match d {
             Decision::Place {
@@ -936,7 +1015,12 @@ impl Sim {
                 self.queued.remove(&i);
                 self.tasks[i].host = Some(h);
                 self.tasks[i].accel = *accel;
-                self.hosts[h].active.push(i);
+                // Like the server: a shard that runs alone takes no room on
+                // its host while the host gets the images.
+                let prepares = matches!(image, ImageSource::BuildHere | ImageSource::Transfer);
+                if !(prepares && is_quiet_shard(&self.tasks[i].spec)) {
+                    self.hosts[h].active.push(i);
+                }
                 let needs = match (self.tasks[i].purpose, image) {
                     (Purpose::Fetch, _) => None,
                     (_, ImageSource::BuildHere | ImageSource::Transfer) => self.tasks[i]
@@ -981,8 +1065,34 @@ impl Sim {
                 self.fail_job_infra(j, format!("scheduler error: {error}"));
                 true
             }
-            Decision::Preempt { .. } | Decision::Lease { .. } => {
-                // The simulator runs no soak and no exclusive tasks.
+            Decision::Lease {
+                task,
+                machine,
+                kind,
+            } => {
+                let h = self.host_ix[machine.as_str()];
+                if let Some(l) = self.hosts[h].leases.iter_mut().find(|l| l.shards) {
+                    l.holder = task.clone();
+                    return false;
+                }
+                let busy = self.hosts[h]
+                    .active
+                    .iter()
+                    .any(|&i| !is_quiet_shard(&self.tasks[i].spec));
+                let host = &mut self.hosts[h];
+                host.drained = busy;
+                host.drains += u32::from(busy);
+                host.leases.push(HeldLease {
+                    kind: *kind,
+                    holder: task.clone(),
+                    expires: Ts::MAX,
+                    since: self.now,
+                    shards: true,
+                });
+                false
+            }
+            Decision::Preempt { .. } => {
+                // The simulator runs no soak tasks.
                 self.unsupported += 1;
                 false
             }
@@ -1061,6 +1171,18 @@ impl Sim {
         let m = self.hosts[h].m.clone();
         let purpose = self.tasks[i].purpose;
         let mut end_frac = 1.0;
+        if is_quiet_shard(&self.tasks[i].spec) {
+            let waited = (self.now - self.jobs[self.tasks[i].job].created) as f64;
+            self.quiet_wait_s = self.quiet_wait_s.max(waited);
+            let others = self.hosts[h].active.len() > 1;
+            self.not_alone += u32::from(others);
+        } else if self.hosts[h]
+            .active
+            .iter()
+            .any(|&o| self.tasks[o].state == TState::Running && is_quiet_shard(&self.tasks[o].spec))
+        {
+            self.not_alone += 1;
+        }
         let run_s = match purpose {
             Purpose::Plan => self.cfg.plan_s,
             Purpose::Fetch => {
@@ -1301,7 +1423,14 @@ impl Sim {
                 .iter()
                 .any(|a| a.key == key && a.arch == arch);
             let job = self.tasks[i].job;
-            if has {
+            if has && is_quiet_shard(&self.tasks[i].spec) {
+                // Its images are there: now it waits for an empty host.
+                let t = &mut self.tasks[i];
+                t.state = TState::Queued;
+                t.host = None;
+                t.need = None;
+                self.queued.insert(i);
+            } else if has {
                 self.start(i);
             } else if self.hosts[h].m.receives_images {
                 self.ensure_fetch(h, &key, arch, job);
@@ -1511,8 +1640,18 @@ impl Sim {
                     .unwrap_or_default()
             };
             let classes = self.shard_classes(arch);
-            let cut =
-                plan_shards_for_classes(&planned, &classes, &self.st.skips, &self.st.estimator());
+            let (alone, others): (Vec<_>, Vec<_>) = planned
+                .iter()
+                .cloned()
+                .partition(|c| self.jobs[j].input.exclusive.contains(&c.name));
+            let cut = [alone, others]
+                .into_iter()
+                .filter(|c| !c.is_empty() || planned.is_empty())
+                .map(|c| {
+                    plan_shards_for_classes(&c, &classes, &self.st.skips, &self.st.estimator())
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|v| v.into_iter().flatten().collect::<Vec<_>>());
             self.jobs[j].legs.entry(arch).or_default().planned = planned;
             match cut {
                 Ok(per_class) => {
@@ -1559,6 +1698,12 @@ impl Sim {
         );
         self.tasks[i].excluded = excluded;
         self.tasks[i].avoid = avoid;
+        if names
+            .iter()
+            .all(|n| self.jobs[j].input.exclusive.contains(n))
+        {
+            self.tasks[i].spec.requirements.exclusive = Exclusive::Quiet;
+        }
         let leg = self.jobs[j].legs.entry(arch).or_default();
         for n in names {
             leg.held_by.insert(n, i);
@@ -2082,6 +2227,7 @@ impl Sim {
             }
         }
         let input = JobInput {
+            exclusive: BTreeSet::new(),
             name: format!("batch-{}[{}]", stage.0, lanes.join(" ")),
             arrival: self.now,
             kind: JobKind::QueueBatch,

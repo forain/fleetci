@@ -18,7 +18,8 @@ use fleet_sched::estimate::task_history_name;
 use fleet_sched::ledger::{CommandVerdict, LedgerOutcome, ShardReport};
 use fleet_sched::{
     flaky_rerun_host, infra_retry, median, plan_shards, plan_shards_for_classes, Attempt,
-    Estimator, FlakyHost, HostClass, RetryDecision, SettledSkip, ShardClass, SpeedClass,
+    Estimator, FlakyHost, FlakyHostChoice, HostClass, RetryDecision, SettledSkip, ShardClass,
+    SpeedClass,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1574,17 +1575,16 @@ impl Core {
                            "commands": cmds.iter().map(|c| &c.name).collect::<Vec<_>>()}),
                 )
                 .await?;
-                self.make_shards(
-                    eng,
-                    job_id,
-                    leg_name,
-                    cmds,
-                    vec![],
-                    Some(choice.machine().clone()),
-                    true,
-                    now,
-                )
-                .await?;
+                // One that runs alone is only tied to a machine that is empty
+                // now; else it joins the others wherever they run next.
+                let pin = (!alone
+                    || matches!(
+                        choice,
+                        FlakyHostChoice::SameHost(_) | FlakyHostChoice::SameClass(_)
+                    ))
+                .then(|| choice.machine().clone());
+                self.make_shards(eng, job_id, leg_name, cmds, vec![], pin, true, now)
+                    .await?;
             }
         }
         if !idle {
@@ -1997,7 +1997,9 @@ impl Core {
             }
         }
         for l in self.db.leases().await? {
-            if rec.tasks.contains_key(&l.holder) {
+            // A machine held for shards that run alone is opened by the next
+            // scheduling pass, unless shards of other jobs wait for it.
+            if rec.tasks.contains_key(&l.holder) && !eng.quiet.contains_key(&l.machine) {
                 self.db.drop_lease(&l.resource).await?;
                 self.emit_full(
                     "lease.released",

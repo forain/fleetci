@@ -87,6 +87,7 @@ fn host(
         leases: vec![],
         local_artifacts: vec![],
         transfer_s: None,
+        last_drain: None,
     }
 }
 

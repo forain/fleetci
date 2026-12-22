@@ -53,6 +53,9 @@ pub struct SchedConfig {
     /// host would be empty within this many seconds. Until then the host
     /// goes on taking work, so a long build does not idle it.
     pub quiet_drain_max_s: f64,
+    /// A machine emptied for such shards is not emptied again for this many
+    /// seconds. When it is empty by itself it takes them at any time.
+    pub quiet_pause_s: i64,
     /// ... but a job older than this many seconds waits no longer for such
     /// a moment and keeps new work off the host at once.
     pub quiet_patience_s: i64,
@@ -215,6 +218,7 @@ impl Default for SchedConfig {
             flaky_max_reruns: 2,
             max_replans: 3,
             quiet_drain_max_s: 900.0,
+            quiet_pause_s: 1800,
             quiet_patience_s: 3600,
             default_transfer_s: 60.0,
             min_remaining_s: 30.0,

@@ -34,6 +34,9 @@ pub struct JobInput {
     pub arches: Vec<Arch>,
     /// What `runtests --list` gives at the job's sha, per architecture.
     pub commands: BTreeMap<Arch, Vec<PlannedCommand>>,
+    /// Commands that run while nothing else runs on their machine.
+    #[serde(default)]
+    pub exclusive: BTreeSet<String>,
     /// Ground truth: commands that fail every time.
     pub failing: BTreeSet<(Arch, String)>,
     /// Ground truth: commands that fail their first `n` runs, then pass.
@@ -55,6 +58,7 @@ impl JobInput {
             kind,
             arches: arches.to_vec(),
             commands: arches.iter().map(|a| (*a, list.clone())).collect(),
+            exclusive: BTreeSet::new(),
             failing: BTreeSet::new(),
             flaky: BTreeMap::new(),
             sha: synth_sha(name),
@@ -253,6 +257,7 @@ impl Workload {
                 kind: JobKind::LaneRun,
                 arches: vec![j.arch],
                 commands: [(j.arch, picked.iter().map(|&k| pool[k].clone()).collect())].into(),
+                exclusive: BTreeSet::new(),
                 failing: BTreeSet::new(),
                 flaky: BTreeMap::new(),
                 priority: 0,

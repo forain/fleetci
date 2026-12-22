@@ -420,3 +420,51 @@ fn an_overflow_builder_helps_when_warm_and_changes_nothing_when_cold() {
         );
     }
 }
+
+/// (last job done, mean job, flagged idle host-seconds, quiet report)
+fn exclusives(seed: u64, n: usize, alone: bool) -> (f64, f64, f64, fleet_sim::engine::QuietReport) {
+    let mut s = fleet_sim::scenario::exclusives(n, alone);
+    s.config.seed = seed;
+    let sim = s.run();
+    assert_eq!((s.check)(&sim), Vec::<String>::new());
+    let jobs = sim.jobs();
+    let end = jobs.iter().map(|j| j.finished.unwrap()).max().unwrap();
+    let start = jobs.iter().map(|j| j.created).min().unwrap();
+    let walls: f64 = jobs
+        .iter()
+        .map(|j| (j.finished.unwrap() - j.created) as f64)
+        .sum();
+    (
+        (end - start) as f64,
+        walls / jobs.len() as f64,
+        sim.idle_report().flagged_host_seconds,
+        sim.quiet_report(),
+    )
+}
+
+/// Before the drains were shared, eight jobs at once ended 16 to 65 % later
+/// for their two commands of 15 s that run alone, with 15 to 17 drains.
+#[test]
+fn commands_that_run_alone_cost_little_with_many_jobs() {
+    for (n, seeds) in [(1, 3), (8, 3)] {
+        for seed in 1..=seeds {
+            let off = exclusives(seed, n, false);
+            let on = exclusives(seed, n, true);
+            println!(
+                "{n} jobs seed {seed}: end {:.0} -> {:.0}, mean {:.0} -> {:.0}, idle {:.0} -> {:.0}, {:?}",
+                off.0, on.0, off.1, on.1, off.2, on.2, on.3
+            );
+            assert!(on.0 <= off.0 * 1.05, "end {} against {}", on.0, off.0);
+            assert!(on.1 <= off.1 * 1.05, "mean {} against {}", on.1, off.1);
+            assert!(on.2 <= off.2 + 60.0, "machines idle while work waits");
+            // The bound of the scheduler's plan(): the longer of patience
+            // (3600 s) and pause (1800 s), the longest task that runs then,
+            // and the shards that run alone before it.
+            let cfg = fleet_sched::SchedConfig::default();
+            let bound =
+                cfg.quiet_patience_s.max(cfg.quiet_pause_s) as f64 + 900.0 + n as f64 * 60.0;
+            assert!(on.3.max_wait_s <= bound, "{:?}", on.3);
+            assert!(on.3.drains <= 2 * (1 + on.0 as u32 / 1800), "{:?}", on.3);
+        }
+    }
+}
