@@ -76,6 +76,8 @@ pub fn fleet_config(dir: &Path) -> ServerConfig {
     let mut cfg = config(dir, &[]);
     cfg.machines = fleet_machines();
     cfg.tasks.default_suites = vec!["boot".into()];
+    // Tests of the sweep want only the rules they set up.
+    cfg.artifacts.keep_recent = 0;
     cfg.tokens.push(TokenConfig {
         user: "other".into(),
         token: OTHER_TOKEN.into(),

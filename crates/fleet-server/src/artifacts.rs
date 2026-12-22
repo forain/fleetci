@@ -33,7 +33,7 @@ use fleet_proto::{Arch, ArtifactKind, ArtifactRecord, BuildKey, MachineId};
 use futures_util::StreamExt;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -217,7 +217,21 @@ impl Core {
         keep.extend(self.keys_in_use().await.into_iter().map(|(_, k)| k));
         let root = self.cfg.artifact_dir();
         let mut evicted = Vec::new();
-        for a in self.db.artifacts(None, None).await? {
+        let all = self.db.artifacts(None, None).await?;
+        let mut newest: Vec<_> = all
+            .iter()
+            .filter(|a| a.view.gc_state != "evicted")
+            .collect();
+        newest.sort_by_key(|a| std::cmp::Reverse(a.view.created));
+        let mut kept: BTreeMap<(Arch, Option<String>), u32> = BTreeMap::new();
+        for a in newest {
+            let n = kept.entry((a.view.arch, a.view.board.clone())).or_default();
+            if *n < self.cfg.artifacts.keep_recent {
+                *n += 1;
+                keep.insert(a.view.key.clone());
+            }
+        }
+        for a in all {
             if a.view.gc_state != "live" || keep.contains(&a.view.key) {
                 continue;
             }

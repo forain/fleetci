@@ -477,6 +477,72 @@ async fn path_components_are_validated_before_the_filesystem_is_touched() {
     );
 }
 
+async fn store_image(core: &Arc<Core>, key: &str) {
+    let base = format!("/worker/v1/artifacts/{key}/aarch64/-");
+    assert_eq!(
+        raw(
+            core,
+            "PUT",
+            &format!("{base}/files/disk.img"),
+            key.as_bytes()
+        )
+        .await,
+        StatusCode::OK
+    );
+    let dir = core
+        .config()
+        .artifact_dir()
+        .join(key)
+        .join("aarch64")
+        .join("-")
+        .join("files");
+    let rec = ArtifactRecord {
+        key: BuildKey::new(key),
+        arch: Arch::Aarch64,
+        board: None,
+        kind: ArtifactKind::ImageSet,
+        built_on: "mac".into(),
+        files: vec![ArtifactFile {
+            path: "disk.img".into(),
+            size: 16,
+            sha256: sha256_file(&dir.join("disk.img")).unwrap(),
+        }],
+        kernel_tag: None,
+    };
+    let s = raw(
+        core,
+        "PUT",
+        &format!("{base}/record"),
+        &serde_json::to_vec(&rec).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_newest_image_sets_stay_as_a_base_for_transfers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.artifacts.keep_recent = 2;
+    let f = Fleet::start_with(tmp.path(), cfg, &["mac", "pi1"], T0).await;
+    let keys = ["1111111111111111", "2222222222222222", "3333333333333333"];
+    for key in keys {
+        store_image(&f.core, key).await;
+        f.advance(5).await;
+    }
+    // Nothing else holds any of them: the oldest goes, the two newest stay.
+    f.core.gc_artifacts().await.unwrap();
+    let left: Vec<String> = get(&f.core, "/api/v1/artifacts")
+        .await
+        .parse::<Vec<ArtifactView>>()
+        .iter()
+        .filter(|a| a.gc_state == "live")
+        .map(|a| a.key.to_string())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(!left.contains(&keys[0].to_string()), "{left:?}");
+}
+
 #[tokio::test]
 async fn the_store_gc_keeps_main_pinned_and_referenced_keys() {
     let tmp = tempfile::tempdir().unwrap();
@@ -490,45 +556,7 @@ async fn the_store_gc_keeps_main_pinned_and_referenced_keys() {
         "4444444444444444",
     ];
     for key in keys {
-        let base = format!("/worker/v1/artifacts/{key}/aarch64/-");
-        assert_eq!(
-            raw(
-                &core,
-                "PUT",
-                &format!("{base}/files/disk.img"),
-                key.as_bytes()
-            )
-            .await,
-            StatusCode::OK
-        );
-        let dir = core
-            .config()
-            .artifact_dir()
-            .join(key)
-            .join("aarch64")
-            .join("-")
-            .join("files");
-        let rec = ArtifactRecord {
-            key: BuildKey::new(key),
-            arch: Arch::Aarch64,
-            board: None,
-            kind: ArtifactKind::ImageSet,
-            built_on: "mac".into(),
-            files: vec![ArtifactFile {
-                path: "disk.img".into(),
-                size: 16,
-                sha256: sha256_file(&dir.join("disk.img")).unwrap(),
-            }],
-            kernel_tag: None,
-        };
-        let s = raw(
-            &core,
-            "PUT",
-            &format!("{base}/record"),
-            &serde_json::to_vec(&rec).unwrap(),
-        )
-        .await;
-        assert_eq!(s, StatusCode::OK);
+        store_image(&core, key).await;
     }
     // 1 is a key of main, 2 is pinned, 3 is the key of a job that still runs.
     core.db()

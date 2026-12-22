@@ -337,6 +337,9 @@ pub struct ArtifactConfig {
     pub dir: Option<PathBuf>,
     /// Keys of main kept per architecture (design 10.5).
     pub keep_main_keys: u32,
+    /// Newest image sets to keep per arch and board, whatever their commit:
+    /// the next transfer sends only the blocks these lack.
+    pub keep_recent: u32,
 }
 
 impl Default for ArtifactConfig {
@@ -344,6 +347,7 @@ impl Default for ArtifactConfig {
         Self {
             dir: None,
             keep_main_keys: 5,
+            keep_recent: 2,
         }
     }
 }

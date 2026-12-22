@@ -120,6 +120,7 @@ depth           = 2
 # The server's artifact store (design 10.5). Default dir: <state_dir>/artifacts.
 [artifacts]
 keep_main_keys = 5
+keep_recent    = 2     # newest image sets per arch: the base of delta transfers
 
 # Lane hygiene and the push gate (design 12.2, 12.6). Leave this section out
 # to use the built-in patterns; setting a list replaces the built-in one.
