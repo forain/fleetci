@@ -29,6 +29,8 @@ struct Harness {
     run: Option<JoinHandle<anyhow::Result<()>>>,
     shim: Option<PathBuf>,
     hooks: Option<std::sync::Arc<dyn TaskHooks>>,
+    trim: Vec<String>,
+    headroom_mb: u64,
 }
 
 impl Harness {
@@ -52,6 +54,8 @@ impl Harness {
             run: None,
             shim,
             hooks: None,
+            trim: vec![],
+            headroom_mb: 0,
         };
         h.start().await;
         h
@@ -72,6 +76,7 @@ impl Harness {
         o.disk_floor_gb = 0;
         o.shim = self.shim.clone();
         o.tmp_dir = Some(self.tmp_dir());
+        o.trim_command = self.trim.clone();
         if let Some(h) = &self.hooks {
             o.hooks = h.clone();
         }
@@ -110,7 +115,7 @@ impl Harness {
             max_parallel_builds: 2,
             reserved_cpus: 0,
             disk_floor_gb: 0,
-            disk_headroom_mb: 0,
+            disk_headroom_mb: self.headroom_mb,
             farm_roots: vec![self.farm.to_str().unwrap().to_string()],
             protected_paths: vec![],
             never_reboot: false,
@@ -1278,4 +1283,48 @@ fn how_an_orphaned_qemu_ended_is_reported() {
         out.contains("QEMU crashed in its cleanup") && !out.contains("died under"),
         "{out}"
     );
+}
+
+/// Writes down when the cache was to be cut down.
+struct GcLog(PathBuf);
+
+impl TaskHooks for GcLog {
+    fn gc(
+        &self,
+        _: &fleet_worker::guard::FsGuard,
+        _: &[BuildKey],
+        _: fleet_worker::workspace::CacheNeed,
+    ) {
+        use std::io::Write;
+        let mut f = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&self.0)
+            .unwrap();
+        writeln!(f, "evict").unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_without_room_for_a_task_is_trimmed_after_the_eviction() {
+    let mut h = Harness::new().await;
+    h.crash().await;
+    let log = h.farm.parent().unwrap().join("log");
+    h.hooks = Some(std::sync::Arc::new(GcLog(log.clone())));
+    let script = "echo trim >> \"$1\"";
+    h.trim = ["sh", "-c", script, "sh", log.to_str().unwrap()]
+        .map(String::from)
+        .to_vec();
+    // Room enough: neither.
+    h.start().await;
+    let _peer = h.connect().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!log.exists());
+    h.crash().await;
+    // No disk has this much.
+    h.headroom_mb = 1 << 40;
+    h.start().await;
+    let _peer = h.connect().await;
+    let read = || std::fs::read_to_string(&log).unwrap_or_default();
+    eventually("evicted, then trimmed", || read() == "evict\ntrim\n").await;
 }

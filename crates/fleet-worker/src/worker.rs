@@ -17,6 +17,7 @@ use crate::outbox::Outbox;
 use crate::scrub::Scrubber;
 use crate::tmpfiles;
 use crate::transport::{Connection, Connector};
+use crate::trim::Trimmer;
 use crate::workspace::{self, CacheNeed, NoHooks, TaskHooks, Workspace};
 use fleet_proto::{
     InfraCause, MachineId, MachineInfo, MachinePolicy, ScrubConfig, ServerMsg, Snapshot, TaskId,
@@ -58,6 +59,9 @@ pub struct WorkerOptions {
     /// a worker restart with their exit status; without it, tasks found
     /// running after a restart are stopped and reported as `worker-lost`.
     pub shim: Option<PathBuf>,
+    /// See [`crate::trim`]. Empty: off.
+    pub trim_command: Vec<String>,
+    pub trim_timeout: Duration,
     /// Tasks may dump core.
     pub core_dumps: bool,
     /// Where the harness leaves files by fixed name, to be cleaned up after
@@ -88,6 +92,8 @@ impl WorkerOptions {
             is_laptop: false,
             scope: ScopeMode::Never,
             shim: None,
+            trim_command: Vec::new(),
+            trim_timeout: Duration::from_secs(300),
             core_dumps: false,
             tmp_dir: None,
             kill_grace: Duration::from_secs(10),
@@ -293,6 +299,10 @@ pub struct Worker {
     draining: bool,
     /// When the artifact cache was last collected for low disk.
     lowdisk_gc_at: Option<Instant>,
+    /// Held while a pass runs: it may wait for a trim, and what that frees
+    /// has to be seen before more of the cache goes.
+    lowdisk_gc: Arc<std::sync::Mutex<()>>,
+    trim: Option<Arc<Trimmer>>,
     stopping: bool,
     events_tx: mpsc::Sender<Event>,
     events_rx: mpsc::Receiver<Event>,
@@ -327,6 +337,7 @@ impl Worker {
             },
             disk_floor_gb: opts.disk_floor_gb,
         };
+        let trim = Trimmer::new(&opts.trim_command, opts.trim_timeout).map(Arc::new);
         let (monitor_cfg, mcfg_rx) = watch::channel(mcfg);
         let groups = TaskGroups::default();
         let probe = opts
@@ -373,6 +384,8 @@ impl Worker {
             finished: Vec::new(),
             draining: false,
             lowdisk_gc_at: None,
+            lowdisk_gc: Arc::default(),
+            trim,
             stopping: false,
             events_tx,
             events_rx,
@@ -936,7 +949,29 @@ impl Worker {
             .collect();
         let hooks = self.opts.hooks.clone();
         let guard = self.guard.clone();
-        tokio::task::spawn_blocking(move || hooks.gc(&guard, &pinned, need));
+        let (floor_mb, headroom_mb) = (self.disk_floor_gb as u64 * 1024, self.disk_headroom_mb);
+        let (pass, trim) = (self.lowdisk_gc.clone(), self.trim.clone());
+        tokio::task::spawn_blocking(move || {
+            let _one = match pass.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            // Measured now: the last sample can be from before a trim.
+            let short = || {
+                guard.roots().iter().enumerate().any(|(i, r)| {
+                    let want = floor_mb + if i == 0 { headroom_mb } else { 0 };
+                    crate::metrics::disk_free(r).is_some_and(|d| d.free_mb < want)
+                })
+            };
+            if !short() {
+                return;
+            }
+            hooks.gc(&guard, &pinned, need);
+            if let Some(t) = trim.filter(|_| short()) {
+                t.run();
+            }
+        });
     }
 
     fn begin_shutdown(&mut self) {

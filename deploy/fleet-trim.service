@@ -1,0 +1,9 @@
+# Started by fleet-trim.path; see there.
+
+[Unit]
+Description=Trim the FleetCI work volume
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/fstrim FLEET/work/cache
+TimeoutStartSec=300

@@ -1,0 +1,17 @@
+# For a worker whose unit has NoNewPrivileges=yes: it asks for a trim by
+# touching a file, and root does it. Install as root with fleet-trim.service,
+# after replacing FLEET in both:
+#   cp fleet-trim.path fleet-trim.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now fleet-trim.path
+# and in worker.toml, above the first [table]:
+#   trim_command = ["touch", "FLEET/state/trim-request"]
+# How the trim went is then in the journal of fleet-trim.service.
+
+[Unit]
+Description=FleetCI worker asks for a trim of its work volume
+
+[Path]
+PathChanged=FLEET/state/trim-request
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,7 @@
 # every image copy in full. Create it once, with the worker stopped:
 #   truncate -s 60G FLEET/volume.img && mkfs.xfs -m reflink=1 -L fleetvol FLEET/volume.img
 # FLEET is the worker's folder; ws and cache are the workspaces and the image cache.
+# `discard` does not return everything: see fleet-trim.sudoers.example.
 FLEET/volume.img FLEET/volume     xfs  loop,noatime,discard,nofail 0 0
 FLEET/volume/ws    FLEET/work/ws    none bind,nofail,x-systemd.requires-mounts-for=FLEET/volume 0 0
 FLEET/volume/cache FLEET/work/cache none bind,nofail,x-systemd.requires-mounts-for=FLEET/volume 0 0

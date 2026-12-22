@@ -56,6 +56,7 @@ pub mod store;
 pub mod tasks;
 pub mod tmpfiles;
 pub mod transport;
+pub mod trim;
 pub mod worker;
 pub mod workspace;
 

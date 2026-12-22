@@ -1,0 +1,11 @@
+# Lets the worker trim its work volume (work-volume.fstab.example) and nothing
+# else. Install as root, after replacing FARMUSER and FLEET:
+#   visudo -c -f fleet-trim.sudoers.example
+#   install -m 440 fleet-trim.sudoers.example /etc/sudoers.d/fleet-trim
+# and in worker.toml, above the first [table], the very same command:
+#   trim_command = ["sudo", "-n", "/usr/bin/fstrim", "FLEET/work/cache"]
+# A worker that is root (pi2) needs no sudo:
+#   trim_command = ["fstrim", "/opt/fleet/work/cache"]
+# Under a unit with NoNewPrivileges=yes (fleet-worker-system.service) sudo
+# cannot work: use fleet-trim.path and fleet-trim.service instead.
+FARMUSER ALL=(root) NOPASSWD: /usr/bin/fstrim FLEET/work/cache

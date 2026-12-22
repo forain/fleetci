@@ -50,6 +50,12 @@ cargo build --release
    and `ca issue <machine>` for every worker.
 3. **Services:** `deploy/` has systemd units, a macOS LaunchAgent and the setup
    of a work volume that shares unchanged blocks between image copies.
+4. **Work volume on a loop file:** deleted images do not give all their room
+   back to the host's disk. Set `trim_command` in `worker.toml` (off by
+   default) and allow it with `deploy/fleet-trim.sudoers.example`, or with
+   `deploy/fleet-trim.path` and `.service` where the worker may not use sudo.
+   It runs when the disk still lacks room for a task after old images were
+   removed, at most once an hour.
 
 Workers authenticate with their certificate (mutual TLS). The web page and the
 API are plain HTTP: reading needs no login, changes need a token. Keep both on

@@ -53,6 +53,15 @@ pub struct WorkerConfig {
     /// is in the task's log either way.
     #[serde(default)]
     pub core_dumps: bool,
+    /// Gives freed blocks of the work volume back to the host's disk, e.g.
+    /// `["sudo", "-n", "/usr/bin/fstrim", "<farm>/fleet/work/cache"]`. Run
+    /// after the image cache was cut down and the disk still lacks room for
+    /// a task, at most once an hour. Empty: off.
+    #[serde(default)]
+    pub trim_command: Vec<String>,
+    /// The worker waits no longer than this for it.
+    #[serde(default = "default_trim_timeout")]
+    pub trim_timeout_s: u64,
     /// Host settings of the real task kinds (plan, build, test, fetch).
     /// Without this table the worker only runs tasks that carry an argv.
     #[serde(default)]
@@ -61,6 +70,9 @@ pub struct WorkerConfig {
 
 fn default_floor() -> u32 {
     20
+}
+fn default_trim_timeout() -> u64 {
+    300
 }
 fn default_grace() -> u64 {
     10
@@ -152,6 +164,8 @@ impl WorkerConfig {
         o.is_pi = self.is_pi;
         o.is_laptop = self.is_laptop;
         o.scope = self.systemd_scope;
+        o.trim_command = self.trim_command.clone();
+        o.trim_timeout = std::time::Duration::from_secs(self.trim_timeout_s);
         o.core_dumps = self.core_dumps;
         o.kill_grace = std::time::Duration::from_secs(self.kill_grace_s);
         o
