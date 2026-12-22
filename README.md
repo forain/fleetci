@@ -1,0 +1,80 @@
+# FleetCI
+
+A small build, test and merge-queue service for a handful of machines at home,
+written in Rust. It builds [LeandrOS](https://github.com/forain/leandros)
+images, boots them in QEMU, spreads the tests over every machine that can run
+them, and decides which branches may merge.
+
+One server keeps the state. One worker runs on each machine (Linux or macOS,
+x86_64 or arm64) and connects out to it, so workers need no open ports.
+
+## What it does
+
+- **Spreads work** by measured run times: builds, test groups and image
+  transfers go where they finish first, and waiting work moves to a machine
+  that becomes free.
+- **Reports what happened.** A verdict comes from a table with one row per
+  test, never from the end of a log. A test that did not run is not a pass,
+  every retry is shown, and a broken machine is not a failed test.
+- **Keeps going.** The server can restart at any time; running work goes on.
+- **Sends only what changed** of a disk image: blocks are matched by content.
+- **Merge queue** with batches, bisection of failures and speculative trains.
+  `shadow` mode tests everything and moves no branch. It never pushes.
+- **Web page** (read-only) and a **command line** for everything else.
+
+## Quick look
+
+```sh
+fleet status                                   # machines, running work, alerts
+J=$(fleet run <full-sha> --suite vfs)          # build and test a commit
+fleet wait $J && fleet result $J               # exit code: 0 pass, 1 fail, 3 neither
+fleet logs $J --task $J.t3 --follow
+fleet queue add <lane> <full-sha> "message"
+```
+
+## Install
+
+Binaries for Linux (static) and macOS are on the
+[releases page](https://github.com/forain/fleetci/releases); `main` is usually
+well ahead of them. To build from source:
+
+```sh
+cargo build --release
+```
+
+1. **Server:** copy `deploy/server.example.toml` to
+   `~/.config/leandros-fleet/server.toml`, edit it, and check it with
+   `fleet-server check-config`.
+2. **Certificates:** `fleet-server ca init`, then `ca issue-server <address>`
+   and `ca issue <machine>` for every worker.
+3. **Services:** `deploy/` has systemd units, a macOS LaunchAgent and the setup
+   of a work volume that shares unchanged blocks between image copies.
+
+Workers authenticate with their certificate (mutual TLS). The web page and the
+API are plain HTTP: reading needs no login, changes need a token. Keep both on
+a network you trust.
+
+## Layout
+
+| Crate | Purpose |
+|---|---|
+| `fleet-server` | API, job engine, image and log store, merge queue |
+| `fleet-worker` | Runs on each machine: builds, tests, health checks |
+| `fleet-cli` | The `fleet` command |
+| `fleet-web` | The web pages |
+| `fleet-sched`, `fleet-queue` | Scheduling and merge-queue rules, without I/O |
+| `fleet-delta` | Block-level image differences |
+| `fleet-proto` | Types shared by all of them |
+| `fleet-sim` | Replays recorded history against the scheduler |
+
+`cargo test --workspace` runs everything; no machine or QEMU is needed.
+
+## Status
+
+New. It has run on one five-machine fleet since December 2026, and it is shaped
+around LeandrOS and its test runner: expect to change the worker's task code to
+use it for something else. The merge queue has only run in `shadow` mode so far.
+
+## License
+
+GPL-3.0-only. See [LICENSE](LICENSE).
