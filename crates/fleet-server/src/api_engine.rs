@@ -59,6 +59,11 @@ pub fn routes() -> Router<Arc<Core>> {
         .route("/jobs/{id}/wait", get(job_wait))
         .route("/jobs/{id}/logs", get(job_logs))
         .route("/jobs/{id}/logs/{task}", get(job_log))
+        .route("/jobs/{id}/evidence", get(crate::evidence::of_job))
+        .route(
+            "/jobs/{id}/evidence/{task}/{name}",
+            get(crate::evidence::get),
+        )
         .route("/jobs/{id}/{action}", post(job_action))
         .route("/queue", get(queue_get).post(queue_add))
         .route("/queue/history", get(queue_history))

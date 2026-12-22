@@ -48,6 +48,9 @@ pub struct WorkerConfig {
     /// Seconds between TERM and KILL when a task is stopped.
     #[serde(default = "default_grace")]
     pub kill_grace_s: u64,
+    /// How long the workspaces of jobs started with `--keep` stay.
+    #[serde(default = "default_keep")]
+    pub keep_hours: u64,
     /// Let programs of tasks dump core. Off by default: a QEMU that crashes
     /// at its exit would fill the system disk with dumps. How a QEMU died
     /// is in the task's log either way.
@@ -70,6 +73,9 @@ pub struct WorkerConfig {
 
 fn default_floor() -> u32 {
     20
+}
+fn default_keep() -> u64 {
+    72
 }
 fn default_trim_timeout() -> u64 {
     300
@@ -161,6 +167,7 @@ impl WorkerConfig {
             self.farm_roots.clone(),
         );
         o.disk_floor_gb = self.disk_floor_gb;
+        o.keep_for = std::time::Duration::from_secs(self.keep_hours * 3600);
         o.is_pi = self.is_pi;
         o.is_laptop = self.is_laptop;
         o.scope = self.systemd_scope;

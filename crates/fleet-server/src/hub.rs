@@ -135,6 +135,7 @@ pub struct Core {
     pub disks: crate::disk::Watch,
     /// Serialises appends to the log store.
     pub(crate) log_lock: Mutex<()>,
+    pub(crate) evidence_lock: Mutex<()>,
     /// Delta transfers of the artifact store.
     pub(crate) delta: crate::delta::DeltaState,
     events_tx: broadcast::Sender<Event>,
@@ -190,6 +191,7 @@ impl Core {
             queue_stands: Default::default(),
             disks: Default::default(),
             log_lock: Mutex::new(()),
+            evidence_lock: Mutex::new(()),
             delta: Default::default(),
             events_tx,
             change_tx,

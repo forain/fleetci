@@ -3,8 +3,8 @@
 use crate::{fmt_age, fmt_ts, kebab, Error};
 use askama::Template;
 use fleet_proto::{
-    CommandStatus, Job, JobDetail, JobState, LedgerRow, LedgerSummary, TaskOutcome, TaskState,
-    TaskView, Ts, Verdict,
+    CommandStatus, EvidenceInfo, Job, JobDetail, JobState, LedgerRow, LedgerSummary, TaskOutcome,
+    TaskState, TaskView, Ts, Verdict,
 };
 
 /// How much of a finished or long log the log page starts with, in bytes.
@@ -468,11 +468,18 @@ struct LogPage {
     title: String,
     skipped: String,
     offset: u64,
+    /// Name of the archive, command, and how it ended with the size.
+    evidence: Vec<(String, String, String)>,
 }
 
 /// The log of one task. The text itself comes from the API's log stream and
 /// is inserted as text, never as markup.
-pub fn log_page(t: &TaskView, bytes: u64, whole: bool) -> Result<String, Error> {
+pub fn log_page(
+    t: &TaskView,
+    bytes: u64,
+    whole: bool,
+    evidence: &[EvidenceInfo],
+) -> Result<String, Error> {
     let offset = if whole {
         0
     } else {
@@ -495,6 +502,14 @@ pub fn log_page(t: &TaskView, bytes: u64, whole: bool) -> Result<String, Error> 
             String::new()
         },
         offset,
+        evidence: evidence
+            .iter()
+            .map(|e| {
+                let kb = e.bytes.div_ceil(1024);
+                let how = format!("{}, {kb} KB", e.meta.status);
+                (e.name.clone(), e.meta.command.clone(), how)
+            })
+            .collect(),
     }
     .render()
 }

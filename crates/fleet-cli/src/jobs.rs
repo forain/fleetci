@@ -9,9 +9,10 @@ use crate::exit;
 use crate::render::{self, age, kebab, table, utc};
 use clap::Subcommand;
 use fleet_proto::{
-    ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, FlakeView, FlowReport, Job,
-    JobDetail, JobResult, JobState, LedgerRow, LegView, LogChunk, LogInfo, MachineFlakes,
-    PushCheckReport, PushDone, QueueStatus, StageState, TrainStage, Ts, Verdict, WaitResult,
+    ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, EvidenceInfo, FlakeView,
+    FlowReport, Job, JobDetail, JobResult, JobState, LedgerRow, LegView, LogChunk, LogInfo,
+    MachineFlakes, PushCheckReport, PushDone, QueueStatus, StageState, TrainStage, Ts, Verdict,
+    WaitResult,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -161,6 +162,16 @@ pub enum WorkCmd {
         /// The host to check against all others; repeat to compare a set.
         #[arg(long = "host", value_name = "H", required = true)]
         hosts: Vec<String>,
+    },
+    /// What is left of failed commands: serial log, state of the guest, output
+    /// of the test. Lists it; with --out, fetches and unpacks it.
+    Evidence {
+        /// A task (j-000123.t4), or a job for all of its tasks.
+        #[arg(value_name = "TASK")]
+        id: String,
+        /// Puts each command's files into DIR/<task>/<name>/.
+        #[arg(long, value_name = "DIR")]
+        out: Option<std::path::PathBuf>,
     },
     /// Does work come out steadily: merges, waiting time, what the machines
     /// were used for, what waits longest. Exit: 1 while the queue stands.
@@ -651,6 +662,33 @@ pub fn artifacts_table(list: &[ArtifactView], now: Ts) -> String {
         ],
         &rows,
     )
+}
+
+/// Unpacks an archive below `to`; names that lead elsewhere are refused.
+fn unpack(data: &[u8], to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    let mut a = tar::Archive::new(zstd::Decoder::new(data)?);
+    a.set_overwrite(true);
+    a.unpack(to)
+}
+
+pub fn evidence_table(all: &[EvidenceInfo]) -> String {
+    let rows: Vec<Vec<String>> = all
+        .iter()
+        .map(|e| {
+            vec![
+                e.task.to_string(),
+                e.name.clone(),
+                e.meta.status.clone(),
+                e.machine.as_ref().map_or("-".into(), |m| m.to_string()),
+                e.meta.files.to_string(),
+                format!("{} KB", e.bytes.div_ceil(1024)),
+                e.meta.command.clone(),
+            ]
+        })
+        .collect();
+    let head = ["TASK", "NAME", "HOW", "MACHINE", "FILES", "SIZE", "COMMAND"];
+    table(&head, &rows)
 }
 
 pub fn flow_text(r: &FlowReport) -> String {
@@ -1266,6 +1304,38 @@ pub async fn run(
             } else {
                 exit::FAIL
             })
+        }
+        WorkCmd::Evidence { id, out: dir } => {
+            let id = seg("task or job id", id)?;
+            let job = id.split(".t").next().unwrap_or(&id).to_string();
+            let mut all: Vec<EvidenceInfo> =
+                client.get(&format!("/jobs/{job}/evidence"), &[]).await?;
+            all.retain(|e| id == job || e.task.as_str() == id);
+            if let Some(dir) = dir {
+                for e in &all {
+                    let (task, name) = (seg("task id", e.task.as_str())?, seg("name", &e.name)?);
+                    let path = format!("/jobs/{job}/evidence/{task}/{name}");
+                    let data = client.get_bytes(&path).await?;
+                    let to = dir.join(&task).join(&name);
+                    unpack(&data, &to).map_err(|x| {
+                        CliError::infra(format!("unpacking to {}: {x}", to.display()))
+                    })?;
+                    if !json_out {
+                        w(out, format!("{}  {}\n", to.display(), e.meta.command))?;
+                    }
+                }
+            }
+            if json_out {
+                put_json(out, &all)?;
+            } else if all.is_empty() {
+                w(
+                    out,
+                    "none: no command failed, or it was too long ago (the oldest goes first)\n",
+                )?;
+            } else if dir.is_none() {
+                w(out, evidence_table(&all))?;
+            }
+            Ok(exit::OK)
         }
         WorkCmd::Flow { hours } => {
             let q = [("hours", hours.to_string())];

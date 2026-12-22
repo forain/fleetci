@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.16"
+version = "0.2.17"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false
@@ -23,6 +23,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
 
 # Small debug info: the desktop is short on disk and shared with other lanes.
 [profile.dev]

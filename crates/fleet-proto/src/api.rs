@@ -416,6 +416,31 @@ pub struct WaitResult {
     pub ledger: Option<LedgerSummary>,
 }
 
+/// What a worker says about the evidence it kept of one failed command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceMeta {
+    pub command: String,
+    /// `fail`, `timeout`, or `passed later` for a failed first try.
+    pub status: String,
+    /// Files in the archive.
+    pub files: u32,
+    pub ts: Ts,
+}
+
+/// The evidence of one failed command (`GET /jobs/{id}/evidence`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceInfo {
+    pub task: TaskId,
+    /// Of the archive: `GET /jobs/{id}/evidence/{task}/{name}`.
+    pub name: String,
+    #[serde(default)]
+    pub machine: Option<MachineId>,
+    pub attempt: u32,
+    pub bytes: u64,
+    #[serde(flatten)]
+    pub meta: EvidenceMeta,
+}
+
 /// One task log (`GET /jobs/{id}/logs`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogInfo {

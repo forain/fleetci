@@ -34,6 +34,7 @@ fleet jobs --state open                        # running: a task runs; queued: n
 fleet wait $J && fleet result $J               # exit code: 0 pass, 1 fail, 3 neither
 fleet logs $J --task $J.t3 --follow
 fleet logs $J --task $J.t3 --raw               # with the compiler warnings it leaves out
+fleet evidence $J.t3 --out DIR                 # serial log and more of its failed commands
 fleet run <full-sha> --suite vfs --fresh       # also what passed for the same images before
 fleet flow                                   # merges, waiting times, what the machines did
 fleet queue add <lane> <full-sha> "message"
@@ -71,6 +72,12 @@ cargo build --release
    `deploy/fleet-trim.path` and `.service` where the worker may not use sudo.
    It runs when the disk still lacks room for a task after old images were
    removed, at most once an hour.
+
+Before a worker removes a task's work directory it sends the evidence of failed
+commands (serial log, state of the guest, output; no images) to the server.
+`[disk] evidence_gb` limits it, the oldest goes first. It can hold private data
+such as addresses, so treat it like the logs. Work directories of jobs started
+with `--keep` stay for `keep_hours` (72) of `worker.toml`.
 
 Workers authenticate with their certificate (mutual TLS). The web page and the
 API are plain HTTP: reading needs no login, changes need a token. Keep both on

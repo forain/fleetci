@@ -8,6 +8,9 @@ use fleet_server::config::{AcceptedSkip, MachineConfig, QueueMode, TokenConfig};
 use fleet_server::git::testrepo::Repo;
 use fleet_server::net::WorkerSecurity;
 use fleet_server::{attach_in_process, Core, ManualClock, Peer, ServerConfig};
+use fleet_worker::evidence;
+use fleet_worker::scrub::Scrubber;
+use fleet_worker::store::{HttpStore, HttpStoreCfg, StoreError};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -849,4 +852,114 @@ async fn a_check_by_hand_runs_nothing_else() {
     )
     .await;
     assert_ne!(code, 0, "{err:?}");
+}
+
+// ----- evidence of failed commands
+
+/// Packs what `task` left and sends it as the worker does.
+async fn send_evidence(r: &Rig, task: &str, log: &str) -> Result<(), StoreError> {
+    let tmp = tempfile::tempdir().unwrap();
+    let fail = tmp.path().join("ws/logs/tests-x/fail/01-host_a.py");
+    std::fs::create_dir_all(&fail).unwrap();
+    let sum = r#"{"suite": "host:a.py --x 'y & z'", "secs": 1.0}"#;
+    std::fs::write(fail.join("summary.json"), sum).unwrap();
+    std::fs::write(fail.join("serial-full.log"), log).unwrap();
+    let task = TaskId::new(task);
+    let ended = evidence::Ended {
+        task: &task,
+        attempt: 1,
+        workspace: &tmp.path().join("ws"),
+        tmp_dir: None,
+        bad: &[],
+    };
+    let scrub = Scrubber::with_defaults(&ScrubConfig::default()).unwrap();
+    assert_eq!(evidence::pack(tmp.path(), &ended, &scrub).unwrap(), 1);
+    let dir = tmp.path().join(format!("evidence/{task}.a1"));
+    let name = "01-host_a.py_--x__y___z";
+    let data = std::fs::read(dir.join(format!("{name}.tar.zst"))).unwrap();
+    let meta = std::fs::read(dir.join(format!("{name}.json"))).unwrap();
+    let meta: EvidenceMeta = serde_json::from_slice(&meta).unwrap();
+    let base = format!("http://{}", r.running.worker_addr);
+    tokio::task::spawn_blocking(move || {
+        let store = HttpStore::new(&HttpStoreCfg {
+            base,
+            ca: None,
+            cert: None,
+            key: None,
+        });
+        store?.put_evidence(task.as_str(), 1, name, &meta, &data)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_is_listed_fetched_and_linked() {
+    let r = rig().await;
+    let job = r.run(SHA_A).await;
+    r.ok(&["wait", &job]).await;
+    let task = format!("{job}.t1");
+    assert!(r.ok(&["evidence", &task]).await.starts_with("none"));
+    send_evidence(&r, &task, "boot\nthe last words\n")
+        .await
+        .unwrap();
+    // Again after a reconnect: the same, not a second one.
+    send_evidence(&r, &task, "boot\nthe last words\n")
+        .await
+        .unwrap();
+    let list = r.ok(&["evidence", &task]).await;
+    assert_eq!(list.lines().count(), 2, "{list}");
+    assert!(list.contains("host:a.py --x 'y & z'"), "{list}");
+    assert!(r
+        .ok(&["evidence", &format!("{job}.t2")])
+        .await
+        .starts_with("none"));
+    let to = tempfile::tempdir().unwrap();
+    let dir = to.path().to_str().unwrap();
+    let said = r.ok(&["evidence", &job, "--out", dir]).await;
+    let got = said.split("  ").next().unwrap();
+    let log = std::fs::read_to_string(format!("{got}/serial-full.log")).unwrap();
+    assert_eq!(log, "boot\nthe last words\n");
+    // On the task's page, with its name escaped.
+    let page = reqwest::get(format!("{}/jobs/{job}/logs/{task}", r.url)).await;
+    let page = page.unwrap().text().await.unwrap();
+    assert!(
+        page.contains("/evidence/") && page.contains("&#38; z"),
+        "{page}"
+    );
+    // What nobody asked for, and names that lead elsewhere.
+    let e = send_evidence(&r, "j-999999.t1", "x").await.unwrap_err();
+    assert!(matches!(e, StoreError::Status(410, _)), "{e}");
+    let bad = format!("{}/api/v1/jobs/{job}/evidence/..%2F{task}/x", r.url);
+    assert_eq!(reqwest::get(bad).await.unwrap().status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_has_a_limit_and_respects_the_disk() {
+    // Room for one archive, not for two.
+    let r = rig_with(|c| c.disk.evidence_gb = 200.0 / (1u64 << 30) as f64).await;
+    let job = r.run(SHA_A).await;
+    r.ok(&["wait", &job]).await;
+    for n in [1, 2] {
+        send_evidence(&r, &format!("{job}.t{n}"), "log\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let all = r.core.evidence(&JobId::new(job.clone())).await.unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].task.as_str(), format!("{job}.t2"));
+    // A full disk: later, says the worker, and keeps it.
+    let r = rig_with(|c| {
+        c.disk.stop_gb = 1e9;
+        c.disk.warn_gb = 1e9;
+    })
+    .await;
+    let job = r.run(SHA_A).await;
+    r.ok(&["wait", &job]).await;
+    r.core.tick().await.unwrap();
+    let e = send_evidence(&r, &format!("{job}.t1"), "x")
+        .await
+        .unwrap_err();
+    assert!(matches!(e, StoreError::Status(507, _)), "{e}");
 }

@@ -7,6 +7,7 @@
 
 use crate::backoff::Backoff;
 use crate::config::ScopeMode;
+use crate::evidence;
 use crate::exec::{self, Event, ExecOpts, ProcRecord, Resume, Stop, SuperviseArgs};
 use crate::guard::FsGuard;
 use crate::health::{
@@ -37,6 +38,9 @@ use tokio::time::Instant;
 /// The directory of the task records in the state directory.
 pub const TASKS_DIR: &str = "tasks";
 const KEPT_DIR: &str = "kept";
+const KEPT_EXT: &str = ".manifest.json";
+/// Kept workspaces are looked through this often.
+const KEPT_EVERY: Duration = Duration::from_secs(600);
 const RECORD_FILE: &str = "record.json";
 const LOCK_FILE: &str = "worker.lock";
 
@@ -67,6 +71,10 @@ pub struct WorkerOptions {
     /// Where the harness leaves files by fixed name, to be cleaned up after
     /// each task ([`crate::tmpfiles`]). `None`: nothing is.
     pub tmp_dir: Option<PathBuf>,
+    /// How long the workspace of a task that is to be kept stays.
+    pub keep_for: Duration,
+    /// Between two tries to send evidence. `None`: a minute.
+    pub evidence_retry: Option<Duration>,
     /// Time between TERM and KILL.
     pub kill_grace: Duration,
     pub heartbeat: Duration,
@@ -96,6 +104,8 @@ impl WorkerOptions {
             trim_timeout: Duration::from_secs(300),
             core_dumps: false,
             tmp_dir: None,
+            keep_for: Duration::from_secs(3 * 24 * 3600),
+            evidence_retry: None,
             kill_grace: Duration::from_secs(10),
             heartbeat: Duration::from_secs(fleet_proto::HEARTBEAT_S),
             probe_every: Duration::from_secs(30),
@@ -158,6 +168,9 @@ struct TaskRecord {
     /// `TaskDone` is in the outbox (or already acknowledged).
     #[serde(default)]
     done: bool,
+    /// Commands that failed; known when it is done.
+    #[serde(default)]
+    bad: Vec<evidence::Bad>,
 }
 
 impl TaskRecord {
@@ -200,6 +213,21 @@ struct Finished {
     dir: PathBuf,
     attempt: u32,
     keep: bool,
+    workspace: PathBuf,
+    bad: Vec<evidence::Bad>,
+}
+
+impl Finished {
+    fn new(rec: TaskRecord, dir: PathBuf) -> Self {
+        Self {
+            task: rec.spec.id,
+            dir,
+            attempt: rec.spec.attempt,
+            keep: rec.spec.keep,
+            workspace: rec.workspace,
+            bad: rec.bad,
+        }
+    }
 }
 
 type ConnectFuture<C> = Pin<Box<dyn Future<Output = (C, anyhow::Result<Connection>)> + Send>>;
@@ -299,6 +327,8 @@ pub struct Worker {
     draining: bool,
     /// When the artifact cache was last collected for low disk.
     lowdisk_gc_at: Option<Instant>,
+    kept_at: Option<Instant>,
+    evidence: Arc<evidence::Sender>,
     /// Held while a pass runs: it may wait for a trim, and what that frees
     /// has to be seen before more of the cache goes.
     lowdisk_gc: Arc<std::sync::Mutex<()>>,
@@ -363,6 +393,8 @@ impl Worker {
             kill_grace: opts.kill_grace,
             log_poll: opts.log_poll,
         };
+        let evidence =
+            evidence::Sender::new(&opts.state_dir, opts.hooks.clone(), opts.evidence_retry);
         let (events_tx, events_rx) = mpsc::channel(256);
         let mut w = Self {
             info: MachineInfo {
@@ -384,6 +416,8 @@ impl Worker {
             finished: Vec::new(),
             draining: false,
             lowdisk_gc_at: None,
+            kept_at: None,
+            evidence,
             lowdisk_gc: Arc::default(),
             trim,
             stopping: false,
@@ -437,12 +471,7 @@ impl Worker {
                     rec.done = true;
                     rec.save(&dir, false)?;
                 }
-                self.finished.push(Finished {
-                    task,
-                    dir,
-                    attempt: rec.spec.attempt,
-                    keep: rec.spec.keep,
-                });
+                self.finished.push(Finished::new(rec, dir));
                 continue;
             }
             match ProcRecord::load(&dir) {
@@ -474,12 +503,7 @@ impl Worker {
                         .push(|seq| WorkerMsg::TaskDone { seq, result })?;
                     rec.done = true;
                     rec.save(&dir, false)?;
-                    self.finished.push(Finished {
-                        task,
-                        dir,
-                        attempt: rec.spec.attempt,
-                        keep: rec.spec.keep,
-                    });
+                    self.finished.push(Finished::new(rec, dir));
                 }
                 Some(proc_) => {
                     tracing::info!(%task, adoptable = proc_.rc_file.is_some(), "found a task from before the restart");
@@ -699,6 +723,7 @@ impl Worker {
             raw_offset: 0,
             log_offset: 0,
             done: false,
+            bad: Vec::new(),
         };
         rec.save(&dir, true)?;
         self.outbox
@@ -761,6 +786,7 @@ impl Worker {
                     self.cancel(&t, "no longer wanted by the server");
                 }
                 self.collect_garbage();
+                self.evidence.send();
             }
             // Handled by the link state machine.
             ServerMsg::Refused { .. } => {}
@@ -809,18 +835,15 @@ impl Worker {
                         *detail = self.scrubber.scrub_text(detail);
                     }
                     tracing::info!(%task, rc = ?result.rc, outcome = ?result.outcome, "task ended");
+                    let bad = evidence::bad_of(&result);
                     self.outbox.push(|seq| WorkerMsg::TaskDone {
                         seq,
                         result: *result,
                     })?;
                     a.rec.done = true;
+                    a.rec.bad = bad;
                     a.rec.save(&a.dir, true)?;
-                    self.finished.push(Finished {
-                        task,
-                        dir: a.dir.clone(),
-                        attempt: a.rec.spec.attempt,
-                        keep: a.rec.spec.keep,
-                    });
+                    self.finished.push(Finished::new(a.rec, a.dir));
                 }
             }
         }
@@ -838,8 +861,26 @@ impl Worker {
             let guard = self.guard.clone();
             let kept_dir = self.opts.state_dir.join(KEPT_DIR);
             let tmp_dir = self.opts.tmp_dir.clone();
+            let state_dir = self.opts.state_dir.clone();
+            let (scrub, sender) = (self.scrubber.clone(), self.evidence.clone());
+            let wanted = self.opts.hooks.takes_evidence();
             tokio::task::spawn_blocking(move || {
                 let manifest = f.dir.join(exec::MANIFEST_FILE);
+                if wanted {
+                    // The result is delivered; nothing here can change it.
+                    let ended = evidence::Ended {
+                        task: &f.task,
+                        attempt: f.attempt,
+                        workspace: &f.workspace,
+                        tmp_dir: tmp_dir.as_deref(),
+                        bad: &f.bad,
+                    };
+                    match evidence::pack(&state_dir, &ended, &scrub) {
+                        Ok(0) => {}
+                        Ok(_) => sender.send(),
+                        Err(e) => tracing::warn!(task = %f.task, "evidence not kept: {e}"),
+                    }
+                }
                 if f.keep {
                     // The workspace stays. Keep its manifest too, so that a
                     // later collection can still prove what the worker made.
@@ -850,8 +891,7 @@ impl Worker {
                             .map(|n| n.to_os_string())
                             .unwrap_or_default();
                         let _ = std::fs::create_dir_all(&kept_dir);
-                        let mut to = kept_dir.join(name);
-                        to.set_extension("manifest.json");
+                        let to = kept_dir.join(format!("{}{KEPT_EXT}", name.to_string_lossy()));
                         let _ = std::fs::rename(&manifest, to);
                     }
                 } else {
@@ -874,6 +914,50 @@ impl Worker {
         }
     }
 
+    /// Removes the workspaces of tasks that were to be kept (`--keep`) once
+    /// their time is over; when the disk is low, after a day.
+    fn collect_kept(&mut self) {
+        if self.kept_at.is_some_and(|t| t.elapsed() < KEPT_EVERY) {
+            return;
+        }
+        self.kept_at = Some(Instant::now());
+        let low = self
+            .host
+            .borrow()
+            .health
+            .flags
+            .contains(&fleet_proto::HealthFlag::Lowdisk);
+        let mut after = self.opts.keep_for;
+        if low {
+            after = after.min(Duration::from_secs(24 * 3600));
+        }
+        let dir = self.opts.state_dir.join(KEPT_DIR);
+        let (guard, tmp_dir) = (self.guard.clone(), self.opts.tmp_dir.clone());
+        tokio::task::spawn_blocking(move || {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                // Written when the task began.
+                let age = e.metadata().and_then(|m| m.modified());
+                let age = age.ok().and_then(|t| t.elapsed().ok());
+                if age.is_none_or(|a| a < after) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let name = name.trim_end_matches(KEPT_EXT);
+                if let Err(e) = Workspace::remove(&guard, &e.path()) {
+                    tracing::warn!("the kept workspace of {name} is not removed: {e}");
+                    continue;
+                }
+                let _ = std::fs::remove_file(e.path());
+                if let (Some(tmp), Some((task, n))) = (&tmp_dir, name.rsplit_once(".a")) {
+                    if let Ok(n) = n.parse() {
+                        tmpfiles::remove_run(tmp, task, n);
+                    }
+                }
+                tracing::info!("removed the kept workspace of {name}");
+            }
+        });
+    }
+
     /// Temporary files of attempts that ended without this worker noticing:
     /// it crashed, or an older one did not clean up.
     fn collect_orphans(&self) {
@@ -894,7 +978,7 @@ impl Worker {
         let kept = std::fs::read_dir(self.opts.state_dir.join(KEPT_DIR));
         for e in kept.into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let stem = name.trim_end_matches(".manifest.json");
+            let stem = name.trim_end_matches(KEPT_EXT);
             if let Some((task, n)) = stem.rsplit_once(".a") {
                 if let Ok(n) = n.parse() {
                     known.insert(tmpfiles::run_id(task, n));
@@ -1038,6 +1122,8 @@ impl Worker {
                         });
                     }
                     self.collect_garbage();
+                    self.collect_kept();
+                    self.evidence.retry();
                     self.collect_cache_if_low();
                 }
                 ev = link.next(next.is_some()) => match ev {

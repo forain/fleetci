@@ -80,6 +80,19 @@ fn leftovers(dir: &Path) -> Vec<(std::path::PathBuf, String)> {
         .collect()
 }
 
+/// The logs one attempt of a task has in `dir`.
+pub fn logs_of_run(dir: &Path, task: &str, attempt: u32) -> Vec<std::path::PathBuf> {
+    let id = run_id(task, attempt);
+    let mut v: Vec<_> = leftovers(dir)
+        .into_iter()
+        .filter(|(p, i)| *i == id && p.extension().is_some_and(|e| e == "log"))
+        .filter(|(p, _)| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+        .map(|(p, _)| p)
+        .collect();
+    v.sort();
+    v
+}
+
 fn sweep(files: Vec<(std::path::PathBuf, String)>, in_use: &str) -> usize {
     let mut n = 0;
     for (path, id) in files {

@@ -346,6 +346,10 @@ pub fn worker_router(core: Arc<Core>) -> Router {
             "/worker/v1/artifacts/{key}/{arch}/{board}/delta/{*path}",
             put(crate::delta::put_delta),
         )
+        .route(
+            "/worker/v1/evidence/{task}/{attempt}/{item}",
+            put(crate::evidence::put),
+        )
         .route("/worker/v1/source/{sha}/pack", get(crate::source::get_pack))
         .fallback(|| async { ApiFail::not_found("no such worker endpoint") })
         .layer(DefaultBodyLimit::disable())

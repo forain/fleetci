@@ -7,7 +7,8 @@
 
 use crate::guard::{FsGuard, GuardError, Manifest};
 use fleet_proto::{
-    BuildKey, CommandResult, HeldImages, InfraCause, MachinePolicy, TaskId, TaskResult, TaskSpec,
+    BuildKey, CommandResult, EvidenceMeta, HeldImages, InfraCause, MachinePolicy, TaskId,
+    TaskResult, TaskSpec,
 };
 use std::path::{Path, PathBuf};
 
@@ -139,6 +140,15 @@ pub enum CacheNeed {
     Room(u64),
 }
 
+/// Why evidence did not reach the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// It is away, has no room, or does not know how yet.
+    Later(String),
+    /// It never will.
+    Never(String),
+}
+
 /// Task-kind specific behaviour around the generic executor. The default
 /// does nothing: the task runs in an empty workspace.
 ///
@@ -178,6 +188,23 @@ pub trait TaskHooks: Send + Sync + 'static {
     /// Called with every heartbeat, so it must be quick.
     fn held(&self) -> Option<Vec<HeldImages>> {
         None
+    }
+
+    /// Whether there is a server that takes evidence ([`crate::evidence`]).
+    fn takes_evidence(&self) -> bool {
+        false
+    }
+
+    /// Sends one archive. Blocking, on a thread of its own.
+    fn send_evidence(
+        &self,
+        _task: &TaskId,
+        _attempt: u32,
+        _name: &str,
+        _meta: &EvidenceMeta,
+        _file: &Path,
+    ) -> Result<(), SendError> {
+        Err(SendError::Never("nobody takes it".into()))
     }
 
     /// The server sent a (new) machine policy.

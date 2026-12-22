@@ -812,6 +812,32 @@ fn read_head(
 }
 
 impl HttpStore {
+    /// Sends the evidence of one failed command. One try, without waiting for
+    /// a server that is away: the caller comes back.
+    pub fn put_evidence(
+        mut self,
+        task: &str,
+        attempt: u32,
+        name: &str,
+        meta: &fleet_proto::EvidenceMeta,
+        data: &[u8],
+    ) -> Result<(), StoreError> {
+        self.wait = std::time::Duration::ZERO;
+        let meta = serde_json::to_string(meta).expect("meta serialises");
+        let path = format!(
+            "/worker/v1/evidence/{}/{attempt}/{}?meta={}",
+            pct(task),
+            pct(name),
+            pct(&meta)
+        );
+        let body: Option<(&mut dyn Read, u64)> = Some((&mut &data[..], data.len() as u64));
+        let r = self.request_with("PUT", &path, &[], body, true)?;
+        match r.status {
+            200..=299 => Ok(()),
+            s => Err(StoreError::Status(s, r.text())),
+        }
+    }
+
     /// Downloads the git pack of `sha` without what the `haves` commits
     /// reach (the server's source endpoint) into `out`.
     pub fn get_source_pack(

@@ -25,7 +25,7 @@ use crate::ledger::{self, LedgerObserver, LedgerParser, RunEnd};
 use crate::lock3::{self, Lock3Cfg};
 use crate::skips::HostRows;
 use crate::store::{self, ArtifactStore, HttpStore, HttpStoreCfg, StoreError};
-use crate::workspace::{CacheNeed, LineObserver, PrepareError, TaskHooks, Workspace};
+use crate::workspace::{CacheNeed, LineObserver, PrepareError, SendError, TaskHooks, Workspace};
 use fleet_proto::{
     Arch, ArtifactFile, ArtifactKind, ArtifactRecord, BuildKey, CommandStatus, InfraCause,
     KeyInput, MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec, ENV_COMPARE,
@@ -600,6 +600,33 @@ impl TaskHooks for RunnerHooks {
         let warm = self.cfg.warm_builds.is_some();
         let warm = warm.then(|| fleet_proto::WARM_CAPABILITY.to_string());
         boards.chain(checks).chain(warm).collect()
+    }
+
+    fn takes_evidence(&self) -> bool {
+        self.store.is_some()
+    }
+
+    fn send_evidence(
+        &self,
+        task: &fleet_proto::TaskId,
+        attempt: u32,
+        name: &str,
+        meta: &fleet_proto::EvidenceMeta,
+        file: &Path,
+    ) -> Result<(), SendError> {
+        let Some(cfg) = &self.store else {
+            return Err(SendError::Never("no server".into()));
+        };
+        let data = std::fs::read(file).map_err(|e| SendError::Never(e.to_string()))?;
+        let store = HttpStore::new(cfg).map_err(|e| SendError::Later(e.to_string()))?;
+        match store.put_evidence(task.as_str(), attempt, name, meta, &data) {
+            Ok(()) => Ok(()),
+            // An older server knows no such path; it may be updated.
+            Err(StoreError::Status(c @ (400 | 403 | 410 | 413), s)) => {
+                Err(SendError::Never(format!("{c}: {s}")))
+            }
+            Err(e) => Err(SendError::Later(e.to_string())),
+        }
     }
 
     fn policy(&self, policy: &MachinePolicy) {

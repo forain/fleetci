@@ -26,6 +26,7 @@ pub mod db;
 pub mod delta;
 pub mod disk;
 pub mod engine;
+pub mod evidence;
 pub mod git;
 pub mod hub;
 pub mod legacy;

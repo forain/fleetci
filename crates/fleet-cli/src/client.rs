@@ -250,6 +250,25 @@ impl Client {
         .await
     }
 
+    /// GET a file.
+    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, CliError> {
+        let req = self.http.get(self.url(path));
+        let resp = self
+            .send(req.timeout(Duration::from_secs(120)))
+            .await
+            .map_err(|e| self.unreachable(&e))?;
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| CliError::infra(format!("reading the answer failed: {e}")))?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&body);
+            return Err(CliError::from_api(status.as_u16(), &text));
+        }
+        Ok(body.to_vec())
+    }
+
     /// GET a plain-text body.
     pub async fn get_text(&self, path: &str, query: &[(&str, String)]) -> Result<String, CliError> {
         let resp = self

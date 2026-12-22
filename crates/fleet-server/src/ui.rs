@@ -227,10 +227,17 @@ async fn log_page(
             .iter()
             .find(|l| l.task == view.spec.id)
             .map_or(0, |l| l.bytes);
-        Ok::<_, ApiFail>((view, bytes))
+        let mut evidence = core.evidence(&id).await.map_err(ApiFail::internal)?;
+        evidence.retain(|e| e.task == view.spec.id);
+        Ok::<_, ApiFail>((view, bytes, evidence))
     };
     match found.await {
-        Ok((view, bytes)) => page(fleet_web::log_page(&view, bytes, q.all.is_some())),
+        Ok((view, bytes, evidence)) => page(fleet_web::log_page(
+            &view,
+            bytes,
+            q.all.is_some(),
+            &evidence,
+        )),
         Err(e) => e.into_response(),
     }
 }

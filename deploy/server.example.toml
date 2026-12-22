@@ -86,6 +86,7 @@ reason  = "example entry: needs more memory than a Pi has"
 warn_gb    = 10.0   # below: an alert on the start page
 stop_gb    = 5.0    # below: no uploads, and no builds that would upload
 reserve_mb = 64     # given up when the database finds its disk full; 0: none
+evidence_gb = 2.0   # of failed commands, for `fleet evidence`; the oldest goes first; 0: none
 
 # The farm scripts' lock directory (design 20), while scripts and FleetCI
 # share machines. A machine whose kinds are held (`<kind>.<n>/pid` of a live

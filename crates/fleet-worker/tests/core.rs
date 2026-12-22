@@ -8,7 +8,7 @@ use fleet_worker::exec::{signal_group, ProcRecord, SignalOutcome};
 use fleet_worker::ledger::LedgerObserver;
 use fleet_worker::outbox::seq_of;
 use fleet_worker::procs::{self, Identity};
-use fleet_worker::workspace::{LineObserver, TaskHooks};
+use fleet_worker::workspace::{LineObserver, SendError, TaskHooks};
 use fleet_worker::{
     memory_transport, shutdown_pair, MemoryListener, MemoryPeer, ShutdownTrigger, Worker,
     WorkerOptions,
@@ -31,6 +31,7 @@ struct Harness {
     hooks: Option<std::sync::Arc<dyn TaskHooks>>,
     trim: Vec<String>,
     headroom_mb: u64,
+    keep_for: Option<Duration>,
 }
 
 impl Harness {
@@ -56,6 +57,7 @@ impl Harness {
             hooks: None,
             trim: vec![],
             headroom_mb: 0,
+            keep_for: None,
         };
         h.start().await;
         h
@@ -77,6 +79,8 @@ impl Harness {
         o.shim = self.shim.clone();
         o.tmp_dir = Some(self.tmp_dir());
         o.trim_command = self.trim.clone();
+        o.evidence_retry = Some(Duration::from_millis(50));
+        o.keep_for = self.keep_for.unwrap_or(o.keep_for);
         if let Some(h) = &self.hooks {
             o.hooks = h.clone();
         }
@@ -385,9 +389,85 @@ async fn workspace_waits_for_the_acks_and_keep_keeps_it() {
     eventually("state of the kept task collected", || !sd.exists()).await;
     assert!(h.workspace("j-2.t2").is_dir(), "a kept workspace must stay");
     assert!(
-        h.state.join("kept").join("j-2.t2.manifest.json").exists(),
+        h.state
+            .join("kept")
+            .join("j-2.t2.a1.manifest.json")
+            .exists(),
         "its manifest is kept for later collection"
     );
+    // Later: its time is over.
+    h.crash().await;
+    h.keep_for = Some(Duration::ZERO);
+    h.start().await;
+    let _peer = h.connect().await;
+    let ws = h.workspace("j-2.t2");
+    eventually("the kept workspace goes", || !ws.exists()).await;
+    let left = || std::fs::read_dir(h.state.join("kept")).unwrap().count();
+    eventually("and its manifest", || left() == 0).await;
+}
+
+/// A server that takes evidence, when it is not away.
+#[derive(Default)]
+struct Taker {
+    away: std::sync::atomic::AtomicBool,
+    got: std::sync::Mutex<Vec<(String, String, EvidenceMeta)>>,
+}
+
+impl TaskHooks for Taker {
+    fn takes_evidence(&self) -> bool {
+        true
+    }
+    fn send_evidence(
+        &self,
+        task: &TaskId,
+        attempt: u32,
+        name: &str,
+        meta: &EvidenceMeta,
+        file: &std::path::Path,
+    ) -> Result<(), SendError> {
+        assert!(attempt == 1 && std::fs::metadata(file).unwrap().len() > 0);
+        if self.away.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SendError::Later("away".into()));
+        }
+        let what = (task.to_string(), name.to_string(), meta.clone());
+        self.got.lock().unwrap().push(what);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_outlives_the_workspace_an_absent_server_and_a_restart() {
+    let taker = std::sync::Arc::new(Taker::default());
+    taker.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.crash().await;
+    h.hooks = Some(taker.clone());
+    h.start().await;
+    let mut peer = h.connect().await;
+    let t = "j-8.t1";
+    peer.tx.send(offer(spec(t, &["sleep", "2"]))).await.unwrap();
+    let ws = h.workspace(t);
+    eventually("it runs", || ws.is_dir()).await;
+    let fail = ws.join("logs/tests-x/fail/01-boot");
+    std::fs::create_dir_all(&fail).unwrap();
+    std::fs::write(fail.join("summary.json"), r#"{"suite":"boot","secs":1.0}"#).unwrap();
+    std::fs::write(fail.join("serial-full.log"), "psk=hunter2\npanic\n").unwrap();
+    // The result is as ever, and the workspace goes, server or not.
+    let (_, r) = until_done(&mut peer, t, true).await;
+    assert_eq!(r.rc, Some(0));
+    eventually("the workspace goes", || !ws.exists()).await;
+    let spool = h.state.join("evidence/j-8.t1.a1");
+    assert!(spool.join("01-boot.tar.zst").is_file());
+    assert!(taker.got.lock().unwrap().is_empty());
+    h.crash().await;
+    h.start().await;
+    let _peer = h.connect().await;
+    taker.away.store(false, std::sync::atomic::Ordering::SeqCst);
+    eventually("it is sent", || !spool.exists()).await;
+    let got = taker.got.lock().unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].0.as_str(), got[0].1.as_str()), (t, "01-boot"));
+    assert_eq!((got[0].2.command.as_str(), got[0].2.files), ("boot", 2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

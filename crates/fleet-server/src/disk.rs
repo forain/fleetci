@@ -30,6 +30,9 @@ pub struct DiskConfig {
     pub stop_gb: f64,
     /// Size of the reserve file next to the database, in MB. 0: none.
     pub reserve_mb: u64,
+    /// The evidence of failed commands takes no more than this, in GB; the
+    /// oldest goes first. 0: none is kept.
+    pub evidence_gb: f64,
 }
 
 impl Default for DiskConfig {
@@ -38,6 +41,7 @@ impl Default for DiskConfig {
             warn_gb: 10.0,
             stop_gb: 5.0,
             reserve_mb: 64,
+            evidence_gb: 2.0,
         }
     }
 }
