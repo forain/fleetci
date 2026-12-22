@@ -577,6 +577,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-delta"
+version = "0.1.1"
+dependencies = [
+ "nix",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "fleet-proto"
 version = "0.1.1"
 dependencies = [
@@ -612,6 +621,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "fleet-delta",
  "fleet-proto",
  "fleet-queue",
  "fleet-sched",
@@ -673,6 +683,7 @@ dependencies = [
  "anyhow",
  "clap",
  "fastrand",
+ "fleet-delta",
  "fleet-proto",
  "futures-util",
  "nix",

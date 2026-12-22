@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 fleet-proto = { path = "crates/fleet-proto" }
+fleet-delta = { path = "crates/fleet-delta" }
 fleet-sched = { path = "crates/fleet-sched" }
 fleet-queue = { path = "crates/fleet-queue" }
 fleet-web = { path = "crates/fleet-web" }
