@@ -53,7 +53,13 @@ cargo build --release
    and `ca issue <machine>` for every worker.
 3. **Services:** `deploy/` has systemd units, a macOS LaunchAgent and the setup
    of a work volume that shares unchanged blocks between image copies.
-4. **Work volume on a loop file:** deleted images do not give all their room
+4. **Warm builds:** set `warm_builds = "<farm>/warm"` in the `[runner]` table of
+   `worker.toml`. Each build then starts from a copy of the last good tree of
+   its architecture (main's, if there is one of the last day) that shares its
+   blocks (XFS with reflink, btrfs, APFS),
+   instead of from nothing; `warm_places` (default 2) may do so side by side.
+   A build that fails in such a copy is tried once more from nothing.
+5. **Work volume on a loop file:** deleted images do not give all their room
    back to the host's disk. Set `trim_command` in `worker.toml` (off by
    default) and allow it with `deploy/fleet-trim.sudoers.example`, or with
    `deploy/fleet-trim.path` and `.service` where the worker may not use sudo.

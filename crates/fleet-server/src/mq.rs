@@ -438,6 +438,7 @@ impl Core {
 
     async fn mq_save(&self, st: &MqState) -> Result<()> {
         let queue = st.queue.as_ref().expect("loaded at start");
+        *self.main_now.lock().expect("not poisoned") = queue.main().cloned();
         *self.main_broken.lock().expect("not poisoned") = queue
             .broken_on_main()
             .iter()

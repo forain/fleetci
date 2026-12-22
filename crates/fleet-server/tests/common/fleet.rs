@@ -189,6 +189,7 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
         key: None,
         key_inputs: vec![],
         artifact: None,
+        how: None,
     };
     match spec.kind {
         TaskKind::Plan => {

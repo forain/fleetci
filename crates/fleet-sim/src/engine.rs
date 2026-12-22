@@ -2084,6 +2084,7 @@ impl Sim {
             key: None,
             key_inputs: vec![],
             artifact: None,
+            how: None,
         };
         let report = ShardReport::from_task(&spec, &result);
         let attempt = Attempt::from(&result);

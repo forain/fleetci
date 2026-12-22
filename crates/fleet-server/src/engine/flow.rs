@@ -56,6 +56,7 @@ fn infra_result(
         key: None,
         key_inputs: vec![],
         artifact: None,
+        how: None,
     }
 }
 

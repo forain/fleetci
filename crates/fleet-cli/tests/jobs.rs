@@ -190,6 +190,7 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
         key: None,
         key_inputs: vec![],
         artifact: None,
+        how: None,
     };
     if !done {
         return r;

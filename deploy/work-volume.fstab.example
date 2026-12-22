@@ -7,4 +7,6 @@
 # `discard` does not return everything: see fleet-trim.sudoers.example.
 FLEET/volume.img FLEET/volume     xfs  loop,noatime,discard,nofail 0 0
 FLEET/volume/ws    FLEET/work/ws    none bind,nofail,x-systemd.requires-mounts-for=FLEET/volume 0 0
+# For warm builds (warm_builds = "FLEET/work/warm" in worker.toml):
+FLEET/volume/warm  FLEET/work/warm  none bind,nofail,x-systemd.requires-mounts-for=FLEET/volume 0 0
 FLEET/volume/cache FLEET/work/cache none bind,nofail,x-systemd.requires-mounts-for=FLEET/volume 0 0

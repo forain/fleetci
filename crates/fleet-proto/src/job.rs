@@ -460,6 +460,9 @@ pub struct TaskResult {
     /// `Build` and `FetchArtifact` tasks: the artifact now present on the host.
     #[serde(default)]
     pub artifact: Option<ArtifactRecord>,
+    /// `Build` tasks: `warm: copied ...`, `cold, ...` or `cached`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
 }
 
 /// One pinned input of a build key (design 8.1).

@@ -127,6 +127,8 @@ pub struct Core {
     /// What fails on main without any lane, for the alerts: a copy, since
     /// the queue is locked while git works.
     pub(crate) main_broken: std::sync::Mutex<Vec<String>>,
+    /// Main as the merge queue last saw it: a copy, for the same reason.
+    pub(crate) main_now: std::sync::Mutex<Option<fleet_proto::Sha>>,
     /// Free space on the server's own disks.
     pub disks: crate::disk::Watch,
     /// Serialises appends to the log store.
@@ -182,6 +184,7 @@ impl Core {
             mq: Mutex::new(MqState::default()),
             checkout_tried: std::sync::Mutex::new(0),
             main_broken: Default::default(),
+            main_now: Default::default(),
             disks: Default::default(),
             log_lock: Mutex::new(()),
             delta: Default::default(),

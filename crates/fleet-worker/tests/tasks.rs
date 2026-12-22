@@ -38,6 +38,7 @@ while [ $# -gt 0 ]; do case $1 in
 esac; done
 [ "$LEANDROS_IMAGE_STRICT" = 1 ] || { echo "strict image mode is off"; exit 9; }
 [ -n "$FAKE_COUNT" ] && echo build >> "$FAKE_COUNT"
+[ -n "$FLEET_BUILD_PLACE" ] && echo "place $FLEET_BUILD_PLACE"
 case "$FAKE_BUILD_FAULT" in
   fail) echo "error: could not compile kernel"; exit 101;;
   enospc) echo "write error: No space left on device"; exit 1;;
@@ -1514,6 +1515,98 @@ async fn a_kept_build_tree_is_reset_to_the_commit_and_stays_warm() {
     let planned = h.plan().await.result.planned;
     let s = h.shard(&second, &planned);
     h.run(s).await.completed();
+}
+
+/// Builds start from a copy of the last good tree of their architecture.
+/// Needs a file system that can share blocks; elsewhere the builds start
+/// from nothing, and that is all there is to see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
+    let mut h = Host::new("desk", false, None, |c, base| {
+        c.warm_builds = Some(base.join("farm/warm").to_str().unwrap().into());
+    })
+    .await;
+    let base = h.base.join("farm/warm/x86_64/base/tree");
+    let place = h.base.join("farm/warm/x86_64/place-0/tree");
+    let b = h.spec(TaskKind::Build);
+    let d = h.run(b).await;
+    d.completed();
+    assert!(d.log.contains("build from nothing: no earlier build here"));
+    assert!(d.log.contains("place x86_64-0"), "{}", d.log);
+    assert!(base.join("target/final-x86_64/kernel").is_file());
+    assert!(!place.exists());
+    let clones = std::process::Command::new("cp")
+        .args(["--reflink=always"])
+        .arg(base.join("kernel/main.rs"))
+        .arg(h.base.join("farm/probe"))
+        .output()
+        .is_ok_and(|o| o.status.success());
+    // An output, a stray file, and a source nobody changes, all long ago.
+    write(&base.join("target/warm-marker"), "objects\n", false);
+    write(&base.join("stray.txt"), "left over\n", false);
+    let same = base.join("ports/foo/build.sh");
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    let f = std::fs::File::options().write(true).open(&same).unwrap();
+    f.set_modified(long_ago).unwrap();
+    drop(f);
+
+    let next = |h: &mut Host, text: &str| {
+        let m = h.mirror();
+        write(&m.join("kernel/main.rs"), text, false);
+        h.sha = commit(&m, text);
+    };
+    next(&mut h, "fn main() { second }\n");
+    let b = h.spec(TaskKind::Build);
+    let d = h.run(b).await;
+    let second = d.result.key.clone().unwrap();
+    // What `fleet job` shows.
+    let how = d.result.how.clone().unwrap();
+    if clones {
+        assert!(how.starts_with("warm: copied "), "{how}");
+        assert!(
+            how.ends_with(", 1 files differ, 0 crates compiled"),
+            "{how}"
+        );
+    } else {
+        assert_eq!(how, "cold, 0 crates compiled");
+    }
+    // Once more: the images are here, no tree is made.
+    let mut again = h.spec(TaskKind::Build);
+    again.key = Some(second.clone());
+    let d = h.run(again).await;
+    assert_eq!(d.result.how.as_deref(), Some("cached"));
+    assert!(!d.log.contains("tree at"), "{}", d.log);
+    assert_eq!(git(&base, &["rev-parse", "HEAD"]).trim(), h.sha);
+    let main = std::fs::read_to_string(base.join("kernel/main.rs")).unwrap();
+    assert_eq!(main, "fn main() { second }\n");
+    let rec = h.cache().lookup(&h.id(&second, None)).unwrap();
+    assert_eq!(rec.kernel_tag.as_deref(), Some(&h.sha[..10]));
+    assert!(!base.join("stray.txt").exists());
+    let warm = base.join("target/warm-marker").exists();
+    assert_eq!(warm, clones);
+    if clones {
+        // Unchanged files keep their times, or cargo builds everything.
+        let t = std::fs::metadata(&same).unwrap().modified().unwrap();
+        assert!(t < long_ago + Duration::from_secs(5), "written again");
+    }
+
+    // A build that fails is tried from nothing, and spoils no base.
+    next(&mut h, "fn main() { third }\n");
+    let mut bad = h.spec(TaskKind::Build);
+    bad.env.insert("FAKE_BUILD_FAULT".into(), "fail".into());
+    let before = h.builds();
+    let d = h.run(bad).await;
+    assert_ne!(d.result.rc, Some(0));
+    assert_eq!(h.builds() - before, 1 + usize::from(clones), "{}", d.log);
+    assert_eq!(d.log.contains("once more from nothing"), clones);
+    assert_eq!(base.join("target/warm-marker").exists(), clones);
+    assert!(!place.exists());
+
+    // A base that is broken costs a build from nothing, not the verdict.
+    std::fs::write(base.join(".git/HEAD"), "nonsense").unwrap();
+    h.build().await;
+    assert_eq!(git(&base, &["rev-parse", "HEAD"]).trim(), h.sha);
+    assert!(!base.join("target/warm-marker").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

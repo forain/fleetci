@@ -316,6 +316,13 @@ impl Core {
         if let Some(c) = l.and_then(|l| l.check.clone()) {
             env.insert(ENV_CHECK.to_string(), c);
         }
+        // Its tree is the one later builds should start from.
+        let main = self.main_now.lock().expect("not poisoned").clone();
+        if kind == TaskKind::Build
+            && (spec.kind == JobKind::QueueBatch || main.as_ref() == Some(&spec.sha))
+        {
+            env.insert("FLEET_MAIN".to_string(), "1".to_string());
+        }
         if let (TaskKind::Check | TaskKind::Build, Some(b)) = (kind, &job.meta.base) {
             env.insert(ENV_BASE.to_string(), b.to_string());
         }

@@ -377,7 +377,10 @@ pub fn job_detail(d: &JobDetail) -> String {
                 },
                 match &t.result {
                     Some(r) => match (&r.outcome, r.rc) {
-                        (fleet_proto::TaskOutcome::Completed, Some(rc)) => format!("rc={rc}"),
+                        (fleet_proto::TaskOutcome::Completed, Some(rc)) => match &r.how {
+                            Some(how) => format!("rc={rc}  {how}"),
+                            None => format!("rc={rc}"),
+                        },
                         (fleet_proto::TaskOutcome::Completed, None) => "timeout".to_string(),
                         (fleet_proto::TaskOutcome::Infra { cause, .. }, _) => {
                             format!("infra: {}", kebab(cause))

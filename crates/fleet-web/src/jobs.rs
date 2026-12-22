@@ -319,7 +319,11 @@ fn task_vm(t: &TaskView, now: Ts) -> TaskVm {
                 "bad",
                 format!("{failed} test{} failed", if failed == 1 { "" } else { "s" }),
             ),
-            Some(0) => ("done".to_string(), "ok", String::new()),
+            Some(0) => (
+                "done".to_string(),
+                "ok",
+                r.and_then(|r| r.how.clone()).unwrap_or_default(),
+            ),
             Some(rc) => ("failed".to_string(), "bad", format!("exit code {rc}")),
             None => ("timed out".to_string(), "bad", String::new()),
         },

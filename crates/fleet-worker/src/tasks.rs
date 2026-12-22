@@ -106,6 +106,9 @@ fn d_kernel() -> String {
 fn d_suites() -> Vec<String> {
     vec!["regress".into()]
 }
+fn d_places() -> u32 {
+    2
+}
 fn d_true() -> bool {
     true
 }
@@ -260,6 +263,16 @@ pub struct RunnerConfig {
     /// beside it.
     #[serde(default)]
     pub build_tree: Option<String>,
+    /// Where builds find the trees of earlier ones ([`crate::warm`]): each
+    /// starts from a copy that shares its blocks, in a tree of its own. Must
+    /// be under a farm root, on XFS with reflink, btrfs or APFS; elsewhere
+    /// every build starts from nothing.
+    #[serde(default)]
+    pub warm_builds: Option<String>,
+    /// Builds of one architecture that can work there side by side; one more
+    /// starts from nothing in its workspace. Each place keeps a tree.
+    #[serde(default = "d_places")]
+    pub warm_places: u32,
     /// Commands (substring match) that need a Rust toolchain on the host.
     #[serde(default)]
     pub cargo_commands: Vec<String>,
@@ -293,7 +306,10 @@ pub struct RunnerConfig {
     /// It stages what a fresh worktree lacks on this host (prebuilt port
     /// trees, a per-commit toolchain or environment) and then execs the
     /// command. Exit status 70 from it is an infra failure. It sees
-    /// `FLEET_STEP`, `FLEET_SHA`, `FLEET_ARCH` and `FLEET_WORKSPACE`.
+    /// `FLEET_STEP`, `FLEET_SHA`, `FLEET_ARCH` and `FLEET_WORKSPACE`, and in
+    /// a warm build `FLEET_BUILD_PLACE` (`x86_64-0`). A wrapper that gives
+    /// the tree another path, such as a link, has to use the same one for
+    /// the same place: cargo builds anew for a new path.
     #[serde(default)]
     pub wrapper: Vec<String>,
 }
@@ -328,6 +344,8 @@ impl RunnerConfig {
             default_suites: d_suites(),
             built_tree_files: Vec::new(),
             build_tree: None,
+            warm_builds: None,
+            warm_places: d_places(),
             cargo_commands: Vec::new(),
             lock3: true,
             lock3_dir: None,
@@ -417,6 +435,9 @@ pub struct RunnerReport {
     /// Harness processes run to their end; each owes both final lines.
     #[serde(default)]
     pub invocations: u32,
+    /// Builds: warm, cold or cached, and what that meant.
+    #[serde(default)]
+    pub how: Option<String>,
 }
 
 impl RunnerReport {
@@ -591,6 +612,16 @@ impl TaskHooks for RunnerHooks {
             Ok(_) => {}
             Err(e) => tracing::warn!("artifact cache not collected: {e}"),
         }
+        // Trees for warm builds only save time.
+        if let (CacheNeed::LowDisk, Some(dir)) = (need, &self.cfg.warm_builds) {
+            let Ok(dir) = guard.check_write(&expand_home(dir)) else {
+                return;
+            };
+            let n = crate::warm::drop_bases(&dir);
+            if n > 0 {
+                tracing::info!("low disk: dropped {n} tree(s) of earlier builds");
+            }
+        }
     }
 }
 
@@ -675,6 +706,15 @@ struct Runner {
     store_override: Option<Box<dyn ArtifactStore>>,
     /// Held while this task uses the host's kept build tree.
     tree_lock: Option<nix::fcntl::Flock<std::fs::File>>,
+    /// The place of a warm build. Dropped with its tree unless the build
+    /// was good.
+    place: Option<crate::warm::Place>,
+    /// This build works in a copy of an earlier one's tree.
+    copied: bool,
+    /// How the build started, for its summary line.
+    start: String,
+    /// ... and may not, because the last try in one failed.
+    from_nothing: bool,
 }
 
 /// The same command under [`crate::reap`], which watches its QEMUs.
@@ -958,6 +998,9 @@ impl Runner {
             .env("FLEET_SHA", self.tf.spec.sha.as_str())
             .env("FLEET_ARCH", self.arch())
             .env("FLEET_WORKSPACE", &self.tf.workspace);
+        if let Some(p) = &self.place {
+            cmd.env("FLEET_BUILD_PLACE", p.name());
+        }
         cmd
     }
 
@@ -1062,7 +1105,7 @@ impl Runner {
             .guard
             .check_write(kept.as_deref().unwrap_or(&self.tree()))
             .map_err(|e| (InfraCause::PathRefused, format!("worktree: {e}")))?;
-        if kept.is_some() && self.tree_lock.is_none() {
+        if kept.is_some() && self.tree_lock.is_none() && self.place.is_none() {
             // One build at a time in the kept tree, for as long as this
             // task runs.
             if let Some(parent) = tree.parent() {
@@ -1079,6 +1122,25 @@ impl Runner {
                 nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
                     .map_err(|(_, e)| other(format!("build tree lock: {e}")))?,
             );
+        }
+        let t0 = Instant::now();
+        self.copied = false;
+        self.start = "cold".into();
+        let mut copy_of: Option<String> = None;
+        if let Some(p) = self.place.as_mut().filter(|_| !self.from_nothing) {
+            use crate::warm::Start;
+            match p.fill() {
+                Start::Copy { from } => {
+                    self.copied = true;
+                    self.start = format!(
+                        "warm: copied {} in {:.1} s",
+                        from.chars().take(10).collect::<String>(),
+                        t0.elapsed().as_secs_f64()
+                    );
+                    copy_of = Some(from);
+                }
+                Start::Nothing { why } => say(format!("build from nothing: {why}")),
+            }
         }
         let reuse = kept.is_some() && tree.join(".git").exists();
         let git = |dir: Option<&Path>, args: &[&std::ffi::OsStr]| -> Result<(), Fail> {
@@ -1151,6 +1213,17 @@ impl Runner {
         for d in ["logs", "tmp"] {
             std::fs::create_dir_all(self.tf.workspace.join(d))
                 .map_err(|e| io_fail("workspace", e))?;
+        }
+        if self.place.is_some() {
+            if let Some(from) = copy_of {
+                let diff = buildkey::git(&tree, &["diff", "--name-only", &from, sha.as_str()]);
+                let n = diff.map_or("?".into(), |d| {
+                    d.iter().filter(|b| **b == b'\n').count().to_string()
+                });
+                self.start += &format!(", {n} files differ");
+            }
+            say(format!("{}; build tree at {}", self.start, sha.short()));
+            return Ok(tree);
         }
         if kept.is_some() {
             say(format!(
@@ -1563,14 +1636,172 @@ impl Runner {
             .collect()
     }
 
+    /// Takes a place for a warm build and returns where its tree goes.
+    /// `None`: not configured, or no place is free; then the build works in
+    /// the task's workspace as ever.
+    fn warm_place(&mut self) -> Option<PathBuf> {
+        let dir = expand_home(self.tf.cfg.warm_builds.as_ref()?);
+        // Builds with other settings share no tree.
+        let mut kind = self.arch().to_string();
+        let kcfg = self.tf.spec.env.get("LEANDROS_KCONFIG");
+        for x in self.tf.spec.board.iter().chain(kcfg) {
+            let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '_' };
+            kind = format!("{kind}-{}", x.chars().map(plain).collect::<String>());
+        }
+        let taken = self
+            .guard
+            .check_write(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|d| {
+                crate::warm::Place::take(&d, &kind, self.tf.cfg.warm_places)
+                    .map_err(|e| e.to_string())
+            });
+        match taken {
+            Ok(Some(p)) => {
+                let tree = p.tree();
+                self.place = Some(p);
+                Some(tree)
+            }
+            Ok(None) => {
+                say("build from nothing: all places for warm builds are at work");
+                None
+            }
+            Err(e) => {
+                say(format!("build from nothing: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Finished images in a copy of an earlier tree: what is there after the
+    /// build was made by it. Files git tracks are the commit's and stay.
+    fn remove_old_images(&self, tree: &Path, bc: &BoardCfg) -> Result<(), Fail> {
+        let gone = |r: std::io::Result<()>| match r {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_fail("old image", e)),
+            _ => Ok(()),
+        };
+        for pat in bc.artifact_files.iter().chain(&bc.strict_files) {
+            for arch in Arch::ALL {
+                let (rel, _) = subst(pat, arch.as_str());
+                let rel = crate::cache::safe_rel(&rel).map_err(other)?;
+                gone(std::fs::remove_file(tree.join(rel)))?;
+            }
+        }
+        for dir in ["", "target"] {
+            let rd = std::fs::read_dir(tree.join(dir));
+            for e in rd.into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let image = name.ends_with(".img") || name.contains(".img.");
+                let initrd = name.starts_with("initrd-") && name.contains(".cpio");
+                if dir == "target" && name.starts_with("final-") {
+                    gone(std::fs::remove_dir_all(e.path()))?;
+                } else if dir.is_empty()
+                    && (image || initrd)
+                    && buildkey::git(tree, &["ls-files", "--error-unmatch", &name]).is_err()
+                {
+                    gone(std::fs::remove_file(e.path()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the task's images. What goes wrong in a copy of an earlier
+    /// tree is tried once more from nothing: only that failure is the
+    /// commit's own.
     fn build(&mut self) -> Result<i32, Fail> {
+        let first = self.build_once();
+        let failed = !matches!(first, Ok(0));
+        let no_space = matches!(first, Err((InfraCause::Enospc, _)));
+        if !(self.copied && failed && !no_space && self.place.is_some()) {
+            return first;
+        }
+        let why = match first {
+            Ok(rc) => format!("rc={rc}"),
+            Err((_, why)) => why,
+        };
+        say(format!(
+            "the build in a copy of an earlier tree failed ({why}): once more from nothing"
+        ));
+        self.place = None;
+        self.from_nothing = true;
+        self.build_once()
+    }
+
+    fn artifact_id(&self, key: &BuildKey) -> Result<ArtifactId, Fail> {
+        ArtifactId::new(
+            key,
+            self.tf.spec.requirements.arch,
+            self.tf.spec.board.as_deref(),
+        )
+        .map_err(other)
+    }
+
+    /// Keeps the artifact from being evicted, and other tasks from making it
+    /// at the same time: one that waits here finds it made.
+    fn hold_artifact(
+        &self,
+        id: &ArtifactId,
+    ) -> Result<(crate::cache::Pin, nix::fcntl::Flock<std::fs::File>), Fail> {
+        let pin = self.cache.pin(&self.guard, id).map_err(cache_fail)?;
+        let serial = self
+            .cache
+            .lock_artifact(&self.guard, id)
+            .map_err(cache_fail)?;
+        Ok((pin, serial))
+    }
+
+    /// Ends the build if this host has a complete and whole artifact.
+    fn build_cached(&mut self, id: &ArtifactId) -> Result<Option<i32>, Fail> {
+        let Some(rec) = self.cache.lookup(id) else {
+            return Ok(None);
+        };
+        let lacks = self.missing_tree_files(&rec);
+        match self.cache.verify_and_index(&self.guard, id, &rec) {
+            Ok(()) if lacks.is_empty() => {
+                say(format!(
+                    "build: cached {id} (built on {}); nothing to build",
+                    rec.built_on
+                ));
+                self.report.how = Some("cached".into());
+                return self.built(id, rec).map(Some);
+            }
+            // Stored before these files belonged to an artifact (or by
+            // another host's list): incomplete here.
+            Ok(()) => say(format!(
+                "the cached artifact lacks {}: building again",
+                lacks.join(", ")
+            )),
+            Err(e) => say(format!(
+                "the cached artifact fails its integrity check ({e}): building again"
+            )),
+        }
+        self.cache.discard(&self.guard, id).map_err(cache_fail)?;
+        Ok(None)
+    }
+
+    fn build_once(&mut self) -> Result<i32, Fail> {
         let arch = self.arch();
         let bc = self.board_cfg()?;
+        // The images may be here already, or in the making by another task:
+        // that is known before any tree is made.
+        let mut held = None;
+        if let Some(want) = self.tf.spec.key.clone() {
+            let id = self.artifact_id(&want)?;
+            held = Some(self.hold_artifact(&id)?);
+            if let Some(rc) = self.build_cached(&id)? {
+                return Ok(rc);
+            }
+        }
         let kept = match (&self.tf.cfg.build_tree, &self.tf.spec.board) {
             (Some(t), None) => Some(expand_home(t)),
             _ => None,
         };
+        let kept = kept.or_else(|| self.warm_place());
         let tree = self.checkout_into(kept)?;
+        if self.place.is_some() {
+            self.remove_old_images(&tree, &bc)?;
+        }
         // Before anything is mutated.
         let (key, inputs) = self.key(&tree)?;
         if let Some(want) = self.tf.spec.key.clone() {
@@ -1599,44 +1830,17 @@ impl Runner {
                 )));
             }
         }
-        let id = ArtifactId::new(
-            &key,
-            self.tf.spec.requirements.arch,
-            self.tf.spec.board.as_deref(),
-        )
-        .map_err(other)?;
-        let _pin = self.cache.pin(&self.guard, &id).map_err(cache_fail)?;
-        let _serial = self
-            .cache
-            .lock_artifact(&self.guard, &id)
-            .map_err(cache_fail)?;
-        if let Some(rec) = self.cache.lookup(&id) {
-            let lacks = self.missing_tree_files(&rec);
-            match self.cache.verify_and_index(&self.guard, &id, &rec) {
-                Ok(()) if !lacks.is_empty() => {
-                    // Stored before these files belonged to an artifact (or
-                    // by another host's list): incomplete here.
-                    say(format!(
-                        "the cached artifact lacks {}: building again",
-                        lacks.join(", ")
-                    ));
-                    self.cache.discard(&self.guard, &id).map_err(cache_fail)?;
+        let id = self.artifact_id(&key)?;
+        let _held = match held {
+            Some(h) => h,
+            None => {
+                let h = self.hold_artifact(&id)?;
+                if let Some(rc) = self.build_cached(&id)? {
+                    return Ok(rc);
                 }
-                Ok(()) => {
-                    say(format!(
-                        "build: cached {id} (built on {}); nothing to build",
-                        rec.built_on
-                    ));
-                    return self.built(&id, rec);
-                }
-                Err(e) => {
-                    say(format!(
-                        "the cached artifact fails its integrity check ({e}): building again"
-                    ));
-                    self.cache.discard(&self.guard, &id).map_err(cache_fail)?;
-                }
+                h
             }
-        }
+        };
         let cfg = self.tf.cfg.clone();
         if !cfg.strict_marker.is_empty() && !tree.join(&cfg.strict_marker).is_file() {
             say(format!(
@@ -1673,6 +1877,7 @@ impl Runner {
             .map_err(|e| other(format!("cannot start the build script: {}", e.kind())))?;
         let mut compile_error = false;
         let mut enospc = false;
+        let mut crates = 0u32;
         let (rc, _) = piped.run(
             None,
             |l| {
@@ -1685,9 +1890,13 @@ impl Runner {
                 if l.contains("No space left on device") {
                     enospc = true;
                 }
+                crates += u32::from(l.trim_start().starts_with("Compiling "));
             },
             || None,
         );
+        let how = format!("{}, {crates} crates compiled", self.start);
+        say(how.as_str());
+        self.report.how = Some(how);
         say(format!("build rc={rc} {}s", t0.elapsed().as_secs()));
         if rc == RC_INFRA && !cfg.wrapper.is_empty() {
             return Err(other(
@@ -1802,6 +2011,15 @@ impl Runner {
             .commit(&self.guard, &id, &staged, &rec)
             .map_err(cache_fail)?;
         say(format!("build: stored {id} ({} files)", rec.files.len()));
+        if let Some(p) = self.place.take() {
+            // Before the upload: the next build need not wait for that.
+            let main = self.tf.spec.env.contains_key("FLEET_MAIN");
+            match p.keep(self.tf.spec.sha.as_str(), main) {
+                Ok(true) => say("the next builds start from this tree"),
+                Ok(false) => say("the next builds start from main's tree"),
+                Err(e) => say(format!("note: the tree is not kept: {e}")),
+            }
+        }
         let r = self.built(&id, rec);
         if let Err(e) = self
             .cache
@@ -2518,6 +2736,10 @@ pub fn run_with_store(task_file: &Path, store: Option<Box<dyn ArtifactStore>>) -
         report: RunnerReport::default(),
         store_override: store,
         tree_lock: None,
+        place: None,
+        copied: false,
+        start: String::new(),
+        from_nothing: false,
     };
     say(format!(
         "{kind:?} task {} attempt {} at {} for {}",
