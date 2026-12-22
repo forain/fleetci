@@ -302,7 +302,7 @@ pub fn push_check(
     check("binaries", binaries.into_iter().collect());
 
     if h.fsck {
-        let mut args = vec!["fsck", "--no-dangling", "--no-progress"];
+        let mut args = vec!["fsck", "--no-dangling", "--no-progress", "--no-reflogs"];
         if !h.fsck_full {
             args.push("--connectivity-only");
         }
