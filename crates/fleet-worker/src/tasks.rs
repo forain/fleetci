@@ -712,6 +712,33 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<u64> {
     crate::sparse::copy(from, to)
 }
 
+/// Whether a `host:` script, as it is at the task's sha, starts a compiler:
+/// it runs `cargo` or one of the build scripts. Read from the script, so a
+/// new test is never sent to a host that cannot run it. Tests that build in
+/// a less direct way are named in `cargo_commands`.
+fn compiles(harness_dir: &Path, command: &str) -> bool {
+    let Some(rest) = command.strip_prefix("host:") else {
+        return false;
+    };
+    let script = rest.split_whitespace().next().unwrap_or("");
+    if crate::cache::safe_rel(script).is_err() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(harness_dir.join(script)) else {
+        return false;
+    };
+    // An argument of a command line, so prose about a build does not count.
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .any(|l| {
+            ['"', '\''].iter().any(|q| {
+                l.contains(&format!("{q}cargo{q}"))
+                    || l.contains(&format!("scripts/build-all.sh{q}"))
+                    || l.contains(&format!("scripts/check-rpi5.sh{q}"))
+            })
+        })
+}
+
 /// The harness's own rule for a `host:` script that boots its own VM,
 /// applied to the script at the task's sha. Anything else shares the boot.
 fn self_boots(harness_dir: &Path, command: &str) -> bool {
@@ -1246,12 +1273,13 @@ impl Runner {
                 }
                 planned.push(PlannedCommand {
                     self_boots: self_boots(&harness_dir, &name),
-                    needs_cargo: self
-                        .tf
-                        .cfg
-                        .cargo_commands
-                        .iter()
-                        .any(|c| name.contains(c.as_str())),
+                    needs_cargo: compiles(&harness_dir, &name)
+                        || self
+                            .tf
+                            .cfg
+                            .cargo_commands
+                            .iter()
+                            .any(|c| name.contains(c.as_str())),
                     // Suites of one harness run share the boot and its
                     // kernel command line, so a suite is the boot group.
                     boot_group: suite.clone(),
@@ -2273,6 +2301,31 @@ pub fn run(task_file: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_that_compiles_is_recognised_from_its_script() {
+        let t = tempfile::tempdir().unwrap();
+        let has = |text: &str| {
+            std::fs::write(t.path().join("x.py"), text).unwrap();
+            compiles(t.path(), "host:x.py --fast")
+        };
+        assert!(has(
+            "r = subprocess.run([\"./scripts/build-all.sh\", \"--arch\", arch], cwd=VAR)\n"
+        ));
+        assert!(has("cargo = ['cargo', 'test', '--release']\n"));
+        assert!(has(
+            "r = run([os.path.join(REPO, \"scripts/check-rpi5.sh\")])\n"
+        ));
+        // Prose, comments and hints are not builds.
+        assert!(!has(
+            "\"\"\"Needs a kernel from ./scripts/build-all.sh with KVM=y.\"\"\"\n"
+        ));
+        assert!(!has("# subprocess.run([\"cargo\", \"test\"])\n"));
+        assert!(!has("print(\"run ./scripts/build-all.sh first\")\n"));
+        assert!(!compiles(t.path(), "/bin/vfstest"));
+        assert!(!compiles(t.path(), "host:../x.py"));
+        assert!(!compiles(t.path(), "host:missing.py"));
+    }
 
     #[test]
     fn patterns_and_tags() {
