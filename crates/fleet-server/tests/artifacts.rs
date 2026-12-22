@@ -13,10 +13,14 @@ use fleet_server::ca;
 use fleet_server::config::TlsConfig;
 use fleet_server::net::{mtls_server_config, serve_workers, WorkerSecurity};
 use fleet_server::{Core, ManualClock, Peer};
-use fleet_worker::cache::ArtifactId;
-use fleet_worker::store::{download, upload, ArtifactStore, HttpStore, HttpStoreCfg, StoreError};
+use fleet_worker::cache::{ArtifactId, Cache};
+use fleet_worker::guard::FsGuard;
+use fleet_worker::store::{
+    download, download_with, upload, ArtifactStore, HttpStore, HttpStoreCfg, StoreError,
+};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 const KEY: &str = "0123456789abcdef";
@@ -31,8 +35,17 @@ struct Rig {
     _listener: tokio::task::JoinHandle<()>,
 }
 
+/// On a filesystem that shares extents when FLEET_REFLINK_DIR names a
+/// directory on one.
+fn scratch() -> tempfile::TempDir {
+    match std::env::var_os("FLEET_REFLINK_DIR") {
+        Some(d) => tempfile::tempdir_in(d).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    }
+}
+
 async fn rig() -> Rig {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = scratch();
     let ca_dir = tmp.path().join("ca");
     let ca_files = ca::init(&ca_dir).unwrap();
     let server = ca::issue_server(
@@ -592,4 +605,680 @@ async fn the_store_gc_keeps_main_pinned_and_referenced_keys() {
         dir(keys[0]).join("aarch64/-/record.json").exists(),
         "main's key stays"
     );
+}
+
+// ---- delta transfers
+
+const B: usize = fleet_delta::BLOCK as usize;
+
+/// `n` blocks of reproducible noise.
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut v = Vec::with_capacity(n * B);
+    while v.len() < n * B {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v
+}
+
+/// Data, a hole, data: 600 blocks used of 800.
+fn image_v1() -> Vec<u8> {
+    let mut v = noise(1, 300);
+    v.resize(500 * B, 0);
+    v.extend(noise(2, 300));
+    v
+}
+
+/// New blocks near the start move everything else; the end is no block.
+fn image_v2() -> Vec<u8> {
+    let old = image_v1();
+    let mut v = old[..10 * B].to_vec();
+    v.extend(noise(3, 20));
+    v.extend_from_slice(&old[10 * B..]);
+    v.extend_from_slice(&noise(4, 1)[..1000]);
+    v
+}
+/// What of v2 is not in v1.
+const NEW: u64 = 20 * B as u64 + 1000;
+const KNOWN: u64 = 600 * B as u64;
+
+fn one_file(dir: &Path, key: &str, data: &[u8]) -> ArtifactRecord {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("disk.img"), data).unwrap();
+    ArtifactRecord {
+        key: BuildKey::new(key),
+        arch: Arch::Aarch64,
+        board: None,
+        kind: ArtifactKind::ImageSet,
+        built_on: "mac".into(),
+        files: vec![ArtifactFile {
+            path: "disk.img".into(),
+            size: data.len() as u64,
+            sha256: sha256_file(&dir.join("disk.img")).unwrap(),
+        }],
+        kernel_tag: None,
+    }
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// The real client with a meter, a wire cutter and an index forger.
+struct Probe {
+    inner: Arc<HttpStore>,
+    /// No delta endpoints, as an old server.
+    old: bool,
+    forge: Option<fn(Vec<u8>) -> Vec<u8>>,
+    /// Break the next block transfer after so many bytes, then run this.
+    cut: Mutex<Option<(u64, Hook)>>,
+    whole: AtomicU64,
+    blocks: AtomicU64,
+    sent_whole: AtomicU64,
+    sent_delta: AtomicU64,
+}
+
+impl Probe {
+    fn new(inner: Arc<HttpStore>) -> Self {
+        Probe {
+            inner,
+            old: false,
+            forge: None,
+            cut: Mutex::new(None),
+            whole: AtomicU64::new(0),
+            blocks: AtomicU64::new(0),
+            sent_whole: AtomicU64::new(0),
+            sent_delta: AtomicU64::new(0),
+        }
+    }
+    fn got(&self) -> (u64, u64) {
+        let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        (n(&self.whole), n(&self.blocks))
+    }
+    fn sent(&self) -> (u64, u64) {
+        let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        (n(&self.sent_whole), n(&self.sent_delta))
+    }
+}
+
+struct Meter<'a, T: ?Sized> {
+    io: &'a mut T,
+    n: &'a AtomicU64,
+    left: u64,
+}
+impl<T: std::io::Write + ?Sized> std::io::Write for Meter<'_, T> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Err(std::io::Error::other("cut"));
+        }
+        let n = self.io.write(&b[..b.len().min(self.left as usize)])?;
+        self.left -= n as u64;
+        self.n.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.io.flush()
+    }
+}
+impl<T: std::io::Read + ?Sized> std::io::Read for Meter<'_, T> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let want = b.len().min(self.left as usize);
+        let n = self.io.read(&mut b[..want])?;
+        self.left -= n as u64;
+        self.n.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+impl ArtifactStore for Probe {
+    fn stored_len(&self, id: &ArtifactId, path: &str) -> Result<Option<u64>, StoreError> {
+        self.inner.stored_len(id, path)
+    }
+    fn put_range(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        offset: u64,
+        total: u64,
+        body: &mut dyn std::io::Read,
+    ) -> Result<(), StoreError> {
+        let mut m = Meter {
+            io: body,
+            n: &self.sent_whole,
+            left: u64::MAX,
+        };
+        self.inner.put_range(id, path, offset, total, &mut m)
+    }
+    fn get_range(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        offset: u64,
+        out: &mut dyn std::io::Write,
+    ) -> Result<u64, StoreError> {
+        let mut m = Meter {
+            io: out,
+            n: &self.whole,
+            left: u64::MAX,
+        };
+        self.inner.get_range(id, path, offset, &mut m)
+    }
+    fn put_record(&self, id: &ArtifactId, rec: &ArtifactRecord) -> Result<(), StoreError> {
+        self.inner.put_record(id, rec)
+    }
+    fn get_record(&self, id: &ArtifactId) -> Result<Option<ArtifactRecord>, StoreError> {
+        self.inner.get_record(id)
+    }
+    fn get_index(&self, id: &ArtifactId, path: &str) -> Result<Vec<u8>, StoreError> {
+        if self.old {
+            return Err(StoreError::Status(404, "no such worker endpoint".into()));
+        }
+        let i = self.inner.get_index(id, path)?;
+        Ok(match self.forge {
+            Some(f) => f(i),
+            None => i,
+        })
+    }
+    fn get_blocks(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        ranges: &[fleet_delta::Range],
+        size: u64,
+        out: &mut dyn std::io::Write,
+    ) -> Result<u64, StoreError> {
+        let cut = self.cut.lock().unwrap().take();
+        let mut m = Meter {
+            io: out,
+            n: &self.blocks,
+            left: cut.as_ref().map_or(u64::MAX, |c| c.0),
+        };
+        let r = self.inner.get_blocks(id, path, ranges, size, &mut m);
+        if let Some((_, then)) = cut {
+            assert!(r.is_err());
+            then();
+            return Err(StoreError::Transport("cut".into()));
+        }
+        r
+    }
+    fn offer(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        index: &[u8],
+    ) -> Result<fleet_delta::Offer, StoreError> {
+        if self.old {
+            return Err(StoreError::Status(404, "no such worker endpoint".into()));
+        }
+        self.inner.offer(id, path, index)
+    }
+    fn put_delta(
+        &self,
+        id: &ArtifactId,
+        path: &str,
+        body: &mut dyn std::io::Read,
+        len: u64,
+    ) -> Result<fleet_delta::Stats, StoreError> {
+        let cut = self.cut.lock().unwrap().take();
+        let mut m = Meter {
+            io: body,
+            n: &self.sent_delta,
+            left: cut.as_ref().map_or(u64::MAX, |c| c.0),
+        };
+        let r = self.inner.put_delta(id, path, &mut m, len);
+        if let Some((_, then)) = cut {
+            assert!(r.is_err());
+            then();
+            return Err(StoreError::Transport("cut".into()));
+        }
+        r
+    }
+}
+
+/// A Pi's cache in a farm root of its own.
+struct PiCache {
+    guard: FsGuard,
+    cache: Cache,
+}
+
+impl PiCache {
+    fn new(r: &Rig, name: &str) -> Self {
+        let farm = r.tmp.path().canonicalize().unwrap().join(name);
+        std::fs::create_dir_all(&farm).unwrap();
+        PiCache {
+            guard: FsGuard::new(&[farm.to_str().unwrap()], &[]),
+            cache: Cache::new(farm.join("cache"), 1 << 40),
+        }
+    }
+
+    /// What the fetch task does; returns its log.
+    fn fetch(&self, store: &dyn ArtifactStore, key: &str) -> Result<Vec<String>, StoreError> {
+        let id = id(key);
+        let mut log = Vec::new();
+        let partial = self.cache.partial(&self.guard, &id).unwrap();
+        let bases = self.cache.bases(&self.guard, &id).unwrap();
+        let rec = download_with(store, &id, &partial, Some(&bases), &mut |l| log.push(l))?;
+        self.cache.commit(&self.guard, &id, &partial, &rec).unwrap();
+        self.cache.verify(&id, &rec).unwrap();
+        Ok(log)
+    }
+
+    fn file(&self, key: &str) -> PathBuf {
+        self.cache.files_dir(&id(key)).join("disk.img")
+    }
+    fn index(&self, key: &str) -> PathBuf {
+        self.cache.index_dir(&id(key)).join("disk.img")
+    }
+}
+
+impl Rig {
+    async fn publish(&self, key: &str, data: &[u8]) -> (Probe, Vec<String>) {
+        let p = Probe::new(self.store("mac"));
+        self.publish_with(p, key, data).await
+    }
+
+    async fn publish_with(&self, p: Probe, key: &str, data: &[u8]) -> (Probe, Vec<String>) {
+        let dir = self.tmp.path().join(format!("src-{key}"));
+        let rec = one_file(&dir, key, data);
+        let id = id(key);
+        blocking(move || {
+            let mut log = Vec::new();
+            upload(&p, &id, &dir, &rec, &mut |l| log.push(l)).unwrap();
+            (p, log)
+        })
+        .await
+    }
+
+    async fn fetch(&self, c: &Arc<PiCache>, p: Probe, key: &'static str) -> (Probe, Vec<String>) {
+        let c = c.clone();
+        blocking(move || {
+            let log = c.fetch(&p, key).unwrap();
+            (p, log)
+        })
+        .await
+    }
+
+    fn stored(&self, key: &str) -> PathBuf {
+        self.core
+            .config()
+            .artifact_dir()
+            .join(key)
+            .join("aarch64/-")
+    }
+}
+
+fn used(p: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).unwrap().blocks() * 512
+}
+
+fn flip(p: &Path, at: usize) {
+    let mut d = std::fs::read(p).unwrap();
+    d[at] ^= 1;
+    std::fs::write(p, d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_new_blocks_travel_in_both_directions() {
+    let r = rig().await;
+    let pi = Arc::new(PiCache::new(&r, "pi"));
+    let (v1, v2) = (image_v1(), image_v2());
+
+    // Nothing to build on: whole files, and the index comes for free.
+    let (p, _) = r.publish(KEY, &v1).await;
+    assert_eq!(p.sent(), (v1.len() as u64, 0));
+    assert!(r.stored(KEY).join("index/disk.img").exists());
+    let (p, _) = r.fetch(&pi, Probe::new(r.store("pi1")), KEY).await;
+    assert_eq!(p.got(), (v1.len() as u64, 0));
+    assert!(pi.index(KEY).exists());
+
+    // The successor: up.
+    let (p, log) = r.publish(KEY2, &v2).await;
+    assert_eq!(p.sent(), (0, NEW + 2 * 8), "{log:?}");
+    let stored = r.stored(KEY2);
+    assert_eq!(std::fs::read(stored.join("files/disk.img")).unwrap(), v2);
+    assert!(stored.join("index/disk.img").exists() && !stored.join("offer").exists());
+    let e = &events_of(&r.core, "artifact.delta").await[0].detail;
+    let n = |k: &str| e[k].as_u64().unwrap();
+    assert_eq!(n("received"), NEW);
+    assert_eq!(n("shared") + n("copied"), KNOWN);
+
+    // And down.
+    let (p, log) = r.fetch(&pi, Probe::new(r.store("pi1")), KEY2).await;
+    assert_eq!(p.got(), (0, NEW), "{log:?}");
+    assert_eq!(std::fs::read(pi.file(KEY2)).unwrap(), v2);
+    assert_eq!(
+        std::fs::read(pi.file(KEY)).unwrap(),
+        v1,
+        "the base is as it was"
+    );
+    let line = log.iter().find(|l| l.contains(" MB image")).unwrap();
+    println!("{line}");
+    let tail = if n("shared") > 0 {
+        "received 1 MB, shared 3 MB, copied 0 MB"
+    } else {
+        eprintln!("sharing skipped: this filesystem does not share extents");
+        "received 1 MB, shared 0 MB, copied 3 MB"
+    };
+    assert!(line.contains(tail), "{line}");
+    // The hole of 200 blocks is one on both sides.
+    for f in [stored.join("files/disk.img"), pi.file(KEY2)] {
+        assert!(used(&f) <= 660 * B as u64, "{}: {}", f.display(), used(&f));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn artifacts_from_before_the_indexes_serve_as_bases() {
+    let r = rig().await;
+    let pi = Arc::new(PiCache::new(&r, "pi"));
+    r.publish(KEY, &image_v1()).await;
+    r.fetch(&pi, Probe::new(r.store("pi1")), KEY).await;
+    std::fs::remove_dir_all(r.stored(KEY).join("index")).unwrap();
+    std::fs::remove_file(pi.index(KEY)).unwrap();
+    let (p, _) = r.publish(KEY2, &image_v2()).await;
+    assert_eq!(p.sent(), (0, NEW + 2 * 8));
+    std::fs::remove_dir_all(r.stored(KEY2).join("index")).unwrap();
+    let (p, _) = r.fetch(&pi, Probe::new(r.store("pi1")), KEY2).await;
+    assert_eq!(p.got(), (0, NEW));
+    assert!(pi.index(KEY).exists() && r.stored(KEY2).join("index/disk.img").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_server_gets_and_sends_whole_files() {
+    let r = rig().await;
+    let pi = Arc::new(PiCache::new(&r, "pi"));
+    let old = || {
+        let mut p = Probe::new(r.store("pi1"));
+        p.old = true;
+        p
+    };
+    r.publish(KEY, &image_v1()).await;
+    r.fetch(&pi, Probe::new(r.store("pi1")), KEY).await;
+    let v2 = image_v2();
+    let mut p = Probe::new(r.store("mac"));
+    p.old = true;
+    let (p, _) = r.publish_with(p, KEY2, &v2).await;
+    assert_eq!(p.sent(), (v2.len() as u64, 0));
+    let (p, log) = r.fetch(&pi, old(), KEY2).await;
+    assert_eq!(p.got(), (v2.len() as u64, 0), "{log:?}");
+    assert_eq!(std::fs::read(pi.file(KEY2)).unwrap(), v2);
+
+    // A server that refuses without reading a long body: its answer
+    // arrives all the same, at once.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let app = axum::Router::new().fallback(|| async { StatusCode::NOT_FOUND });
+        axum::serve(l, app).await.unwrap();
+    });
+    let e = blocking(move || {
+        let s = HttpStore::new(&HttpStoreCfg {
+            base,
+            ca: None,
+            cert: None,
+            key: None,
+        })
+        .unwrap();
+        s.offer(&id(KEY), "disk.img", &vec![1u8; 20 << 20])
+    });
+    let e = tokio::time::timeout(std::time::Duration::from_secs(20), e)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(e, StoreError::Status(404, _)), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_base_costs_a_whole_transfer_and_nothing_else() {
+    let r = rig().await;
+    let pi = Arc::new(PiCache::new(&r, "pi"));
+    let v2 = image_v2();
+    r.publish(KEY, &image_v1()).await;
+    r.fetch(&pi, Probe::new(r.store("pi1")), KEY).await;
+
+    // In the store: found when the file is built, then sent whole.
+    let base = r.stored(KEY).join("files/disk.img");
+    flip(&base, 600 * B);
+    let (p, log) = r.publish(KEY2, &v2).await;
+    assert_eq!(p.sent(), (v2.len() as u64, NEW + 2 * 8), "{log:?}");
+    let stored = r.stored(KEY2).join("files/disk.img");
+    assert_eq!(std::fs::read(&stored).unwrap(), v2);
+    assert!(
+        !r.stored(KEY).join("index/disk.img").exists(),
+        "the base is checked before it serves again"
+    );
+
+    // In the cache of a Pi: the same.
+    flip(&pi.file(KEY), 5);
+    let (p, log) = r.fetch(&pi, Probe::new(r.store("pi1")), KEY2).await;
+    assert_eq!(p.got(), (v2.len() as u64, NEW), "{log:?}");
+    assert_eq!(std::fs::read(pi.file(KEY2)).unwrap(), v2);
+    assert!(!pi.index(KEY).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tampered_index_never_yields_a_wrong_file() {
+    let r = rig().await;
+    let v2 = image_v2();
+    r.publish(KEY, &image_v1()).await;
+    r.publish(KEY2, &v2).await;
+    // Damaged on the way: not used.
+    let damaged = |mut i: Vec<u8>| {
+        i[200] ^= 1;
+        i
+    };
+    // Well-formed, but two blocks have changed places.
+    let lying = |mut i: Vec<u8>| {
+        use sha2::Digest;
+        let end = i.len() - 16;
+        let (a, b) = (end - 16 * 100, end - 16 * 50);
+        for k in 0..16 {
+            i.swap(a + k, b + k);
+        }
+        let sum = sha2::Sha256::digest(&i[..end]);
+        i[end..].copy_from_slice(&sum[..16]);
+        i
+    };
+    for (n, forge, blocks) in [
+        ("a", damaged as fn(Vec<u8>) -> Vec<u8>, 0),
+        ("b", lying, NEW),
+    ] {
+        let pi = Arc::new(PiCache::new(&r, n));
+        r.fetch(&pi, Probe::new(r.store("pi1")), KEY).await;
+        let mut p = Probe::new(r.store("pi1"));
+        p.forge = Some(forge);
+        let (p, log) = r.fetch(&pi, p, KEY2).await;
+        assert_eq!(p.got(), (v2.len() as u64, blocks), "{log:?}");
+        assert_eq!(std::fs::read(pi.file(KEY2)).unwrap(), v2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delta_that_saves_too_little_is_not_made() {
+    let r = rig().await;
+    let pi = Arc::new(PiCache::new(&r, "pi"));
+    r.publish(KEY, &noise(1, 500)).await;
+    r.fetch(&pi, Probe::new(r.store("pi1")), KEY).await;
+    // 50 of 500 blocks are known.
+    let mut next = noise(7, 450);
+    next.extend_from_slice(&noise(1, 500)[..50 * B]);
+    let (p, _) = r.publish(KEY2, &next).await;
+    assert_eq!(p.sent(), (next.len() as u64, 0));
+    let (p, log) = r.fetch(&pi, Probe::new(r.store("pi1")), KEY2).await;
+    assert_eq!(p.got(), (next.len() as u64, 0));
+    assert!(log.iter().any(|l| l.contains("too few")), "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_restart_costs_nothing_that_has_arrived() {
+    let mut r = rig().await;
+    let pi = Arc::new(PiCache::new(&r, "pi"));
+    // Many new blocks in the front, middle and end.
+    let v1 = image_v1();
+    let mut v2 = noise(5, 30);
+    v2.extend_from_slice(&v1[..200 * B]);
+    v2.extend(noise(6, 30));
+    v2.extend_from_slice(&v1[200 * B..]);
+    v2.extend(noise(8, 30));
+    let new = 90 * B as u64;
+    r.publish(KEY, &v1).await;
+    r.fetch(&pi, Probe::new(r.store("pi1")), KEY).await;
+
+    // The server goes away in the middle of a transfer and another process
+    // takes over its port and directory.
+    let cfg = r.core.config().clone();
+    let tls = TlsConfig {
+        ca_cert: r.ca_cert.clone(),
+        server_cert: r.tmp.path().join("issued/server.crt"),
+        server_key: r.tmp.path().join("issued/server.key"),
+    };
+    let tls = if tls.server_cert.exists() {
+        tls
+    } else {
+        let s = ca::issue_server(
+            &r.ca_dir,
+            &r.tmp.path().join("issued"),
+            &["127.0.0.1".to_string()],
+            30,
+            true,
+        )
+        .unwrap();
+        TlsConfig {
+            ca_cert: r.ca_cert.clone(),
+            server_cert: s.cert,
+            server_key: s.key,
+        }
+    };
+    let restart = |old: tokio::task::JoinHandle<()>| {
+        let (cfg, tls, addr) = (cfg.clone(), tls.clone(), r.addr);
+        let rt = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let hook: Hook = Box::new(move || {
+            old.abort();
+            rt.spawn(async move {
+                let _ = old.await;
+                // For a moment nobody answers.
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let clock = Arc::new(ManualClock::new(T0));
+                let core = Core::open(cfg, clock).await.unwrap();
+                let sec = WorkerSecurity::Mtls(mtls_server_config(&tls).unwrap());
+                let (_, l) = serve_workers(core.clone(), addr, sec).await.unwrap();
+                let _ = tx.send((core, l));
+            });
+        });
+        (hook, rx)
+    };
+
+    let cut = 40 * B as u64 + 100;
+    let first = std::mem::replace(&mut r._listener, tokio::spawn(async {}));
+    let (hook, up) = restart(first);
+    let p = Probe::new(r.store("mac"));
+    *p.cut.lock().unwrap() = Some((cut, hook));
+    let (p, log) = r.publish_with(p, KEY2, &v2).await;
+    let (core, listener) = up.await.unwrap();
+    (r.core, r._listener) = (core, listener);
+    assert!(
+        log.iter().any(|l| l.contains("resuming at byte")),
+        "{log:?}"
+    );
+    let (whole, sent) = p.sent();
+    assert_eq!(whole, 0, "{log:?}");
+    // What was still in flight when the wire broke is the only loss.
+    assert!(sent < new + 2 * cut, "{sent}");
+    assert_eq!(
+        std::fs::read(r.stored(KEY2).join("files/disk.img")).unwrap(),
+        v2
+    );
+
+    let first = std::mem::replace(&mut r._listener, tokio::spawn(async {}));
+    let (hook, up) = restart(first);
+    let p = Probe::new(r.store("pi1"));
+    *p.cut.lock().unwrap() = Some((cut, hook));
+    let (p, log) = r.fetch(&pi, p, KEY2).await;
+    let (_core, _listener) = up.await.unwrap();
+    let (whole, got) = p.got();
+    assert_eq!(whole, 0, "{log:?}");
+    // The cut block arrives twice, nothing else.
+    assert_eq!(got, new + 100, "{log:?}");
+    assert_eq!(std::fs::read(pi.file(KEY2)).unwrap(), v2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_fetch_goes_on_from_its_partial_file() {
+    let r = rig().await;
+    let pi = Arc::new(PiCache::new(&r, "pi"));
+    let v2 = image_v2();
+    r.publish(KEY, &image_v1()).await;
+    r.fetch(&pi, Probe::new(r.store("pi1")), KEY).await;
+    r.publish(KEY2, &v2).await;
+    let partial = pi.cache.partial(&pi.guard, &id(KEY2)).unwrap();
+    std::fs::write(partial.join("files/disk.img"), &v2[..15 * B + 7]).unwrap();
+    let (p, _) = r.fetch(&pi, Probe::new(r.store("pi1")), KEY2).await;
+    assert_eq!(p.got(), (0, NEW - 5 * B as u64));
+    // A leftover that is wrong is fetched again, whole.
+    let pi = Arc::new(PiCache::new(&r, "other"));
+    let partial = pi.cache.partial(&pi.guard, &id(KEY2)).unwrap();
+    std::fs::write(partial.join("files/disk.img"), vec![9u8; 5000]).unwrap();
+    r.fetch(&pi, Probe::new(r.store("pi1")), KEY2).await;
+    assert_eq!(std::fs::read(pi.file(KEY2)).unwrap(), v2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_delta_endpoints_check_who_asks_and_what_for() {
+    use fleet_delta::Range;
+    let r = rig().await;
+    r.publish(KEY, &image_v1()).await;
+    let refused = |e: Result<u64, StoreError>, want: u16| match e {
+        Err(StoreError::Status(s, _)) => assert_eq!(s, want),
+        other => panic!("{other:?}"),
+    };
+    let ask = |who: &str, key: &'static str, ranges: Vec<Range>| {
+        let s = r.store(who);
+        blocking(move || s.get_blocks(&id(key), "disk.img", &ranges, 1 << 40, &mut std::io::sink()))
+    };
+    let one = |start| vec![Range { start, count: 1 }];
+    // Policy 4.3 holds for blocks and indexes too.
+    refused(ask("mac", KEY, one(0)).await, 403);
+    let s = r.store("mac");
+    refused(
+        blocking(move || s.get_index(&id(KEY), "disk.img").map(|_| 0)).await,
+        403,
+    );
+    refused(ask("ghost", KEY, one(0)).await, 403);
+    refused(ask("pi1", KEY2, one(0)).await, 404);
+    refused(ask("pi1", KEY, one(800)).await, 400);
+    refused(ask("pi1", KEY, [one(5), one(5)].concat()).await, 400);
+    let many = (0..fleet_delta::MAX_REQUEST_RANGES as u32 + 1)
+        .flat_map(one)
+        .collect();
+    refused(ask("pi1", KEY, many).await, 400);
+    // No upload without an offer, none to a complete artifact, no nonsense.
+    let put = |key: &'static str| {
+        let s = r.store("mac");
+        blocking(move || {
+            s.put_delta(&id(key), "disk.img", &mut &b"x"[..], 1)
+                .map(|_| 0)
+        })
+    };
+    refused(put(KEY2).await, 409);
+    refused(put(KEY).await, 409);
+    let s = r.store("mac");
+    refused(
+        blocking(move || s.offer(&id(KEY2), "disk.img", b"nonsense").map(|_| 0)).await,
+        400,
+    );
+    for what in ["index", "blocks", "offer", "delta"] {
+        let method = match what {
+            "index" => "GET",
+            "delta" => "PUT",
+            _ => "POST",
+        };
+        let base = format!("/worker/v1/artifacts/{KEY2}/aarch64/-/{what}");
+        for bad in ["..%2F..%2Fx", ".hidden", "a%00b", "%2Fabs"] {
+            let s = raw(&r.core, method, &format!("{base}/{bad}"), b"").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{what} {bad}");
+        }
+    }
+    assert!(!r.stored(KEY2).exists());
 }

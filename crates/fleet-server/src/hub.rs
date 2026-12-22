@@ -118,6 +118,8 @@ pub struct Core {
     pub(crate) mq: Mutex<MqState>,
     /// Serialises appends to the log store.
     pub(crate) log_lock: Mutex<()>,
+    /// Delta transfers of the artifact store.
+    pub(crate) delta: crate::delta::DeltaState,
     events_tx: broadcast::Sender<Event>,
     change_tx: watch::Sender<u64>,
     last_retention: AtomicI64,
@@ -160,6 +162,7 @@ impl Core {
             engine: Mutex::new(Engine::default()),
             mq: Mutex::new(MqState::default()),
             log_lock: Mutex::new(()),
+            delta: Default::default(),
             events_tx,
             change_tx,
             last_retention: AtomicI64::new(0),

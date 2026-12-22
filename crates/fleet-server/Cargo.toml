@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 fleet-proto.workspace = true
+fleet-delta.workspace = true
 fleet-web.workspace = true
 fleet-sched.workspace = true
 fleet-queue.workspace = true

@@ -3,10 +3,15 @@
 //!
 //! Layout under the artifact dir: `<key>/<arch>/<board or "-">/files/<path>`,
 //! plus `record.json` and `.complete` once the record has been verified.
+//! `index/<path>` keeps the block index of a large file, `offer/<path>` the
+//! one of a file that is being uploaded as a delta ([`crate::delta`]).
 //!
 //! ```text
 //! PUT/HEAD/GET /worker/v1/artifacts/{key}/{arch}/{board|-}/files/{path}
 //! PUT/GET      /worker/v1/artifacts/{key}/{arch}/{board|-}/record
+//! GET          .../{board|-}/index/{path}
+//! POST         .../{board|-}/blocks/{path}   .../{board|-}/offer/{path}
+//! PUT          .../{board|-}/delta/{path}
 //! ```
 //!
 //! The caller is the machine named by the verified client certificate.
@@ -22,7 +27,7 @@ use axum::extract::{DefaultBodyLimit, Extension, Path as AxPath, State};
 use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use fleet_proto::{Arch, ArtifactKind, ArtifactRecord, BuildKey, MachineId};
 use futures_util::StreamExt;
@@ -40,7 +45,7 @@ pub const COMPLETE_HEADER: &str = "x-fleet-complete";
 /// drop `Content-Length`).
 pub const SIZE_HEADER: &str = "x-fleet-size";
 
-const CHUNK: usize = 256 * 1024;
+pub(crate) const CHUNK: usize = 256 * 1024;
 
 /// A build key in a path: lowercase hex, 8 to 64 characters.
 pub fn valid_key(key: &str) -> bool {
@@ -89,14 +94,14 @@ pub fn valid_rel_path(path: &str) -> bool {
 
 /// A validated artifact address.
 #[derive(Clone, Debug)]
-struct Addr {
-    key: BuildKey,
-    arch: Arch,
-    board: Option<String>,
+pub(crate) struct Addr {
+    pub key: BuildKey,
+    pub arch: Arch,
+    pub board: Option<String>,
 }
 
 impl Addr {
-    fn parse(key: &str, arch: &str, board: &str) -> Result<Self, ApiFail> {
+    pub fn parse(key: &str, arch: &str, board: &str) -> Result<Self, ApiFail> {
         if !valid_key(key) {
             return Err(ApiFail::usage(
                 "the key must be 8 to 64 lowercase hex characters",
@@ -115,11 +120,11 @@ impl Addr {
         })
     }
 
-    fn board_str(&self) -> &str {
+    pub fn board_str(&self) -> &str {
         self.board.as_deref().unwrap_or("-")
     }
 
-    fn dir(&self, root: &Path) -> PathBuf {
+    pub fn dir(&self, root: &Path) -> PathBuf {
         root.join(self.key.as_str())
             .join(self.arch.as_str())
             .join(self.board_str())
@@ -130,7 +135,7 @@ fn refused(message: impl Into<String>) -> ApiFail {
     ApiFail::new(StatusCode::FORBIDDEN, "refused-by-policy", message)
 }
 
-fn internal(e: impl std::fmt::Display) -> ApiFail {
+pub(crate) fn internal(e: impl std::fmt::Display) -> ApiFail {
     ApiFail::internal(e)
 }
 
@@ -153,7 +158,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 impl Core {
     /// The configured machine behind a worker connection. With
     /// `--insecure-workers` (loopback only) there is no identity to check.
-    fn artifact_peer(&self, peer: &Peer) -> Result<Option<MachineId>, ApiFail> {
+    pub(crate) fn artifact_peer(&self, peer: &Peer) -> Result<Option<MachineId>, ApiFail> {
         match peer {
             Peer::Insecure => Ok(None),
             Peer::Cert { cn } => {
@@ -164,6 +169,39 @@ impl Core {
                 Ok(Some(id))
             }
         }
+    }
+
+    /// Policy 4.3: moving an image to a host that does not receive images is
+    /// an error, not a fallback.
+    pub(crate) async fn may_receive(
+        &self,
+        who: Option<&MachineId>,
+        addr: &Addr,
+        rel: &str,
+    ) -> Result<(), ApiFail> {
+        let Some(m) = who else {
+            return Ok(());
+        };
+        if self
+            .cfg
+            .machine(m)
+            .is_some_and(|c| c.policy.receives_images)
+        {
+            return Ok(());
+        }
+        let _ = self
+            .emit_full(
+                "artifact.transfer-refused",
+                Some(m),
+                None,
+                None,
+                "server",
+                json!({"key": addr.key, "arch": addr.arch, "board": addr.board, "path": rel}),
+            )
+            .await;
+        Err(refused(format!(
+            "{m} does not receive images (policy 4.3): it builds what it tests"
+        )))
     }
 
     /// Server artifact store GC (design 10.5): keep main's last N keys,
@@ -194,10 +232,17 @@ impl Core {
                 && valid_board(addr.board_str())
                 && dir.starts_with(&root)
             {
+                // A transfer reads from it: the next sweep takes it.
+                let Some(going) = self.delta.remove(&dir) else {
+                    continue;
+                };
                 let d = dir.clone();
-                tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&d) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                    _ => Ok(()),
+                tokio::task::spawn_blocking(move || {
+                    let _going = going;
+                    match std::fs::remove_dir_all(&d) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                        _ => Ok(()),
+                    }
                 })
                 .await??;
             }
@@ -271,17 +316,37 @@ pub fn worker_router(core: Arc<Core>) -> Router {
             "/worker/v1/artifacts/{key}/{arch}/{board}/record",
             get(get_record).put(put_record),
         )
+        .route(
+            "/worker/v1/artifacts/{key}/{arch}/{board}/index/{*path}",
+            get(crate::delta::get_index),
+        )
+        .route(
+            "/worker/v1/artifacts/{key}/{arch}/{board}/blocks/{*path}",
+            post(crate::delta::post_blocks),
+        )
+        .route(
+            "/worker/v1/artifacts/{key}/{arch}/{board}/offer/{*path}",
+            post(crate::delta::post_offer),
+        )
+        .route(
+            "/worker/v1/artifacts/{key}/{arch}/{board}/delta/{*path}",
+            put(crate::delta::put_delta),
+        )
         .route("/worker/v1/source/{sha}/pack", get(crate::source::get_pack))
         .fallback(|| async { ApiFail::not_found("no such worker endpoint") })
         .layer(DefaultBodyLimit::disable())
         .with_state(core)
 }
 
-fn complete_marker(dir: &Path) -> PathBuf {
+pub(crate) fn complete_marker(dir: &Path) -> PathBuf {
     dir.join(".complete")
 }
 
-fn file_target(core: &Core, addr: &Addr, rel: &str) -> Result<(PathBuf, PathBuf), ApiFail> {
+pub(crate) fn file_target(
+    core: &Core,
+    addr: &Addr,
+    rel: &str,
+) -> Result<(PathBuf, PathBuf), ApiFail> {
     if !valid_rel_path(rel) {
         return Err(ApiFail::usage(
             "the file path must be relative, without empty, hidden or .. components",
@@ -321,6 +386,8 @@ async fn put_file(
     let addr = Addr::parse(&key, &arch, &board)?;
     core.artifact_peer(&peer)?;
     let (path, dir) = file_target(&core, &addr, &rel)?;
+    // An interrupted delta may still be putting its last blocks in place.
+    drop(core.delta.busy(&dir).await?);
     if tokio::fs::try_exists(complete_marker(&dir))
         .await
         .unwrap_or(false)
@@ -438,29 +505,7 @@ async fn get_file(
 ) -> Result<Response, ApiFail> {
     let addr = Addr::parse(&key, &arch, &board)?;
     let who = core.artifact_peer(&peer)?;
-    // Policy 4.3: moving an image to a host that does not receive images is
-    // an error, not a fallback.
-    if let Some(m) = &who {
-        let receives = core
-            .cfg
-            .machine(m)
-            .is_some_and(|c| c.policy.receives_images);
-        if !receives {
-            let _ = core
-                .emit_full(
-                    "artifact.transfer-refused",
-                    Some(m),
-                    None,
-                    None,
-                    "server",
-                    json!({"key": addr.key, "arch": addr.arch, "board": addr.board, "path": rel}),
-                )
-                .await;
-            return Err(refused(format!(
-                "{m} does not receive images (policy 4.3): it builds what it tests"
-            )));
-        }
-    }
+    core.may_receive(who.as_ref(), &addr, &rel).await?;
     let (path, dir) = file_target(&core, &addr, &rel)?;
     if !tokio::fs::try_exists(complete_marker(&dir))
         .await
@@ -574,13 +619,13 @@ async fn put_record(
         }
     }
     let dir = addr.dir(&core.cfg.artifact_dir());
-    let files_dir = dir.join("files");
-    let check = rec.clone();
+    let busy = core.delta.busy(&dir).await?;
+    let (check, state, at) = (rec.clone(), core.clone(), dir.clone());
     // Sizes and digests of what is on disk, before anything is called complete.
     let problems = tokio::task::spawn_blocking(move || -> Vec<String> {
         let mut bad = Vec::new();
         for f in &check.files {
-            let p = files_dir.join(&f.path);
+            let p = at.join("files").join(&f.path);
             match std::fs::metadata(&p) {
                 Err(_) => bad.push(format!("{}: missing", f.path)),
                 Ok(m) if m.len() != f.size => bad.push(format!(
@@ -589,9 +634,9 @@ async fn put_record(
                     m.len(),
                     f.size
                 )),
-                Ok(_) => match sha256_file(&p) {
-                    Ok(d) if d.eq_ignore_ascii_case(&f.sha256) => {}
-                    Ok(_) => bad.push(format!("{}: sha256 differs", f.path)),
+                Ok(_) => match state.delta.check_file(&at, &f.path, f.size, &f.sha256) {
+                    Ok(true) => {}
+                    Ok(false) => bad.push(format!("{}: sha256 differs", f.path)),
                     Err(e) => bad.push(format!("{}: {e}", f.path)),
                 },
             }
@@ -617,6 +662,8 @@ async fn put_record(
     tokio::fs::write(complete_marker(&dir), b"")
         .await
         .map_err(internal)?;
+    core.delta.uploaded(&dir);
+    drop(busy);
     let now = core.now();
     core.db.save_artifact(&rec, now).await.map_err(internal)?;
     core.emit_full(

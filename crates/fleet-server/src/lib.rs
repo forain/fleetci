@@ -23,6 +23,7 @@ pub mod ca;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod delta;
 pub mod engine;
 pub mod git;
 pub mod hub;
