@@ -1263,7 +1263,8 @@ fn how_an_orphaned_qemu_ended_is_reported() {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
-    let daemon = r#"p=$( ( "$Q" 5 >/dev/null 2>&1 & echo $! ) ); sleep 1.5;"#;
+    // The names are noted once a second: enough time for several rounds.
+    let daemon = r#"p=$( ( "$Q" 9 >/dev/null 2>&1 & echo $! ) ); sleep 3.5;"#;
     let (rc, out) = run(&format!(
         "{daemon} kill -SEGV $p; sleep 0.3; echo end; exit 3"
     ));

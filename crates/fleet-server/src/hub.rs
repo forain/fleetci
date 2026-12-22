@@ -127,6 +127,8 @@ pub struct Core {
     /// What fails on main without any lane, for the alerts: a copy, since
     /// the queue is locked while git works.
     pub(crate) main_broken: std::sync::Mutex<Vec<String>>,
+    /// The merge queue stands, with the reason, as of the last tick.
+    pub(crate) queue_stands: std::sync::Mutex<Option<String>>,
     /// Main as the merge queue last saw it: a copy, for the same reason.
     pub(crate) main_now: std::sync::Mutex<Option<fleet_proto::Sha>>,
     /// Free space on the server's own disks.
@@ -185,6 +187,7 @@ impl Core {
             checkout_tried: std::sync::Mutex::new(0),
             main_broken: Default::default(),
             main_now: Default::default(),
+            queue_stands: Default::default(),
             disks: Default::default(),
             log_lock: Mutex::new(()),
             delta: Default::default(),
@@ -644,6 +647,9 @@ impl Core {
             tracing::error!("merge queue step failed: {e:#}");
         }
         self.tell_stuck_tasks().await?;
+        if let Err(e) = self.watch_queue().await {
+            tracing::error!("watching the merge queue failed: {e:#}");
+        }
         if let Err(e) = self.warm_check_pump().await {
             tracing::error!("comparison of warm and cold builds failed: {e:#}");
         }
@@ -782,6 +788,14 @@ impl Core {
                 level: AlertLevel::Bad,
                 machine: None,
                 text: format!("main is broken: {text}"),
+            });
+        }
+        let stands = self.queue_stands.lock().expect("not poisoned").clone();
+        if let Some(text) = stands {
+            out.push(Alert {
+                level: AlertLevel::Bad,
+                machine: None,
+                text,
             });
         }
         for text in self.builder_alerts().await {

@@ -33,6 +33,9 @@ J=$(fleet run <full-sha> --suite vfs)          # build and test a commit
 fleet jobs --state open                        # running: a task runs; queued: none does
 fleet wait $J && fleet result $J               # exit code: 0 pass, 1 fail, 3 neither
 fleet logs $J --task $J.t3 --follow
+fleet logs $J --task $J.t3 --raw               # with the compiler warnings it leaves out
+fleet run <full-sha> --suite vfs --fresh       # also what passed for the same images before
+fleet flow                                   # merges, waiting times, what the machines did
 fleet queue add <lane> <full-sha> "message"
 ```
 

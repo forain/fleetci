@@ -66,6 +66,7 @@ pub fn routes() -> Router<Arc<Core>> {
         .route("/artifacts", get(list_artifacts))
         .route("/artifacts/{key}/manifest", get(artifact_manifest))
         .route("/artifacts/{key}/{action}", post(artifact_action))
+        .route("/flow", get(flow))
         .route("/flakes", get(list_flakes))
         .route("/flakes/machines", get(list_machine_flakes))
 }
@@ -599,6 +600,19 @@ async fn artifact_action(
 #[derive(Debug, Default, Deserialize)]
 struct FlakesQuery {
     chronic: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FlowQuery {
+    hours: Option<u32>,
+}
+
+async fn flow(
+    State(core): State<Arc<Core>>,
+    Q(q): Q<FlowQuery>,
+) -> ApiResult<Json<fleet_proto::FlowReport>> {
+    let r = core.flow_report(q.hours.unwrap_or(24)).await;
+    Ok(Json(r.map_err(internal)?))
 }
 
 /// The last 7 days, per command and machine.

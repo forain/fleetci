@@ -17,6 +17,7 @@ pub mod builders;
 pub(crate) mod eta;
 pub mod extra;
 pub mod flow;
+pub mod flow_report;
 pub mod lanes;
 pub mod same;
 pub mod sched;

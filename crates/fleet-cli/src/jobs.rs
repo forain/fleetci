@@ -9,9 +9,9 @@ use crate::exit;
 use crate::render::{self, age, kebab, table, utc};
 use clap::Subcommand;
 use fleet_proto::{
-    ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, FlakeView, Job, JobDetail,
-    JobResult, JobState, LedgerRow, LegView, LogChunk, LogInfo, MachineFlakes, PushCheckReport,
-    PushDone, QueueStatus, StageState, TrainStage, Ts, Verdict, WaitResult,
+    ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, FlakeView, FlowReport, Job,
+    JobDetail, JobResult, JobState, LedgerRow, LegView, LogChunk, LogInfo, MachineFlakes,
+    PushCheckReport, PushDone, QueueStatus, StageState, TrainStage, Ts, Verdict, WaitResult,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -161,6 +161,12 @@ pub enum WorkCmd {
         /// The host to check against all others; repeat to compare a set.
         #[arg(long = "host", value_name = "H", required = true)]
         hosts: Vec<String>,
+    },
+    /// Does work come out steadily: merges, waiting time, what the machines
+    /// were used for, what waits longest. Exit: 1 while the queue stands.
+    Flow {
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
     },
     /// Commands that failed and then passed on a re-run, and how every
     /// command that failed in the last 7 days did on each machine.
@@ -645,6 +651,51 @@ pub fn artifacts_table(list: &[ArtifactView], now: Ts) -> String {
         ],
         &rows,
     )
+}
+
+pub fn flow_text(r: &FlowReport) -> String {
+    let mut s = String::new();
+    if let Some(t) = &r.stands {
+        s += &format!("ALERT: {t}\n");
+    }
+    let wait = r.median_wait_s.map_or("-".to_string(), age);
+    s += &format!(
+        "{} lanes merged in {} h, median time from queueing to merge {wait}\n",
+        r.merges, r.hours
+    );
+    let day = |ts| utc(ts).split(' ').next().unwrap_or_default().to_string();
+    let days: Vec<String> = r
+        .per_day
+        .iter()
+        .map(|d| format!("{} {}", day(d.day), d.merges))
+        .collect();
+    s += &format!(
+        "per day (UTC): {}\n\nmachine time (hours of tasks, side by side ones add up):\n",
+        days.join(", ")
+    );
+    for t in &r.time {
+        s += &format!(
+            "  {:<30} {:>6.1} h  {:>3.0} %\n",
+            t.what, t.hours, t.percent
+        );
+    }
+    if let Some(o) = &r.oldest {
+        s += &format!(
+            "\nwaits longest: {} ({}) for {}\n",
+            o.task,
+            o.kind,
+            age(o.waiting_s)
+        );
+        for l in &o.why {
+            s += &format!("  {l}\n");
+        }
+    }
+    let rows: Vec<Vec<String>> = r
+        .lanes
+        .iter()
+        .map(|l| vec![l.lane.clone(), l.running.to_string(), l.queued.to_string()])
+        .collect();
+    s + "\n" + &table(&["LANE", "RUNNING", "QUEUED"], &rows)
 }
 
 pub fn machine_flakes_table(list: &[MachineFlakes]) -> String {
@@ -1214,6 +1265,20 @@ pub async fn run(
                 exit::OK
             } else {
                 exit::FAIL
+            })
+        }
+        WorkCmd::Flow { hours } => {
+            let q = [("hours", hours.to_string())];
+            let r: FlowReport = client.get("/flow", &q).await?;
+            if json_out {
+                put_json(out, &r)?;
+            } else {
+                w(out, flow_text(&r))?;
+            }
+            Ok(if r.stands.is_some() {
+                exit::FAIL
+            } else {
+                exit::OK
             })
         }
         WorkCmd::Flakes { chronic, machines } => {

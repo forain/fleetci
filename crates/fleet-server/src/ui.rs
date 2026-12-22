@@ -30,6 +30,7 @@ pub fn router(core: Arc<Core>) -> Router {
     Router::new()
         .route("/", get(fleet_page))
         .route("/events", get(events_page))
+        .route("/flow", get(flow_page))
         .route("/jobs", get(jobs_page))
         .route("/jobs/{id}", get(job_page))
         .route("/jobs/{id}/logs/{task}", get(log_page))
@@ -179,6 +180,13 @@ async fn job_input(core: &Core, id: &JobId) -> Result<JobPageInput, ApiFail> {
         commands: core.job_ledger(id).await?,
         now: core.now(),
     })
+}
+
+async fn flow_page(State(core): State<Arc<Core>>) -> Response {
+    match core.flow_report(24).await {
+        Ok(r) => page(fleet_web::flow_page(&r)),
+        Err(e) => ApiFail::internal(format!("{e:#}")).into_response(),
+    }
 }
 
 async fn jobs_page(State(core): State<Arc<Core>>, Q(q): Q<JobsQuery>) -> Response {

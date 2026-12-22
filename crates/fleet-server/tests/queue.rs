@@ -1005,3 +1005,69 @@ async fn without_an_answer_of_main_in_time_the_failure_counts() {
     let asked = r.jobs(true).await;
     assert!(asked.iter().any(|j| j.verdict == Some(Verdict::Cancelled)));
 }
+
+#[tokio::test]
+async fn a_queue_that_stands_for_half_an_hour_alerts_once_and_the_flow_report_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let flow = || async {
+        get(&r.f.core, "/api/v1/flow?hours=24")
+            .await
+            .parse::<FlowReport>()
+    };
+    let alerts = || async {
+        let all = r.f.core.alerts().await;
+        all.iter()
+            .filter(|a| a.text.contains("has not moved"))
+            .count()
+    };
+    // Empty for hours is not standing.
+    for _ in 0..120 {
+        r.f.advance(60).await;
+    }
+    r.f.set_hook(|_, s, _| match s.kind {
+        TaskKind::TestShard => Do::Hold,
+        _ => Do::Send,
+    });
+    let x = r.lane("x", &[("x.txt", b"x\n")], "x");
+    assert_eq!(r.add("x", &x, "x").await.status, StatusCode::OK);
+    let (m, shard) =
+        r.f.offer_where("a shard", |_, s: &TaskSpec| s.kind == TaskKind::TestShard)
+            .await;
+    for _ in 0..25 {
+        r.f.advance(60).await;
+    }
+    assert_eq!((alerts().await, flow().await.stands), (0, None));
+    for _ in 0..10 {
+        r.f.advance(60).await;
+    }
+    assert_eq!(alerts().await, 1);
+    let told = events_of(&r.f.core, "alert.queue-stands").await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    let now = flow().await;
+    assert!(now.stands.unwrap().contains("[x]"));
+    assert_eq!(now.merges, 0);
+    let queue = now
+        .lanes
+        .iter()
+        .find(|l| l.lane == "(merge queue)")
+        .unwrap();
+    assert_eq!(queue.running, 1);
+
+    // It goes on: the lane merges and the alert is gone.
+    r.f.set_hook(|_, _, _| Do::Send);
+    r.f.release(&m, &shard.id);
+    for t in r.f.offers() {
+        r.f.release(&t.0, &t.1.id);
+    }
+    r.settle().await;
+    r.f.advance(5).await;
+    assert_eq!(alerts().await, 0);
+    let now = flow().await;
+    assert_eq!((now.merges, now.stands), (1, None));
+    assert!(now.median_wait_s.unwrap() >= 35 * 60);
+    assert_eq!(now.per_day.iter().map(|d| d.merges).sum::<u32>(), 1);
+    assert_eq!(now.time[0].what, "queue: passed");
+    assert!(now.time[0].hours > 0.5, "{:?}", now.time);
+    assert!(get(&r.f.core, "/flow").await.text.contains("queue: passed"));
+}

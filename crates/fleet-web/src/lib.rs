@@ -9,7 +9,9 @@ use askama::Template;
 use fleet_proto::{Arch, Event, HealthFlag, MachineState, MachineView, MemLevel, Ts};
 use serde::{Deserialize, Serialize};
 
+mod flow;
 mod jobs;
+pub use flow::*;
 pub use jobs::*;
 
 pub use askama::Error;

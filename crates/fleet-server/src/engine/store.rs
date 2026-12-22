@@ -354,6 +354,57 @@ impl Db {
         rows.iter().map(job_from_row).collect()
     }
 
+    /// Lanes queued and merged since `since`, oldest first.
+    pub async fn queue_events(&self, since: Ts) -> Result<Vec<(Ts, String, String)>> {
+        let rows = sqlx::query(
+            "SELECT ts, type, detail FROM events
+             WHERE type IN ('queue.add', 'queue.merged') AND ts >= ?1 ORDER BY id",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
+    /// When one of these events happened last.
+    pub async fn last_event(&self, kinds: &[&str]) -> Result<Option<Ts>> {
+        let mut last = None;
+        for k in kinds {
+            let ts: Option<Ts> = sqlx::query_scalar("SELECT MAX(ts) FROM events WHERE type = ?1")
+                .bind(k)
+                .fetch_one(&self.pool)
+                .await?;
+            last = last.max(ts);
+        }
+        Ok(last)
+    }
+
+    /// Seconds of machine time each job used between `from` and `to`.
+    pub async fn machine_time(&self, from: Ts, to: Ts) -> Result<Vec<(Job, JobMeta, i64)>> {
+        let rows = sqlx::query(
+            "SELECT job_id, SUM(MIN(COALESCE(finished, ?2), ?2) - MAX(started, ?1)) FROM tasks
+             WHERE started IS NOT NULL AND started < ?2 AND COALESCE(finished, ?2) > ?1
+             GROUP BY job_id",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let row = sqlx::query(&format!("SELECT {JOB_COLS} FROM jobs WHERE id = ?1"))
+                .bind(r.get::<String, _>(0))
+                .fetch_one(&self.pool)
+                .await?;
+            let (job, meta) = job_from_row(&row)?;
+            out.push((job, meta, r.get(1)));
+        }
+        Ok(out)
+    }
+
     /// Jobs that ran tests of a build key since `since`, newest first.
     pub async fn jobs_with_key(&self, key: &BuildKey, since: Ts) -> Result<Vec<JobId>> {
         let rows = sqlx::query(

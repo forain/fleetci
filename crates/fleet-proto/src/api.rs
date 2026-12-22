@@ -106,6 +106,55 @@ impl BaseFinding {
     }
 }
 
+/// `GET /flow`: whether finished work comes out steadily.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowReport {
+    /// The stretch `merges`, the wait and the machine time are for.
+    pub hours: u32,
+    /// Lanes merged.
+    pub merges: u32,
+    /// The last seven days (UTC).
+    pub per_day: Vec<FlowDay>,
+    /// From queueing to the merge.
+    pub median_wait_s: Option<i64>,
+    pub time: Vec<FlowShare>,
+    pub oldest: Option<FlowWait>,
+    /// Open jobs by lane, most first.
+    pub lanes: Vec<FlowLane>,
+    /// Set while the merge queue stands, with the reason.
+    pub stands: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowDay {
+    pub day: Ts,
+    pub merges: u32,
+}
+
+/// Machine time for one purpose.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowShare {
+    pub what: String,
+    pub hours: f64,
+    pub percent: f64,
+}
+
+/// The task that has waited longest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowWait {
+    pub task: TaskId,
+    pub kind: String,
+    pub waiting_s: i64,
+    pub why: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowLane {
+    pub lane: String,
+    pub running: u32,
+    pub queued: u32,
+}
+
 /// How a command did per machine (`GET /flakes/machines`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineFlakes {
