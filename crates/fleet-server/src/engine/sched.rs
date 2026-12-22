@@ -536,6 +536,7 @@ impl Core {
             let Some(mc) = self.cfg.machine(&view.id) else {
                 continue;
             };
+            eng.roles(&view.id, &mut view.tags, now);
             if !connected && view.state == MachineState::Online {
                 // Disconnected but not silent for 90 s yet: nothing can be
                 // offered to it right now.
@@ -617,6 +618,17 @@ impl Core {
                     continue;
                 }
                 let mut excluded = t.meta.excluded.clone();
+                // Where the key failed to build it cannot come from.
+                if matches!(t.spec.kind, TaskKind::Build | TaskKind::TestShard)
+                    && t.spec.board.is_none()
+                {
+                    let r = &t.spec.requirements;
+                    for m in eng.failed_on(t.spec.key.as_ref(), r.arch) {
+                        if !excluded.contains(m) {
+                            excluded.push(m.clone());
+                        }
+                    }
+                }
                 for m in &legacy {
                     if !excluded.contains(m) {
                         excluded.push(m.clone());

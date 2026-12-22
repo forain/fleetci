@@ -13,6 +13,7 @@
 //! database before any answer leaves; a restart reloads them.
 
 pub mod base;
+pub mod builders;
 pub(crate) mod eta;
 pub mod extra;
 pub mod flow;
@@ -118,6 +119,11 @@ pub struct Engine {
     /// Why the due nightly board build does not start, when a person has to
     /// do something about it.
     pub(crate) nightly_waits: Option<String>,
+    /// Builds that failed, of keys nothing else is known about yet or that
+    /// turned out good elsewhere.
+    pub(crate) failed_builds: Vec<builders::Failed>,
+    /// Machines that could not build what others could.
+    pub(crate) bad_builders: builders::BadBuilders,
     /// What tasks really used of their machine's disk.
     pub(crate) disk_use: lanes::DiskUse,
 }
@@ -209,6 +215,7 @@ impl Core {
         let mut eng = self.engine.lock().await;
         eng.skips = self.cfg.skip_lists();
         eng.disk_use = self.load_disk_use().await?;
+        eng.bad_builders = self.load_bad_builders().await?;
         for rec in self.db.load_open_jobs().await? {
             for id in rec.tasks.keys() {
                 eng.task_job.insert(id.clone(), rec.job.id.clone());

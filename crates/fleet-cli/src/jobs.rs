@@ -1440,7 +1440,7 @@ mod tests {
         assert!(LineOut::new(Some("("), false).is_err());
         // Warnings are left out, unless asked for or searched.
         let log = "a\nwarning: unused\n --> x.rs:1:1\n  |\n\nb";
-        let mut print = |grep, raw| {
+        let print = |grep, raw| {
             let (mut l, mut out) = (LineOut::new(grep, raw).unwrap(), Vec::new());
             l.push(&mut out, log).unwrap();
             l.finish(&mut out).unwrap();

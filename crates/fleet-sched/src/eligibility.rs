@@ -165,7 +165,8 @@ fn image_source(spec: &TaskSpec, host: &HostState) -> Result<ImageSource, Inelig
         }),
         // A host that does not receive images is never sent one: it tests
         // the key only if it builds it itself.
-        ImagePolicy::MayReceive if builder => Ok(built),
+        // Also one that builds no more: what it has it can test.
+        ImagePolicy::MayReceive if builder || local => Ok(built),
         ImagePolicy::MayReceive => Err(Ineligible::NoImageSource),
         ImagePolicy::NoImages => Ok(ImageSource::None),
     }

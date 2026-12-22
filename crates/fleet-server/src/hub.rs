@@ -784,6 +784,13 @@ impl Core {
                 text: format!("main is broken: {text}"),
             });
         }
+        for text in self.builder_alerts().await {
+            out.push(Alert {
+                level: AlertLevel::Bad,
+                machine: None,
+                text,
+            });
+        }
         out.extend(self.leg_alerts().await);
         let inner = self.inner.lock().await;
         for (id, m) in &inner.machines {

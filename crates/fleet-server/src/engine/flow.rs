@@ -1103,6 +1103,50 @@ impl Core {
         self.save_t(eng, shard).await
     }
 
+    /// A build failed, and that says nothing about the commit yet: what
+    /// waited for it goes to other machines (the scheduler leaves this one
+    /// out for the key). A job tied to the machine has nowhere to go.
+    async fn build_elsewhere(
+        &self,
+        eng: &mut Engine,
+        waiters: &[TaskId],
+        legs: &BTreeSet<(JobId, String)>,
+        r: &TaskResult,
+        note: &str,
+        now: Ts,
+    ) -> Result<()> {
+        for w in waiters {
+            if let Some(t) = eng.task_mut(w) {
+                let pin = &mut t.spec.requirements.pin;
+                if pin.as_ref() == Some(&r.machine) {
+                    *pin = None;
+                }
+            }
+            self.save_t(eng, w).await?;
+        }
+        for (j, l) in legs {
+            let tied = eng
+                .jobs
+                .get(j)
+                .is_some_and(|j| j.job.spec.machine.as_ref() == Some(&r.machine));
+            if tied {
+                let why = format!("{note}; the job is only for that machine");
+                self.finish_leg(eng, j, l, Verdict::InfraError, Some(why), now)
+                    .await?;
+            }
+        }
+        self.emit_full(
+            "build.elsewhere",
+            Some(&r.machine),
+            None,
+            Some(&r.task),
+            "scheduler",
+            json!({"why": note, "legs": legs}),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn on_prep_done(
         &self,
         eng: &mut Engine,
@@ -1174,6 +1218,12 @@ impl Core {
                     return Ok(());
                 }
             }
+            if let (TaskKind::Build, None, Some(key)) = (t.spec.kind, &t.spec.board, &t.spec.key) {
+                self.clear_builder(eng, &r.machine, arch).await?;
+                eng.failed_builds
+                    .retain(|f| !(f.machine == r.machine && &f.key == key && f.arch == arch));
+                self.blame_builders(eng, key, arch, now).await?;
+            }
             if let Some(key) = &t.spec.key {
                 let board = t.spec.board.as_deref();
                 self.db
@@ -1242,11 +1292,35 @@ impl Core {
 
         if completed && r.rc.is_some() && t.spec.kind == TaskKind::Build {
             // The build ran and failed: the commit does not build.
-            let note = format!(
+            let mut note = format!(
                 "{what} failed on {} ({}), task {id}",
                 r.machine,
                 outcome_text(r)
             );
+            if let (None, Some(key)) = (&t.spec.board, &t.spec.key) {
+                let failed = super::builders::Failed {
+                    key: key.clone(),
+                    arch,
+                    machine: r.machine.clone(),
+                    job: t.spec.job.clone(),
+                    task: id.clone(),
+                    note: note.clone(),
+                };
+                let how = r.how.as_deref().unwrap_or_default();
+                let refused = how.contains(super::builders::COMPILE_ERROR);
+                if self.doubt_builder(eng, failed, refused, now).await? {
+                    return self
+                        .build_elsewhere(eng, &waiters, &legs, r, &note, now)
+                        .await;
+                }
+                let on: Vec<String> = eng
+                    .failed_on(Some(key), arch)
+                    .map(MachineId::to_string)
+                    .collect();
+                if on.len() > 1 {
+                    note = format!("{note}; it failed on {}", on.join(" and "));
+                }
+            }
             for (j, l) in &legs {
                 if let Some(leg) = eng.jobs.get_mut(j).and_then(|j| j.legs.get_mut(l)) {
                     leg.failed = vec![format!("build:{}", arch.as_str())];

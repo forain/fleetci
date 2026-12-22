@@ -1435,3 +1435,83 @@ async fn a_lane_shard_makes_room_for_the_queue_and_loses_no_try() {
     assert!(events_of(&f.core, "task.retry").await.is_empty());
     assert_eq!(events_of(&f.core, "task.preempted").await.len(), 1);
 }
+
+// ----- is it the commit or the machine
+
+/// Builds of aarch64 fail on the machines `on` with this in the result.
+fn fail_builds(f: &Fleet, on: impl Fn(&str) -> bool + Send + Sync + 'static, how: &'static str) {
+    f.set_hook(move |m, s, r| {
+        if s.kind == TaskKind::Build && on(m) {
+            r.rc = Some(1);
+            r.artifact = None;
+            r.how = Some(how.into());
+        }
+        Do::Send
+    });
+}
+
+fn builds(f: &Fleet, job: &JobId) -> Vec<String> {
+    let all = f.offers_of(job, TaskKind::Build);
+    all.into_iter().map(|(m, _)| m).collect()
+}
+
+#[tokio::test]
+async fn a_machine_that_cannot_build_what_another_can_is_to_blame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    let first: Arc<std::sync::OnceLock<String>> = Arc::default();
+    let b = first.clone();
+    fail_builds(&f, move |m| b.get_or_init(|| m.into()) == m, "cold");
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let bad = first.get().unwrap().clone();
+    let on = builds(&f, &job.id);
+    assert_eq!((on.len(), &on[0]), (2, &bad), "{on:?}");
+    assert_eq!(events_of(&f.core, "alert.builder").await.len(), 1);
+    let alerts = || async {
+        let all = f.core.alerts().await;
+        all.iter()
+            .filter(|a| a.text.contains("cannot build"))
+            .count()
+    };
+    assert_eq!(alerts().await, 1);
+    // It builds nothing for an hour; then one build is its trial.
+    let job = f.lane_run(SHA_B, &["aarch64"]).await;
+    f.finished(&job.id).await;
+    assert!(
+        !builds(&f, &job.id).contains(&bad),
+        "{:?}",
+        builds(&f, &job.id)
+    );
+    f.set_hook(|_, _, _| Do::Send);
+    for _ in 0..61 {
+        f.advance(60).await;
+    }
+    let body = serde_json::json!({"kind": "lane-run", "ref": "c".repeat(40),
+        "arches": ["aarch64"], "machine": bad});
+    let job = f.submit(body).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    assert_eq!(builds(&f, &job.id), [bad]);
+    assert_eq!(alerts().await, 0);
+}
+
+#[tokio::test]
+async fn a_commit_that_builds_nowhere_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    // Two machines say so.
+    fail_builds(&f, |_| true, "cold");
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail));
+    let note = done.note.unwrap();
+    assert!(note.contains("desktop") && note.contains("mac"), "{note}");
+    assert_eq!(builds(&f, &job.id).len(), 2);
+    // The compiler says so: one is enough.
+    fail_builds(&f, |_| true, "cold, 3 crates compiled, compile error");
+    let job = f.lane_run(SHA_B, &["aarch64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Fail));
+    assert_eq!(builds(&f, &job.id).len(), 1);
+    assert!(events_of(&f.core, "alert.builder").await.is_empty());
+}

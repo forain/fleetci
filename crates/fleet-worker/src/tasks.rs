@@ -1997,6 +1997,9 @@ impl Runner {
         let piped = spawn_piped(cmd)
             .map_err(|e| other(format!("cannot start the build script: {}", e.kind())))?;
         let mut compile_error = false;
+        // rustc rejected the code itself. A crate that cannot be found
+        // (E0463) is as well a toolchain that lacks something.
+        let mut refused = false;
         let mut enospc = false;
         let mut crates = 0u32;
         let (rc, _) = piped.run(
@@ -2008,6 +2011,7 @@ impl Runner {
                 {
                     compile_error = true;
                 }
+                refused |= l.starts_with("error[E") && !l.starts_with("error[E0463]");
                 if l.contains("No space left on device") {
                     enospc = true;
                 }
@@ -2015,7 +2019,11 @@ impl Runner {
             },
             || None,
         );
-        let how = format!("{}, {crates} crates compiled", self.start);
+        let mut how = format!("{}, {crates} crates compiled", self.start);
+        if refused {
+            // The commit's own fault: no other machine need try.
+            how += ", compile error";
+        }
         say(how.as_str());
         self.report.how = Some(how);
         say(format!("build rc={rc} {}s", t0.elapsed().as_secs()));
