@@ -272,7 +272,8 @@ pub struct RunnerConfig {
     /// every build starts from nothing.
     #[serde(default)]
     pub warm_builds: Option<String>,
-    /// Builds of one kind that can work there side by side. Each place keeps
+    /// Builds of one architecture that can work there side by side, variants
+    /// (boards, kernel configs) included. Each place keeps
     /// a tree of its own, and starts cold.
     #[serde(default = "d_places")]
     pub warm_places: u32,
@@ -319,7 +320,7 @@ pub struct RunnerConfig {
     /// trees, a per-commit toolchain or environment) and then execs the
     /// command. Exit status 70 from it is an infra failure. It sees
     /// `FLEET_STEP`, `FLEET_SHA`, `FLEET_ARCH` and `FLEET_WORKSPACE`, and in
-    /// a warm build `FLEET_BUILD_PLACE` (`x86_64-0`). A wrapper that gives
+    /// a warm build `FLEET_BUILD_PLACE` (`x86_64-0`, for variants too). A wrapper that gives
     /// the tree another path, such as a link, has to use the same one for
     /// the same place: cargo builds anew for a new path.
     #[serde(default)]
@@ -452,6 +453,9 @@ pub struct RunnerReport {
     /// Builds: warm, cold or cached, and what that meant.
     #[serde(default)]
     pub how: Option<String>,
+    /// Builds: why the tree of an earlier one could not be copied.
+    #[serde(default)]
+    pub copy_failed: Option<String>,
 }
 
 impl RunnerReport {
@@ -725,6 +729,8 @@ struct Runner {
     /// The place of a warm build. Dropped with its tree unless the build
     /// was good.
     place: Option<crate::warm::Place>,
+    /// Known before the tree is made: why it is made from nothing.
+    why_cold: Option<String>,
     /// This build works in a copy of an earlier one's tree.
     copied: bool,
     /// How the build started, for its summary line.
@@ -1144,21 +1150,29 @@ impl Runner {
         }
         let t0 = Instant::now();
         self.copied = false;
-        self.start = "cold".into();
+        self.start = match self.why_cold.take() {
+            Some(why) => format!("cold: {why}"),
+            None => "cold".into(),
+        };
         let mut copy_of: Option<String> = None;
         if let Some(p) = self.place.as_mut().filter(|_| !self.from_nothing) {
             use crate::warm::Start;
             match p.fill() {
-                Start::Copy { from } => {
+                Start::Copy { from, of } => {
                     self.copied = true;
                     self.start = format!(
-                        "warm: copied {} in {:.1} s",
+                        "warm: copied {}{} in {:.1} s",
                         from.chars().take(10).collect::<String>(),
+                        of.map_or(String::new(), |v| format!(" ({v})")),
                         t0.elapsed().as_secs_f64()
                     );
                     copy_of = Some(from);
                 }
-                Start::Nothing { why } => say(format!("build from nothing: {why}")),
+                Start::Nothing { why } => self.start = format!("cold: {why}"),
+                Start::Failed { why } => {
+                    self.start = format!("cold: {why}");
+                    self.report.copy_failed = Some(why);
+                }
             }
         }
         let reuse = kept.is_some() && tree.join(".git").exists();
@@ -1660,13 +1674,14 @@ impl Runner {
     /// the task's workspace as ever.
     fn warm_place(&mut self) -> Option<PathBuf> {
         let dir = expand_home(self.tf.cfg.warm_builds.as_ref()?);
-        // Builds with other settings share no tree.
-        let mut kind = self.arch().to_string();
+        // Builds with other settings share the places: see `warm`.
+        let mut variant = Vec::new();
         let kcfg = self.tf.spec.env.get("LEANDROS_KCONFIG");
         for x in self.tf.spec.board.iter().chain(kcfg) {
             let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '_' };
-            kind = format!("{kind}-{}", x.chars().map(plain).collect::<String>());
+            variant.push(x.chars().map(plain).collect::<String>());
         }
+        let (arch, variant) = (self.arch(), variant.join("-"));
         let taken = self
             .guard
             .check_write(&dir)
@@ -1674,7 +1689,7 @@ impl Runner {
             .and_then(|d| {
                 let t0 = Instant::now();
                 loop {
-                    let p = crate::warm::Place::take(&d, &kind, self.tf.cfg.warm_places)
+                    let p = crate::warm::Place::take(&d, arch, &variant, self.tf.cfg.warm_places)
                         .map_err(|e| e.to_string())?;
                     let waited = t0.elapsed().as_secs();
                     if p.is_some() || waited >= self.tf.cfg.warm_wait_s {
@@ -1693,11 +1708,12 @@ impl Runner {
                 Some(tree)
             }
             Ok(None) => {
-                say("build from nothing: all places for warm builds are at work");
+                self.why_cold = Some("all places for warm builds are at work".into());
                 None
             }
             Err(e) => {
-                say(format!("build from nothing: {e}"));
+                self.why_cold = Some(e.clone());
+                self.report.copy_failed = Some(e);
                 None
             }
         }
@@ -1710,7 +1726,16 @@ impl Runner {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_fail("old image", e)),
             _ => Ok(()),
         };
-        for pat in bc.artifact_files.iter().chain(&bc.strict_files) {
+        // The copy can be of another variant: the files of all of them.
+        let boards = &self.tf.cfg.boards;
+        let boards: Vec<BoardCfg> = boards.iter().map(|(n, b)| b.resolved(n)).collect();
+        let cfg = &self.tf.cfg;
+        let all = cfg.artifact_files.iter().chain(&cfg.strict_files);
+        let of_boards = boards
+            .iter()
+            .chain([bc])
+            .flat_map(|b| b.artifact_files.iter().chain(&b.strict_files));
+        for pat in all.chain(of_boards) {
             for arch in Arch::ALL {
                 let (rel, _) = subst(pat, arch.as_str());
                 let rel = crate::cache::safe_rel(&rel).map_err(other)?;
@@ -1758,6 +1783,9 @@ impl Runner {
         ));
         self.place = None;
         self.from_nothing = true;
+        self.why_cold = Some(format!(
+            "built twice, the first time in a copy of an earlier tree failed ({why})"
+        ));
         self.build_once()
     }
 
@@ -2874,6 +2902,7 @@ pub fn run_with_store(task_file: &Path, store: Option<Box<dyn ArtifactStore>>) -
         store_override: store,
         tree_lock: None,
         place: None,
+        why_cold: None,
         copied: false,
         start: String::new(),
         from_nothing: false,

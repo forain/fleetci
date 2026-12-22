@@ -57,6 +57,7 @@ fn infra_result(
         key_inputs: vec![],
         artifact: None,
         how: None,
+        copy_failed: None,
     }
 }
 
@@ -1183,6 +1184,9 @@ impl Core {
             legs.insert((t.spec.job.clone(), t.meta.leg.clone()));
         }
 
+        if t.spec.kind == TaskKind::Build {
+            self.note_copy(eng, r).await?;
+        }
         let completed = r.outcome == TaskOutcome::Completed;
         if completed && r.rc == Some(0) {
             if let (Some(want), Some(got)) = (&t.spec.key, &r.key) {

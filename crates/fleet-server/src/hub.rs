@@ -798,6 +798,13 @@ impl Core {
                 text,
             });
         }
+        for (machine, text) in self.copy_alerts().await {
+            out.push(Alert {
+                level: AlertLevel::Warn,
+                machine: Some(machine.to_string()),
+                text,
+            });
+        }
         for text in self.builder_alerts().await {
             out.push(Alert {
                 level: AlertLevel::Bad,

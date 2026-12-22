@@ -302,6 +302,7 @@ mod tests {
             key_inputs: Vec::new(),
             artifact: None,
             how: None,
+            copy_failed: None,
         };
         assert_eq!(
             Attempt::from(&r).outcome,

@@ -126,6 +126,8 @@ pub struct Engine {
     pub(crate) failed_builds: Vec<builders::Failed>,
     /// Machines that could not build what others could.
     pub(crate) bad_builders: builders::BadBuilders,
+    /// Machines whose last build could not copy an earlier tree, and why.
+    pub(crate) copy_failed: BTreeMap<MachineId, String>,
     /// What tasks really used of their machine's disk.
     pub(crate) disk_use: lanes::DiskUse,
 }
@@ -218,6 +220,7 @@ impl Core {
         eng.skips = self.cfg.skip_lists();
         eng.disk_use = self.load_disk_use().await?;
         eng.bad_builders = self.load_bad_builders().await?;
+        eng.copy_failed = self.load_copy_failed().await?;
         for rec in self.db.load_open_jobs().await? {
             for id in rec.tasks.keys() {
                 eng.task_job.insert(id.clone(), rec.job.id.clone());

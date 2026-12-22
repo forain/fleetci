@@ -297,6 +297,7 @@ impl Core {
             key_inputs: vec![],
             artifact: None,
             how: None,
+            copy_failed: None,
         });
         t.machine = Some(machine);
         let row = t.clone();

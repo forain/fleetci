@@ -539,6 +539,7 @@ pub async fn supervise(mut a: SuperviseArgs) {
         key_inputs: Vec::new(),
         artifact: None,
         how: None,
+        copy_failed: None,
     };
     if let Some(obs) = &mut pump.observer {
         obs.finish(&mut result);

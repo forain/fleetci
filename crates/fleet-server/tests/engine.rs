@@ -1657,3 +1657,44 @@ async fn the_queue_takes_over_only_a_whole_leg_by_the_same_rules() {
     assert_eq!(f.finished(&third.id).await.verdict, Some(Verdict::Pass));
     assert_eq!(ran(&f, &third.id).len(), 2);
 }
+
+#[tokio::test]
+async fn a_host_that_cannot_copy_its_last_tree_is_told_until_it_can() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start_with(tmp.path(), fleet_config(tmp.path()), &["desktop"], T0).await;
+    let says = |how: &'static str, failed: Option<&'static str>| {
+        f.set_hook(move |_, s, r| {
+            if s.kind == TaskKind::Build {
+                r.how = Some(how.into());
+                r.copy_failed = failed.map(Into::into);
+            }
+            Do::Send
+        });
+    };
+    let alerts = || async {
+        let all = f.core.alerts().await;
+        let ours = all.into_iter().filter(|a| a.text.contains("from nothing"));
+        ours.map(|a| (a.machine.unwrap(), a.text))
+            .collect::<Vec<_>>()
+    };
+    let build = |sha: &'static str| async {
+        let job = f.lane_run(sha, &["x86_64"]).await;
+        assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+        job.id
+    };
+    let no = "cp: invalid option -- 'c'";
+    says("cold: cp: invalid option, 600 crates compiled", Some(no));
+    let job = build(SHA_A).await;
+    // The job's page says how its build went.
+    let page = get(&f.core, &format!("/jobs/{job}")).await.text;
+    assert!(page.contains("600 crates compiled"), "{page}");
+    build(SHA_B).await;
+    let now = alerts().await;
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert!(now[0].0 == "desktop" && now[0].1.contains(no), "{now:?}");
+    // One event, not one a build.
+    assert_eq!(events_of(&f.core, "alert.warm-copy").await.len(), 1);
+    says("warm: copied abc in 1.2 s, 5 crates compiled", None);
+    build("cccccccccccccccccccccccccccccccccccccccc").await;
+    assert!(alerts().await.is_empty());
+}

@@ -468,6 +468,7 @@ impl Worker {
                         key_inputs: Vec::new(),
                         artifact: None,
                         how: None,
+                        copy_failed: None,
                     };
                     self.outbox
                         .push(|seq| WorkerMsg::TaskDone { seq, result })?;

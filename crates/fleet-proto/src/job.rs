@@ -476,6 +476,10 @@ pub struct TaskResult {
     /// `Build` tasks: `warm: copied ...`, `cold, ...` or `cached`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub how: Option<String>,
+    /// `Build` tasks: why the tree of an earlier build could not be copied,
+    /// though there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_failed: Option<String>,
 }
 
 /// One pinned input of a build key (design 8.1).

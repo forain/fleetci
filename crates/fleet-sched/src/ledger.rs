@@ -1218,6 +1218,7 @@ mod tests {
             key_inputs: Vec::new(),
             artifact: None,
             how: None,
+            copy_failed: None,
         };
         let rep = ShardReport::from_task(&q.spec, &r);
         assert_eq!(rep.boots_expected, Some(2));

@@ -1533,7 +1533,7 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
     let b = h.spec(TaskKind::Build);
     let d = h.run(b).await;
     d.completed();
-    assert!(d.log.contains("build from nothing: no earlier build here"));
+    assert!(d.log.contains("cold: no earlier build here"));
     assert!(d.log.contains("place x86_64-0"), "{}", d.log);
     assert!(base.join("target/final-x86_64/kernel").is_file());
     assert!(!place.exists());
@@ -1570,7 +1570,9 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
             "{how}"
         );
     } else {
-        assert_eq!(how, "cold, 0 crates compiled");
+        // The base is there and cannot be copied: that is told.
+        assert!(how.starts_with("cold: the last tree could not"), "{how}");
+        assert!(d.result.copy_failed.is_some());
     }
     // Once more: the images are here, no tree is made.
     let mut again = h.spec(TaskKind::Build);
@@ -1617,16 +1619,53 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
         write(&base.join("target/warm-marker"), "objects\n", false);
     }
 
+    // Another variant: the same place, so it can start from the plain tree,
+    // and nothing finished in that tree passes for the variant's.
+    if clones {
+        for old in ["old.img", "initrd-old.cpio", "target/final-aarch64/kernel"] {
+            write(&base.join(old), "the plain build's\n", false);
+        }
+        let mut v = h.spec(TaskKind::Build);
+        v.env.insert("LEANDROS_KCONFIG".into(), "kvm".into());
+        v.env.insert("FLEET_MAIN".into(), "1".into());
+        next(&mut h, "fn main() { variant }\n");
+        v.sha = h.sha.as_str().into();
+        let d = h.run(v).await;
+        d.completed();
+        let how = d.result.how.clone().unwrap();
+        assert!(how.contains(" (plain) in "), "{how}");
+        assert!(d.log.contains("place x86_64-0"), "{}", d.log);
+        // Main's, so it is the base now, for plain builds too.
+        assert_eq!(git(&base, &["rev-parse", "HEAD"]).trim(), h.sha);
+        assert!(base.join("target/warm-marker").exists());
+        for old in ["old.img", "initrd-old.cpio", "target/final-aarch64/kernel"] {
+            assert!(!base.join(old).exists(), "{old}");
+        }
+        assert!(base.join("target/final-x86_64/kernel").exists());
+        next(&mut h, "fn main() { plain again }\n");
+        let b = h.spec(TaskKind::Build);
+        let d = h.run(b).await;
+        let how = d.result.how.clone().unwrap();
+        assert!(how.contains(" (kvm) in "), "{how}");
+        std::fs::remove_dir_all(h.base.join("farm/warm/x86_64/base-0")).unwrap();
+        next(&mut h, "fn main() { lane }\n");
+        h.build().await;
+        write(&base.join("target/warm-marker"), "objects\n", false);
+    }
+
     // Somebody else is at work there and takes too long.
     next(&mut h, "fn main() { busy }\n");
     let warm_dir = h.base.join("farm/warm");
-    let busy = fleet_worker::warm::Place::take(&warm_dir, "x86_64", 1).unwrap();
+    let busy = fleet_worker::warm::Place::take(&warm_dir, "x86_64", "", 1).unwrap();
     assert!(busy.is_some());
     let b = h.spec(TaskKind::Build);
     let d = h.run(b).await;
     d.completed();
     assert!(d.log.contains("waiting for it"), "{}", d.log);
     assert!(d.log.contains("worktree at"), "in its own workspace");
+    let how = d.result.how.clone().unwrap();
+    assert!(how.starts_with("cold: all places for warm"), "{how}");
+    assert!(d.result.copy_failed.is_none());
     drop(busy);
 
     // A build that fails is tried from nothing, and spoils no base.
@@ -1638,6 +1677,8 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
     assert_ne!(d.result.rc, Some(0));
     assert_eq!(h.builds() - before, 1 + usize::from(clones), "{}", d.log);
     assert_eq!(d.log.contains("once more from nothing"), clones);
+    let how = d.result.how.clone().unwrap();
+    assert_eq!(how.starts_with("cold: built twice"), clones, "{how}");
     assert_eq!(base.join("target/warm-marker").exists(), clones);
     assert!(!place.exists());
 

@@ -11,7 +11,9 @@ use super::types::wire_name;
 use super::{builder_tag, Engine};
 use crate::hub::Core;
 use anyhow::Result;
-use fleet_proto::{Arch, BuildKey, JobId, MachineId, MachineState, MachineTag, TaskId, Ts};
+use fleet_proto::{
+    Arch, BuildKey, JobId, MachineId, MachineState, MachineTag, TaskId, TaskResult, Ts,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -22,6 +24,7 @@ pub const BLOCKED_S: i64 = 3600;
 /// In a build's `how`: the compiler refused the code.
 pub const COMPILE_ERROR: &str = "compile error";
 const KV: &str = "bad_builders";
+const KV_COPY: &str = "copy_failed";
 
 /// One failed build of a key.
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +187,54 @@ impl Core {
             self.save_bad_builders(eng).await?;
         }
         Ok(())
+    }
+
+    /// A build that could not copy the last tree still builds, only slowly,
+    /// and nobody would notice. One event when it begins, and an alert until
+    /// a copy works again.
+    pub(super) async fn note_copy(&self, eng: &mut Engine, r: &TaskResult) -> Result<()> {
+        let changed = match (&r.copy_failed, &r.how) {
+            (Some(why), _) => {
+                let old = eng.copy_failed.insert(r.machine.clone(), why.clone());
+                if old.is_none() {
+                    self.emit_full(
+                        "alert.warm-copy",
+                        Some(&r.machine),
+                        None,
+                        Some(&r.task),
+                        "scheduler",
+                        json!({"why": why, "message": "builds there start from nothing"}),
+                    )
+                    .await?;
+                }
+                old.as_ref() != Some(why)
+            }
+            (None, Some(how)) if how.starts_with("warm: ") => {
+                eng.copy_failed.remove(&r.machine).is_some()
+            }
+            _ => false,
+        };
+        if changed {
+            let text = serde_json::to_string(&eng.copy_failed)?;
+            self.db.kv_set(KV_COPY, &text).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn load_copy_failed(&self) -> Result<BTreeMap<MachineId, String>> {
+        let s = self.db.kv_get(KV_COPY).await?;
+        Ok(s.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
+    }
+
+    /// For the alerts: machines where every build starts from nothing.
+    pub(crate) async fn copy_alerts(&self) -> Vec<(MachineId, String)> {
+        let eng = self.engine.lock().await;
+        let text = |(m, why): (&MachineId, &String)| {
+            let text = format!("builds start from nothing, which is slow: {why}");
+            (m.clone(), text)
+        };
+        eng.copy_failed.iter().map(text).collect()
     }
 
     /// For the alerts: machines that could not build what others could.

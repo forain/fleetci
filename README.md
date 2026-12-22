@@ -60,8 +60,11 @@ cargo build --release
    `worker.toml`. Builds then start from a copy of the last good tree (main's,
    if there is one of the last day) that shares its blocks (XFS with reflink,
    btrfs, APFS), always at the same path, which cargo needs. There is one place
-   per architecture (`warm_places`); a build waits up to `warm_wait_s` (240) for
-   it. One that fails in a copy is tried once more from nothing.
+   per architecture (`warm_places`), shared by the plain build and its variants
+   (boards, kernel configs); a build waits up to `warm_wait_s` (240) for it. An
+   alert tells when a host cannot make the copy, and `fleet job` shows for each
+   build whether it was warm, or why not. One that fails in a copy is tried
+   once more from nothing.
 5. **Work volume on a loop file:** deleted images do not give all their room
    back to the host's disk. Set `trim_command` in `worker.toml` (off by
    default) and allow it with `deploy/fleet-trim.sudoers.example`, or with

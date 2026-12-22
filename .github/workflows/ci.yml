@@ -23,3 +23,15 @@ jobs:
           key: ci-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked
+
+  # Copies of trees are made by the system's cp there, with GNU's first in PATH.
+  macos-copies:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: brew list coreutils >/dev/null 2>&1 || brew install coreutils
+      - run: |
+          export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          cp --version | head -1
+          FLEET_TEST_MUST_CLONE=1 cargo test -p fleet-worker --lib --locked warm::
