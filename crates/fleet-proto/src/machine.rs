@@ -118,6 +118,12 @@ pub struct MachineInfo {
     /// Has a Rust toolchain (the Pis do not).
     #[serde(default)]
     pub has_cargo: bool,
+    /// What the worker's config lets it do beyond the plain task kinds:
+    /// `check:<name>` for a compile check, `board:<name>` for board images.
+    /// Workers from before this field report nothing and are not offered
+    /// such tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// Linux pressure-stall numbers, percent. Zero where unavailable (macOS).

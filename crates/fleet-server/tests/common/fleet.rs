@@ -107,6 +107,7 @@ pub fn fake_info(id: &str) -> MachineInfo {
         os: "linux".into(),
         worker_version: "0.1.0-fake".into(),
         has_cargo: cargo,
+        capabilities: vec![],
     }
 }
 

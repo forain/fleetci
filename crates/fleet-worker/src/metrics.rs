@@ -453,6 +453,7 @@ pub fn machine_info(name: &str) -> MachineInfo {
         os: imp::os_string(),
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
         has_cargo: in_path("cargo"),
+        capabilities: vec![],
     }
 }
 

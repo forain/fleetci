@@ -9,13 +9,14 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 /// One leg of a job: an architecture, or an extra gate leg of a queue batch
-/// (`kvmgate`, `rpi5-build`). Every leg has its own plan, key and ledger.
+/// (`kvmgate`, `rpi5-build`, `rpi5-check`). Every leg but a check has its own
+/// plan, key and ledger.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LegView {
     /// `x86_64`, `aarch64`, or the name of an extra leg.
     pub leg: String,
     pub arch: Arch,
-    /// `planning`, `testing`, `building` or `done`.
+    /// `planning`, `testing`, `building`, `checking` or `done`.
     pub state: String,
     #[serde(default)]
     pub key: Option<BuildKey>,

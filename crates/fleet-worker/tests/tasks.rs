@@ -12,7 +12,7 @@ use fleet_worker::exec::{signal_group, ProcRecord};
 use fleet_worker::guard::FsGuard;
 use fleet_worker::outbox::seq_of;
 use fleet_worker::store::{ArtifactStore, HttpStoreCfg, MemoryStore, StoreError};
-use fleet_worker::tasks::{RunnerConfig, RunnerHooks};
+use fleet_worker::tasks::{CheckCfg, RunnerConfig, RunnerHooks};
 use fleet_worker::workspace::TaskHooks;
 use fleet_worker::{
     memory_transport, shutdown_pair, MemoryPeer, ShutdownTrigger, Worker, WorkerOptions,
@@ -30,9 +30,10 @@ const EXE: &str = env!("CARGO_BIN_EXE_fleet-worker");
 
 const BUILD_SH: &str = r#"#!/bin/sh
 # Fake build script: release only, like the real one.
-arch=
+arch=; pi=
 while [ $# -gt 0 ]; do case $1 in
   --arch) arch=$2; shift 2;;
+  --rpi5) pi=1; shift;;
   *) echo "unknown option $1"; exit 1;;
 esac; done
 [ "$LEANDROS_IMAGE_STRICT" = 1 ] || { echo "strict image mode is off"; exit 9; }
@@ -51,7 +52,52 @@ echo "image $arch $(cat kernel/main.rs)" > disk-$arch.img
 mkdir -p userland/target/$arch-unknown-none/release
 [ "$FAKE_BUILD_FAULT" = noinit ] || echo "init $arch" > userland/target/$arch-unknown-none/release/init
 [ "$FAKE_BUILD_FAULT" = nolist ] || echo "sha256 mode uid gid size path" > disk-$arch.img.files
+if [ -n "$pi" ]; then
+  [ "$LEANDROS_BOARD $LEANDROS_SKIP_PORTAL" = "rpi5 1" ] || { echo "board environment missing"; exit 7; }
+  mkdir -p target/kconfig-$arch
+  [ "$FAKE_BUILD_FAULT" = noboard ] || echo CONFIG_BOARD_RPI5=y > target/kconfig-$arch/.config
+  echo CONFIG_X=y >> target/kconfig-$arch/.config
+  for f in kernel-direct kernel-direct.bin; do echo "PI KERNEL $LEANDROS_KERNEL_TAG" > target/final-$arch/$f; done
+  [ "$FAKE_BUILD_FAULT" = stalepi ] && echo "PI KERNEL fleet-rpi5-old" > target/final-$arch/kernel-direct.bin
+  echo initrd > initrd-$arch.cpio
+  # the fake image is the list of its paths; the fake reader below knows that
+  { echo /bin/sh
+    [ "$FAKE_BUILD_FAULT" = nodrirc ] || echo /usr/share/drirc.d/00-mesa-defaults.conf
+    [ "$FAKE_BUILD_FAULT" = nov3dv ] || { echo /usr/lib/libvulkan_broadcom.so; echo /usr/share/vulkan/icd.d/broadcom_icd.aarch64.json; }
+  } > f2fs-data0-$arch.img
+  echo list > f2fs-data0-$arch.img.files
+fi
 echo "built $arch"
+"#;
+
+/// The reader interface the image check uses, over a list of paths.
+const FSCK_PY: &str = r#"
+class Vol:
+    def __init__(self, path):
+        self.paths = open(path).read().split()
+class Fsck:
+    def __init__(self, vol):
+        self.vol, self.lx_ftypes = vol, []
+    def run(self):
+        print("noise")
+        ids = {"": 3}
+        for p in self.vol.paths:
+            at = ""
+            for name in p.strip("/").split("/"):
+                full = at + "/" + name
+                if full not in ids:
+                    ids[full] = len(ids) + 3
+                    self.lx_ftypes.append((ids[at], name.encode(), ids[full], 1))
+                at = full
+"#;
+
+/// A check script: counts its runs, keeps something warm, and compiles
+/// "badly" when the commit says so.
+const CHECK_SH: &str = r#"#!/bin/sh
+echo run >> target-runs.log; mkdir -p target; echo x >> target/warm
+echo "check in $(pwd) step=$FLEET_STEP warm=$(wc -l < target/warm | tr -d ' ')"
+grep -q broken kernel/main.rs && { echo "warning: w"; echo "error[E0425]: cannot find value"; echo "  --> kernel/main.rs:1:1"; exit 101; }
+exit 0
 "#;
 
 const HARNESS_SH: &str = r#"#!/bin/sh
@@ -188,12 +234,26 @@ fn fake_repo(base: &Path) -> String {
         true,
     );
     write(&m.join("harness/shared.sh"), "#!/bin/sh\n", true);
+    write(&m.join("scripts/fsck-f2fs.py"), FSCK_PY, false);
+    write(
+        &m.join("servers/sysfs/src/tree.rs"),
+        "// 2000000.v3d\n",
+        false,
+    );
+    write(&m.join("scripts/check-rpi5.sh"), CHECK_SH, true);
+    write(
+        &m.join("scripts/kconfig/to-cargo.py"),
+        "import shutil, sys\na = sys.argv\nif a[1] == 'features':\n    print('drv-x')\nelse:\n    shutil.copy(a[5], a[7])\n",
+        false,
+    );
+    write(&m.join("configs/x86_64_defconfig"), "CONFIG_A=y\n", false);
+    write(&m.join("configs/aarch64_defconfig"), "CONFIG_B=y\n", false);
     write(&m.join("kernel/main.rs"), "fn main() {}\n", false);
     write(&m.join("README.md"), "# fake\n", false);
     // Build outputs are ignored files, as in the real repository.
     write(
         &m.join(".gitignore"),
-        "/target/\n/userland/target/\n/disk-*\n",
+        "/target/\n/userland/target/\n/disk-*\n/f2fs-*\n/initrd-*\n/target-runs.log\n",
         false,
     );
     let sha = commit(&m, "first");
@@ -1854,4 +1914,163 @@ async fn kinds_without_a_runner_still_need_an_argv() {
     d.completed();
     assert_eq!(d.result.rc, Some(0));
     assert!(d.result.key.is_none() && d.result.artifact.is_none());
+}
+
+// ---- compile checks and board images
+
+/// A host set up for the Pi 5 check, with a `cargo` that writes down what
+/// it is asked.
+async fn pi_builder() -> Host {
+    Host::new("desk", false, None, |c, base| {
+        let bin = base.join("bin");
+        write(
+            &bin.join("cargo"),
+            "#!/bin/sh\necho \"$* :: $RUSTFLAGS\" >> \"$CARGO_LOG\"\n",
+            true,
+        );
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        c.env.insert("PATH".into(), path);
+        c.env.insert(
+            "CARGO_LOG".into(),
+            base.join("cargo.log").display().to_string(),
+        );
+        c.checks.insert(
+            "rpi5".into(),
+            CheckCfg {
+                tree: base.join("farm/check/tree").display().to_string(),
+                ..Default::default()
+            },
+        );
+        c.boards.insert("rpi5".into(), Default::default());
+    })
+    .await
+}
+
+impl Host {
+    fn check(&mut self, base: Option<&str>) -> TaskSpec {
+        let mut s = self.spec(TaskKind::Check);
+        s.env.insert(ENV_CHECK.into(), "rpi5".into());
+        if let Some(b) = base {
+            s.env.insert(ENV_BASE.into(), b.into());
+        }
+        s
+    }
+
+    fn change(&mut self, file: &str, text: &str) {
+        let m = self.mirror();
+        write(&m.join(file), text, false);
+        self.sha = commit(&m, file);
+    }
+
+    fn board(&mut self, fault: &str) -> TaskSpec {
+        let mut s = self.spec(TaskKind::Build);
+        s.board = Some("rpi5".into());
+        s.env.insert("FAKE_BUILD_FAULT".into(), fault.into());
+        s
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_runs_in_a_warm_tree_and_names_the_first_error() {
+    let mut h = pi_builder().await;
+    let first = h.sha.clone();
+    let s = h.check(None);
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.rc, Some(0), "{}", d.log);
+    assert!(d.log.contains("step=check warm=1"), "{}", d.log);
+    // The kernel variants, with the features Kconfig gives.
+    let calls = std::fs::read_to_string(h.base.join("cargo.log")).unwrap();
+    let calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls
+        .iter()
+        .all(|c| c.starts_with("check -p kernel --features drv-x")));
+    assert!(calls[2].contains("target/check-aarch64-modules"));
+    assert!(calls[2].ends_with("linkers/aarch64.ld"));
+    let tree = h.base.join("farm/check/tree");
+    let conf = tree.join("target/kconfig-check-aarch64-modules/.config");
+    let conf = std::fs::read_to_string(conf).unwrap();
+    assert!(conf.contains("CONFIG_B=y") && conf.contains("CONFIG_NVME=m"));
+
+    // The next commit is broken: a verdict, with the first error in the
+    // last line. The tree is the same one, still warm.
+    h.change("kernel/main.rs", "broken\n");
+    let s = h.check(Some(&first));
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.rc, Some(1), "{}", d.log);
+    assert!(d.log.contains("warm=2"), "{}", d.log);
+    let last = d.log.lines().rfind(|l| !l.is_empty()).unwrap();
+    assert!(
+        last.contains("check rpi5 FAILED: error[E0425]: cannot find value --> kernel/main.rs:1:1"),
+        "{last}"
+    );
+
+    // A lane on a broken main: nobody's fault here.
+    let broken = h.sha.clone();
+    h.change("README.md", "more\n");
+    let s = h.check(Some(&broken));
+    let d = h.run(s).await;
+    let (_, detail) = d.infra();
+    assert!(detail.contains("fails on the base"), "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pi_image_is_checked_before_it_counts_as_built() {
+    let mut h = pi_builder().await;
+    let base = h.sha.clone();
+    for (fault, want) in [
+        ("noboard", "has no CONFIG_BOARD_RPI5=y"),
+        ("stalepi", "does not carry the tag fleet-rpi5-"),
+        (
+            "nodrirc",
+            "MISSING /usr/share/drirc.d/00-mesa-defaults.conf",
+        ),
+    ] {
+        let s = h.board(fault);
+        let d = h.run(s).await;
+        d.completed();
+        assert_eq!(d.result.rc, Some(96), "{fault}: {}", d.log);
+        assert!(d.log.contains(want), "{fault}: {}", d.log);
+        assert!(d.result.artifact.is_none());
+    }
+    // The Vulkan driver is the host's: a batch that packs images differently
+    // must bring it, any other one only warns.
+    h.change("ports/mesa/README.md", "packaging\n");
+    let mut s = h.board("nov3dv");
+    s.env.insert(ENV_BASE.into(), base.clone());
+    let d = h.run(s).await;
+    assert_eq!(d.result.rc, Some(96), "{}", d.log);
+    assert!(d.log.contains("libvulkan_broadcom.so"), "{}", d.log);
+    let base = h.sha.clone();
+    h.change("docs/x.md", "text\n");
+    let mut s = h.board("nov3dv");
+    s.env.insert(ENV_BASE.into(), base);
+    let d = h.run(s).await;
+    assert_eq!(d.result.rc, Some(0), "{}", d.log);
+    assert!(d.log.contains("WARNING"), "{}", d.log);
+    let rec = d.result.artifact.unwrap();
+    assert_eq!(rec.board.as_deref(), Some("rpi5"));
+    assert_eq!(rec.kernel_tag, Some(format!("fleet-rpi5-{}", &h.sha[..10])));
+    assert!(rec
+        .files
+        .iter()
+        .any(|f| f.path == "target/final-x86_64/kernel-direct.bin"));
+
+    // The host holds the board image of the key and nothing else.
+    let planned = h.plan().await.result.planned;
+    let s = h.shard(&rec.key, &planned);
+    let d = h.run(s).await;
+    assert_eq!(d.infra().0, InfraCause::ImageMismatch);
+    assert_eq!(h.boots(), 0);
+}
+
+#[test]
+fn a_worker_reports_the_checks_and_boards_of_its_config() {
+    let mut c = RunnerConfig::new("/m", "/c", "h");
+    c.boards.insert("rpi5".into(), Default::default());
+    c.checks.insert("rpi5".into(), CheckCfg::default());
+    let hooks = RunnerHooks::new(c, PathBuf::from(EXE), "desk", "/s".into(), None);
+    assert_eq!(hooks.capabilities(), ["board:rpi5", "check:rpi5"]);
 }

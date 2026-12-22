@@ -754,6 +754,7 @@ impl Sim {
                     os: "sim".to_string(),
                     worker_version: "sim".to_string(),
                     has_cargo: m.has_cargo,
+                    capabilities: vec![],
                 }),
                 snapshot: Some(Snapshot {
                     machine: id,

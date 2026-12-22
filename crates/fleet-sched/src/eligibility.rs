@@ -49,6 +49,9 @@ pub enum Ineligible {
     ImageTransferForbidden,
     /// The task needs cargo and the host has none.
     NeedsCargo,
+    /// The worker's config has no such check or board (or it is too old to
+    /// say so).
+    NotConfigured { capability: String },
     /// The task is pinned to another machine.
     PinnedElsewhere { pin: MachineId },
     /// Another task holds an exclusive lease on the host.
@@ -227,6 +230,11 @@ pub fn eligible(
 
     if (req.needs_cargo || spec.commands.iter().any(|c| c.needs_cargo)) && !info.has_cargo {
         return Err(Ineligible::NeedsCargo);
+    }
+    if let Some(capability) = spec.capability() {
+        if !info.capabilities.contains(&capability) {
+            return Err(Ineligible::NotConfigured { capability });
+        }
     }
     for c in &spec.commands {
         if let Some(reason) = skips.skip_reason(&c.name, &host.class, Some(host.id())) {

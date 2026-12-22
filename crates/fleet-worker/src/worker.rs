@@ -342,7 +342,10 @@ impl Worker {
         };
         let (events_tx, events_rx) = mpsc::channel(256);
         let mut w = Self {
-            info: crate::metrics::machine_info(&opts.name),
+            info: MachineInfo {
+                capabilities: opts.hooks.capabilities(),
+                ..crate::metrics::machine_info(&opts.name)
+            },
             disk_floor_gb: opts.disk_floor_gb,
             opts,
             outbox,

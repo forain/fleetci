@@ -50,6 +50,7 @@ fn host(
                 os: "test".to_string(),
                 worker_version: "0".to_string(),
                 has_cargo,
+                capabilities: vec![],
             }),
             snapshot: Some(Snapshot {
                 machine: id,

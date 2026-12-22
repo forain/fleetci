@@ -509,6 +509,7 @@ impl Core {
                             board: None,
                             cmdline: None,
                             machine: None,
+                            checks: vec![],
                             env: BTreeMap::new(),
                             priority: 0,
                             card_key: None,

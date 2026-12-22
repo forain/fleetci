@@ -54,6 +54,9 @@ pub struct TrainStage {
     pub tip: Option<Sha>,
     pub job: Option<JobId>,
     pub state: StageState,
+    /// The checks the batch needs besides both architectures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_legs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -53,6 +53,8 @@ pub struct QueueConfig {
     /// false (batchq behaviour): bisection runs at depth 1.
     pub speculate_during_bisect: bool,
     pub leg_rules: Vec<LegRule>,
+    /// Extra legs of every batch, whatever it changes (`rpi5-check`).
+    pub always_legs: Vec<String>,
 }
 
 impl Default for QueueConfig {
@@ -69,6 +71,7 @@ impl Default for QueueConfig {
             max_strikes: 2,
             infra_retry_cap: 3,
             speculate_during_bisect: false,
+            always_legs: Vec::new(),
             leg_rules: vec![
                 rule(
                     "kvmgate",
@@ -300,6 +303,27 @@ struct Stage {
     summary: Option<String>,
 }
 
+impl Stage {
+    /// ` (rpi5-check)`: the extra legs that failed, for the ledger line.
+    fn failed_extra(&self) -> String {
+        let bad: Vec<&str> = self
+            .extra_legs
+            .iter()
+            .filter(|l| {
+                self.culprit
+                    .iter()
+                    .any(|c| c.split(": ").next() == Some(l.as_str()))
+            })
+            .map(String::as_str)
+            .collect();
+        if bad.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", bad.join(" "))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct MergeRecord {
     prev_main: Sha,
@@ -470,6 +494,7 @@ impl Queue {
                         tip: s.tip.clone(),
                         job: s.job.clone(),
                         state: s.state,
+                        extra_legs: s.extra_legs.clone(),
                     })
                     .collect(),
             }),
@@ -805,6 +830,11 @@ impl Queue {
 
     fn extra_legs(&self, paths: &[String]) -> Vec<String> {
         let mut legs: Vec<String> = Vec::new();
+        for leg in &self.cfg.always_legs {
+            if !legs.contains(leg) {
+                legs.push(leg.clone());
+            }
+        }
         for rule in &self.cfg.leg_rules {
             let hit = paths
                 .iter()
@@ -1108,9 +1138,13 @@ impl Queue {
         ledger(
             out,
             format!(
-                "MERGED [{}] main={} (tested x86_64+aarch64{})",
+                "MERGED [{}] main={} (tested x86_64+aarch64{}{})",
                 lanes_fmt(&st.lanes),
                 s8(&tip),
+                st.extra_legs
+                    .iter()
+                    .map(|l| format!("+{l}"))
+                    .collect::<String>(),
                 st.summary
                     .as_ref()
                     .map(|s| format!("; {s}"))
@@ -1185,7 +1219,10 @@ impl Queue {
             for lane in &st.lanes {
                 self.set_state(lane, EntryState::Waiting);
             }
-            ledger(out, format!("batch of {n} failed, splitting"));
+            ledger(
+                out,
+                format!("batch of {n} failed{}, splitting", st.failed_extra()),
+            );
             record(
                 out,
                 "queue.split",
@@ -1205,7 +1242,11 @@ impl Queue {
         let (sha, strikes) = (slot.entry.sha.clone(), slot.entry.strikes);
         ledger(
             out,
-            format!("FAILED alone: {lane} {} ({strikes} of {max})", s8(&sha)),
+            format!(
+                "FAILED alone{}: {lane} {} ({strikes} of {max})",
+                st.failed_extra(),
+                s8(&sha)
+            ),
         );
         record(
             out,

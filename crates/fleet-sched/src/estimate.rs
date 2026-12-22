@@ -430,7 +430,18 @@ pub fn build_history_name(arch: Arch) -> String {
 /// recorded, for example `task:build:aarch64`.
 pub fn task_history_name(spec: &TaskSpec) -> String {
     let kind = match spec.kind {
-        TaskKind::Build => return build_history_name(spec.requirements.arch),
+        // A board image is another build: its seconds stay apart.
+        TaskKind::Build => {
+            let name = build_history_name(spec.requirements.arch);
+            return match &spec.board {
+                Some(b) => format!("{name}:{b}"),
+                None => name,
+            };
+        }
+        TaskKind::Check => {
+            let name = spec.env.get(fleet_proto::ENV_CHECK);
+            return format!("task:check:{}", name.map_or("", String::as_str));
+        }
         TaskKind::TestShard => "test-shard",
         TaskKind::HostTest => "host-test",
         TaskKind::PerfRun => "perf-run",

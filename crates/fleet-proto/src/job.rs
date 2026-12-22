@@ -61,6 +61,10 @@ pub struct JobSpec {
     /// never move elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineId>,
+    /// Compile checks to run by name (`rpi5`), each as a leg `<name>-check`.
+    /// With the kind `cargo-check` they are the whole job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Order within the priority class; higher runs first.
@@ -135,6 +139,26 @@ pub enum TaskKind {
     /// the build key (design 8.1) and the planned command set from
     /// `runtests --list` at the job's sha (design 8.4). Boots nothing.
     Plan,
+    /// Runs one of the host's configured compile checks at the job's sha in
+    /// a tree the host keeps warm. The environment names the check
+    /// ([`ENV_CHECK`]). Offered only to workers that report it.
+    Check,
+}
+
+/// Environment variable of a check task: the name of the check.
+pub const ENV_CHECK: &str = "FLEET_CHECK";
+/// Environment variable of check and board build tasks of a queue batch:
+/// the commit the batch was merged onto.
+pub const ENV_BASE: &str = "FLEET_BASE";
+
+/// The capability a worker reports for a configured check.
+pub fn check_capability(name: &str) -> String {
+    format!("check:{name}")
+}
+
+/// The capability a worker reports for a board it can build images for.
+pub fn board_capability(board: &str) -> String {
+    format!("board:{board}")
 }
 
 /// Exclusive resources a task needs (design 7.1).
@@ -255,6 +279,20 @@ pub struct TaskSpec {
     /// because a Pi will fetch it. Never set for hosts' own test images.
     #[serde(default)]
     pub upload: bool,
+}
+
+impl TaskSpec {
+    /// What a worker must have reported in `MachineInfo::capabilities` to be
+    /// offered this task. `None`: every worker knows how to run it.
+    pub fn capability(&self) -> Option<String> {
+        match self.kind {
+            TaskKind::Check => Some(check_capability(
+                self.env.get(ENV_CHECK).map_or("", String::as_str),
+            )),
+            TaskKind::Build => self.board.as_deref().map(board_capability),
+            _ => None,
+        }
+    }
 }
 
 /// Final status of one command in the ledger (design 6).

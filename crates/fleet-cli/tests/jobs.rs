@@ -104,6 +104,7 @@ async fn worker(core: Arc<Core>, script: Arc<Mutex<Script>>) {
             os: "linux".into(),
             worker_version: "0.1.0-test".into(),
             has_cargo: true,
+            capabilities: vec![],
         },
         running: vec![],
         last_seq: 0,

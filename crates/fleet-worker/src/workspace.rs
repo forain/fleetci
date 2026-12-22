@@ -156,6 +156,12 @@ pub trait TaskHooks: Send + Sync + 'static {
         None
     }
 
+    /// What the configuration of these hooks can run beyond the plain task
+    /// kinds (`MachineInfo::capabilities`).
+    fn capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The server sent a (new) machine policy.
     fn policy(&self, _policy: &MachinePolicy) {}
 

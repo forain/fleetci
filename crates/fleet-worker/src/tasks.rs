@@ -39,6 +39,9 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod check;
+pub use check::{CheckCfg, KernelVariant};
+
 pub const TASK_FILE: &str = "task.json";
 pub const REPORT_FILE: &str = "report.json";
 /// The worktree inside a task workspace. Sibling checkouts are linked next
@@ -116,7 +119,8 @@ fn d_boot() -> u64 {
     900
 }
 
-/// Per-board build settings (`[runner.boards.<name>]`).
+/// Per-board build settings (`[runner.boards.<name>]`). For `rpi5` every
+/// field has a default: an empty table is enough.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoardCfg {
@@ -131,6 +135,22 @@ pub struct BoardCfg {
     /// The kernel that must carry the build tag; empty: not checked.
     #[serde(default)]
     pub kernel_file: String,
+    /// The build tag to give the kernel and to look for in `kernel_file`;
+    /// `{sha}` is the short sha. Empty: the build script's own tag, which
+    /// holds the short sha.
+    #[serde(default)]
+    pub kernel_tag: String,
+    /// Extra environment of the build script.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Lines the kernel's resolved `.config` must have.
+    #[serde(default)]
+    pub kconfig: Vec<String>,
+    /// The f2fs image to look into, and the paths it must hold.
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub image_paths: Vec<String>,
 }
 
 /// The `[runner]` table of `worker.toml`: everything host specific about
@@ -144,6 +164,9 @@ pub struct BoardCfg {
 /// harness_interpreter = "python3"
 /// lock3_dir = "/srv/orch/box/locks"        # the farm scripts' lock directory
 /// lock3_kinds = ["box"]
+/// [runner.boards.rpi5]                     # this host builds Pi 5 images
+/// [runner.checks.rpi5]                     # and runs the Pi 5 compile check
+/// tree = "/srv/farm/check/rpi5/tree"       # kept warm, about 1 GB
 /// [runner.env]
 /// PATH = "/opt/qemu/bin:/usr/bin:/bin"
 /// ```
@@ -214,6 +237,9 @@ pub struct RunnerConfig {
     pub kernel_banner_regex: Option<String>,
     #[serde(default)]
     pub boards: BTreeMap<String, BoardCfg>,
+    /// Compile checks this host runs, each in a warm tree of its own.
+    #[serde(default)]
+    pub checks: BTreeMap<String, CheckCfg>,
     /// The suites of a plan task whose `FLEET_SUITES` is empty.
     #[serde(default = "d_suites")]
     pub default_suites: Vec<String>,
@@ -263,7 +289,7 @@ pub struct RunnerConfig {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// A program of the host that builds and harness runs are started
-    /// through: `<wrapper...> <build|test> <command...>`, in the worktree.
+    /// through: `<wrapper...> <build|test|check> <command...>`, in the worktree.
     /// It stages what a fresh worktree lacks on this host (prebuilt port
     /// trees, a per-commit toolchain or environment) and then execs the
     /// command. Exit status 70 from it is an infra failure. It sees
@@ -298,6 +324,7 @@ impl RunnerConfig {
             kernel_file: d_kernel(),
             kernel_banner_regex: None,
             boards: BTreeMap::new(),
+            checks: BTreeMap::new(),
             default_suites: d_suites(),
             built_tree_files: Vec::new(),
             build_tree: None,
@@ -354,6 +381,7 @@ pub fn is_derived(spec: &TaskSpec) -> bool {
                 | TaskKind::HostTest
                 | TaskKind::FetchArtifact
                 | TaskKind::Manifest
+                | TaskKind::Check
         )
 }
 
@@ -512,6 +540,20 @@ impl TaskHooks for RunnerHooks {
             matches!(spec.kind, TaskKind::TestShard | TaskKind::HostTest),
             dir.join(REPORT_FILE),
         )))
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        let boards = self
+            .cfg
+            .boards
+            .keys()
+            .map(|b| fleet_proto::board_capability(b));
+        let checks = self
+            .cfg
+            .checks
+            .keys()
+            .map(|c| fleet_proto::check_capability(c));
+        boards.chain(checks).collect()
     }
 
     fn policy(&self, policy: &MachinePolicy) {
@@ -1391,31 +1433,27 @@ impl Runner {
 
     // ---- build
 
-    fn board_cfg(&self) -> Result<(Vec<String>, Vec<String>, Vec<String>, String), Fail> {
+    fn board_cfg(&self) -> Result<BoardCfg, Fail> {
         let cfg = &self.tf.cfg;
         match &self.tf.spec.board {
-            None => Ok((
-                Vec::new(),
-                cfg.artifact_files.clone(),
-                cfg.strict_files.clone(),
-                cfg.kernel_file.clone(),
-            )),
+            None => Ok(BoardCfg {
+                artifact_files: cfg.artifact_files.clone(),
+                strict_files: cfg.strict_files.clone(),
+                kernel_file: cfg.kernel_file.clone(),
+                ..Default::default()
+            }),
             Some(b) => {
                 let bc = cfg
                     .boards
                     .get(b)
-                    .ok_or_else(|| other(format!("board {b:?} is not configured on this host")))?;
+                    .ok_or_else(|| other(format!("board {b:?} is not configured on this host")))?
+                    .resolved(b);
                 if bc.artifact_files.is_empty() {
                     return Err(other(format!(
                         "board {b:?} has no artifact_files configured"
                     )));
                 }
-                Ok((
-                    bc.build_args.clone(),
-                    bc.artifact_files.clone(),
-                    bc.strict_files.clone(),
-                    bc.kernel_file.clone(),
-                ))
+                Ok(bc)
             }
         }
     }
@@ -1437,7 +1475,7 @@ impl Runner {
 
     fn build(&mut self) -> Result<i32, Fail> {
         let arch = self.arch();
-        let (board_args, files, strict, kernel) = self.board_cfg()?;
+        let bc = self.board_cfg()?;
         let kept = match (&self.tf.cfg.build_tree, &self.tf.spec.board) {
             (Some(t), None) => Some(expand_home(t)),
             _ => None,
@@ -1521,15 +1559,24 @@ impl Runner {
         let mut cmd = self.wrapped("build", tree.join(&cfg.build_script).as_os_str());
         cmd.arg("--arch")
             .arg(arch)
-            .args(&board_args)
+            .args(&bc.build_args)
             .current_dir(&tree);
         self.child_env(&mut cmd, &self.run_id("-build"));
-        cmd.env("BUILD_JOBS", cfg.build_jobs.to_string())
+        cmd.envs(&bc.env)
+            .env("BUILD_JOBS", cfg.build_jobs.to_string())
             .env("LEANDROS_IMAGE_STRICT", "1");
+        let short: String = self.tf.spec.sha.as_str().chars().take(10).collect();
+        let tag = if bc.kernel_tag.is_empty() {
+            short
+        } else {
+            let tag = bc.kernel_tag.replace("{sha}", &short);
+            cmd.env("LEANDROS_KERNEL_TAG", &tag);
+            tag
+        };
         say(format!(
             "build: {} --arch {arch} {}",
             cfg.build_script,
-            board_args.join(" ")
+            bc.build_args.join(" ")
         ));
         let t0 = Instant::now();
         let piped = spawn_piped(cmd)
@@ -1573,7 +1620,7 @@ impl Runner {
         }
         // The strict image check: every file of the image set is there.
         let mut rels: Vec<String> = Vec::new();
-        for pat in &files {
+        for pat in &bc.artifact_files {
             let (rel, optional) = subst(pat, arch);
             crate::cache::safe_rel(&rel).map_err(other)?;
             match std::fs::metadata(tree.join(&rel)) {
@@ -1605,7 +1652,7 @@ impl Runner {
                 }
             }
         }
-        for pat in &strict {
+        for pat in &bc.strict_files {
             let (rel, _) = subst(pat, arch);
             if !std::fs::metadata(tree.join(&rel))
                 .map(|m| m.is_file() && m.len() > 0)
@@ -1620,16 +1667,21 @@ impl Runner {
                 rels.push(rel);
             }
         }
-        let tag: String = self.tf.spec.sha.as_str().chars().take(10).collect();
         let mut kernel_tag = None;
-        if !kernel.is_empty() {
-            let (rel, _) = subst(&kernel, arch);
+        if !bc.kernel_file.is_empty() {
+            let (rel, _) = subst(&bc.kernel_file, arch);
             let data = std::fs::read(tree.join(&rel)).map_err(|e| io_fail("kernel", e))?;
             if !contains(&data, tag.as_bytes()) {
                 say(format!("build FAILED: {rel} does not carry the tag {tag}: not the kernel of this commit"));
                 return Ok(96);
             }
             kernel_tag = Some(tag);
+        }
+        if self.tf.spec.board.is_some() {
+            if let Some(why) = self.board_image(&tree, &bc)? {
+                say(format!("build FAILED: image check: {why}"));
+                return Ok(96);
+            }
         }
         // Into the cache: files, sha256 of what was stored, `.complete` last.
         let staged = self.cache.stage(&self.guard, &id).map_err(cache_fail)?;
@@ -1774,7 +1826,7 @@ impl Runner {
         self.cache
             .verify_and_index(&self.guard, &id, &rec)
             .map_err(cache_fail)?;
-        let (_, _, strict, _) = self.board_cfg()?;
+        let strict = self.board_cfg()?.strict_files;
         let names: Vec<String> = strict.iter().map(|p| subst(p, self.arch()).0).collect();
         let files: Vec<ArtifactFile> = rec
             .files
@@ -2383,6 +2435,7 @@ pub fn run_with_store(task_file: &Path, store: Option<Box<dyn ArtifactStore>>) -
         TaskKind::Build => r.build(),
         TaskKind::FetchArtifact => r.fetch(),
         TaskKind::Manifest => r.manifest(),
+        TaskKind::Check => r.check(),
         TaskKind::TestShard | TaskKind::HostTest => r.test(),
         other_ => Err(other(format!("{other_:?} tasks need an argv"))),
     };

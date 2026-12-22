@@ -681,6 +681,7 @@ mod tests {
                     os: "linux".into(),
                     worker_version: "0.1.0".into(),
                     has_cargo: false,
+                    capabilities: vec![],
                 }),
                 snapshot: with_data.then(|| snapshot(id)),
                 last_seen: with_data.then_some(1_000),

@@ -82,6 +82,7 @@ pub fn info(id: &str) -> MachineInfo {
         os: "linux".into(),
         worker_version: "0.1.0-test".into(),
         has_cargo: false,
+        capabilities: vec![],
     }
 }
 

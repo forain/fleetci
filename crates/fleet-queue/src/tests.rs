@@ -1319,3 +1319,112 @@ fn invalid_merge_results_are_rejected_without_changing_state() {
         )
         .is_err());
 }
+
+/// The rule `rpi5-build` against file names of the real repository. The
+/// condition it stands for: `^(drivers/src/(rpi|bcm|v3d|sdhci)|
+/// arch/aarch64/|configs/|scripts/build-all\.sh|scripts/mkfs-|ports/mesa/)`.
+#[test]
+fn pi_and_packaging_files_ask_for_the_full_pi_build() {
+    let needs = |path: &str| {
+        [
+            "drivers/src/rpi",
+            "drivers/src/bcm",
+            "drivers/src/v3d",
+            "drivers/src/sdhci",
+            "arch/aarch64/",
+            "configs/",
+            "scripts/build-all.sh",
+            "scripts/mkfs-",
+            "ports/mesa/",
+        ]
+        .iter()
+        .any(|p| path.starts_with(p))
+    };
+    let cfg = QueueConfig::default();
+    let rule = cfg
+        .leg_rules
+        .iter()
+        .find(|r| r.leg == "rpi5-build")
+        .unwrap();
+    let mut hits = 0;
+    let names = [
+        "arch/aarch64/Cargo.toml",
+        "arch/aarch64/leandros-rpi5.ld",
+        "arch/aarch64/src/kvm/vgic_hw.rs",
+        "arch/aarch64/src/uart.rs",
+        "configs/rpi5-batocera/tryboot.txt.in",
+        "configs/rpi5_defconfig",
+        "configs/x86_64_laptop_defconfig",
+        "drivers/src/bcm2712_dma40/cb.rs",
+        "drivers/src/bcm2712_gpio.rs",
+        "drivers/src/rpi_hevc/testdata/stress/s2160c64.hevc",
+        "drivers/src/rpi_misc_logic.rs",
+        "drivers/src/sdhci.rs",
+        "drivers/src/v3d/mmu.rs",
+        "drivers/src/v3d_cpu.rs",
+        "ports/mesa/README.md",
+        "ports/mesa/ssp_guard.c",
+        "scripts/build-all.sh",
+        "scripts/mkfs-f2fs-populated.py",
+        // Near misses.
+        "arch/x86_64/src/lib.rs",
+        "drivers/src/lib.rs",
+        "drivers/src/nvme.rs",
+        "drivers/Cargo.toml",
+        "kernel/src/syscall.rs",
+        "linkers/aarch64.ld",
+        "ports/alpine/toolchain.lock",
+        "scripts/check-rpi5.sh",
+        "scripts/deploy-rpi5.sh",
+        "scripts/fsck-f2fs.py",
+        "servers/sysfs/src/tree.rs",
+        "targets/aarch64-unknown-kernel.json",
+    ];
+    for n in names {
+        let hit = rule.globs.iter().any(|g| glob_match(g, n));
+        assert_eq!(hit, needs(n), "{n}");
+        hits += usize::from(hit);
+    }
+    assert_eq!(hits, 18);
+}
+
+#[test]
+fn a_leg_of_every_batch_comes_first_and_is_in_the_ledger() {
+    let cfg = QueueConfig {
+        always_legs: vec!["rpi5-check".into()],
+        ..Default::default()
+    };
+    let mut s = Sim::new(cfg);
+    s.add("a", 0);
+    s.paths.insert("a".into(), names(&["docs/x.md"]));
+    let acts = s.tick();
+    assert_eq!(s.jobs[0].legs, names(&["rpi5-check"]));
+    assert!(ledger(&acts).contains(&"rpi5-check on for [a ]"));
+    let view = s.q.view().train.unwrap();
+    assert_eq!(view.stages[0].extra_legs, names(&["rpi5-check"]));
+    let job = s.jobs.remove(0);
+    let acts = s.feed(Event::JobFinished {
+        stage: job.stage,
+        verdict: Verdict::Fail,
+        arches: vec![],
+        flaky_ok: false,
+        culprit_commands: vec!["rpi5-check: check:rpi5".into()],
+        summary: None,
+    });
+    assert!(
+        ledger(&acts)
+            .iter()
+            .any(|l| l.starts_with("FAILED alone (rpi5-check): a ")),
+        "{:?}",
+        ledger(&acts)
+    );
+    // With a path rule: each leg once.
+    let mut s = Sim::new(QueueConfig {
+        always_legs: vec!["rpi5-check".into()],
+        ..Default::default()
+    });
+    s.add("a", 0);
+    s.paths.insert("a".into(), names(&["ports/mesa/x"]));
+    s.tick();
+    assert_eq!(s.jobs[0].legs, names(&["rpi5-check", "rpi5-build"]));
+}

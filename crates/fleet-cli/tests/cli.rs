@@ -132,6 +132,7 @@ async fn real_fleet() -> Fleet {
             os: "macos".into(),
             worker_version: "0.1.0".into(),
             has_cargo: true,
+            capabilities: vec![],
         },
         running: vec![],
         last_seq: 0,
