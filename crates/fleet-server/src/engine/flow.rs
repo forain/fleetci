@@ -327,7 +327,7 @@ impl Core {
         Ok(())
     }
 
-    async fn store_command(&self, t: &TaskRow, r: &CommandResult) -> Result<()> {
+    pub(super) async fn store_command(&self, t: &TaskRow, r: &CommandResult) -> Result<()> {
         let pos = t.spec.commands.iter().position(|c| c.name == r.name);
         let idx = match pos {
             Some(i) => i as u32,
@@ -897,6 +897,12 @@ impl Core {
                    "not_applicable": not_applicable}),
         )
         .await?;
+        let Some(planned) = self
+            .share_results(eng, &job_id, &leg_name, planned, now)
+            .await?
+        else {
+            return Ok(());
+        };
         if planned.is_empty() {
             return self.eval_leg(eng, &job_id, &leg_name, now).await;
         }
@@ -1614,6 +1620,7 @@ impl Core {
             .iter()
             .filter(|t| t.is_open())
             .flat_map(|t| t.spec.commands.iter().map(|c| c.name.as_str()))
+            .chain(leg.awaits.keys().map(String::as_str))
             .collect();
         // Skips are settled here, because only the server knows which
         // machines are left to ask.
@@ -1706,7 +1713,7 @@ impl Core {
         }
         // Where each one is to run again; commands that run alone apart from
         // the others.
-        let mut reruns: BTreeMap<(MachineId, bool), (FlakyHostChoice, Vec<PlannedCommand>)> =
+        let mut reruns: BTreeMap<(MachineId, bool), (FlakyHostChoice, bool, Vec<PlannedCommand>)> =
             BTreeMap::new();
         let mut tried_by: BTreeMap<String, Vec<MachineId>> = BTreeMap::new();
         for n in v.rerun.iter().filter(|n| !in_flight.contains(n.as_str())) {
@@ -1739,10 +1746,11 @@ impl Core {
                     &self.cfg.admission,
                 );
                 tried_by.insert(n.clone(), tried);
+                let free = hosts.iter().any(|h| h.free && &h.id == choice.machine());
                 reruns
                     .entry((choice.machine().clone(), alone))
-                    .or_insert_with(|| (choice, Vec::new()))
-                    .1
+                    .or_insert_with(|| (choice, free, Vec::new()))
+                    .2
                     .push((*c).clone());
             }
         }
@@ -1793,7 +1801,7 @@ impl Core {
             self.make_shards(eng, job_id, leg_name, replan, avoid, None, false, now)
                 .await?;
         }
-        for ((machine, _), (choice, cmds)) in reruns {
+        for ((machine, _), (choice, free, cmds)) in reruns {
             let names: Vec<&String> = cmds.iter().map(|c| &c.name).collect();
             let mut tried: Vec<MachineId> = names
                 .iter()
@@ -1818,7 +1826,9 @@ impl Core {
                 FlakyHostChoice::OtherHost(_) => tried,
                 _ => vec![],
             };
-            let pin = Some(machine);
+            // Only to a machine that can start it now, and not to a slow one:
+            // else it goes where it is done first, and that can be the same.
+            let pin = free.then_some(machine);
             self.make_shards(eng, job_id, leg_name, cmds, avoid, pin, true, now)
                 .await?;
         }
@@ -2010,10 +2020,19 @@ impl Core {
                     .filter(|t| t.is_active() && t.machine.as_ref() == Some(&v.id))
             };
             let guests: u32 = active().map(|t| t.spec.requirements.guests).sum();
+            // Emulated: many times slower than elsewhere.
+            let slow = v.info.as_ref().is_some_and(|i| {
+                let of = |a| i.guest_caps.iter().any(|c| c.arch == arch && c.accel == a);
+                of(fleet_proto::Accel::Tcg)
+                    && !of(fleet_proto::Accel::Kvm)
+                    && !of(fleet_proto::Accel::Hvf)
+            });
             out.push(FlakyHost {
                 id: v.id.clone(),
                 class: mc.host_class(),
-                free: if alone {
+                free: if slow {
+                    false
+                } else if alone {
                     active().next().is_none()
                 } else {
                     guests < v.policy.max_guests

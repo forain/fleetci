@@ -464,6 +464,7 @@ impl Core {
                     card_key: None,
                     lane: None,
                     full: false,
+                    fresh: false,
                     keep: false,
                 };
                 self.create_job(spec, NIGHTLY_ACTOR, JobMeta::default())
@@ -556,6 +557,7 @@ impl Core {
                 card_key: None,
                 lane: None,
                 full: false,
+                fresh: false,
                 keep: false,
             };
             let job = self

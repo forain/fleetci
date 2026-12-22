@@ -1329,7 +1329,10 @@ async fn a_job_is_running_only_while_one_of_its_tasks_runs() {
 async fn a_lane_has_two_jobs_at_work_and_the_others_say_why_they_wait() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fleet_config(tmp.path());
-    cfg.lanes = fleet_server::config::LaneLimits::default();
+    cfg.lanes = fleet_server::config::LaneLimits {
+        share_results: false,
+        ..Default::default()
+    };
     let f = Fleet::start_with(tmp.path(), cfg, &["desktop"], T0).await;
     f.set_plan(&["t1"]);
     f.set_hook(|_, s, _| match s.kind {
@@ -1514,4 +1517,143 @@ async fn a_commit_that_builds_nowhere_fails() {
     assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Fail));
     assert_eq!(builds(&f, &job.id).len(), 1);
     assert!(events_of(&f.core, "alert.builder").await.is_empty());
+}
+
+// ----- same images, same tests
+
+async fn sharing(dir: &std::path::Path) -> Fleet {
+    let mut cfg = fleet_config(dir);
+    cfg.lanes.share_results = true;
+    Fleet::start_with(dir, cfg, &["desktop"], T0).await
+}
+
+/// The commands a job really ran.
+fn ran(f: &Fleet, job: &JobId) -> Vec<String> {
+    let shards = f.offers_of(job, TaskKind::TestShard);
+    let names = shards.iter().flat_map(|(_, s)| &s.commands);
+    let mut out: Vec<String> = names.map(|c| c.name.clone()).collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn a_test_that_passed_for_the_same_images_is_not_run_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = sharing(tmp.path()).await;
+    f.set_plan(&["t1", "t2"]);
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let bad = failing.clone();
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard && bad.load(Ordering::SeqCst) {
+            for c in r.commands.iter_mut().filter(|c| c.name == "t2") {
+                c.status = CommandStatus::Fail;
+            }
+        }
+        Do::Send
+    });
+    let first = f.lane_run(SHA_A, &["x86_64"]).await;
+    assert_eq!(f.finished(&first.id).await.verdict, Some(Verdict::Fail));
+    // t1 passed, t2 did not, t3 is new.
+    failing.store(false, Ordering::SeqCst);
+    f.set_plan(&["t1", "t2", "t3"]);
+    let second = f.lane_run(SHA_A, &["x86_64"]).await;
+    assert_eq!(f.finished(&second.id).await.verdict, Some(Verdict::Pass));
+    assert_eq!(ran(&f, &second.id), ["t2", "t3"]);
+    let res = f.result(&second.id).await;
+    assert_eq!((res.ledger.planned, res.ledger.ok), (3, 3));
+    let t1 = res.commands.iter().find(|c| c.command == "t1").unwrap();
+    // It leads to the log of the run that showed it.
+    assert!(t1.attempts[0].log.contains(first.id.as_str()));
+    // Asked for, everything runs; so does a retry, and another commit.
+    let body =
+        serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["x86_64"], "fresh": true});
+    let fresh = f.submit(body).await;
+    f.finished(&fresh.id).await;
+    assert_eq!(ran(&f, &fresh.id), ["t1", "t2", "t3"]);
+    let other = f.lane_run(SHA_B, &["x86_64"]).await;
+    f.finished(&other.id).await;
+    assert_eq!(ran(&f, &other.id).len(), 3);
+}
+
+#[tokio::test]
+async fn a_second_job_waits_for_a_test_that_runs_and_runs_it_if_that_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = sharing(tmp.path()).await;
+    f.set_plan(&["t1"]);
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::TestShard => Do::Hold,
+        _ => Do::Send,
+    });
+    let shard_of = |job: &JobId| {
+        let job = job.clone();
+        move |_: &str, s: &TaskSpec| s.kind == TaskKind::TestShard && s.job == job
+    };
+    for passes in [true, false] {
+        let sha = if passes { SHA_A } else { SHA_B };
+        let first = f.lane_run(sha, &["x86_64"]).await;
+        let (_, one) = f.offer_where("the shard", shard_of(&first.id)).await;
+        let second = f.lane_run(sha, &["x86_64"]).await;
+        let why = format!("waits for the result of t1 in {}", first.id);
+        eventually("it waits", || async {
+            let d = f.core.job_detail(&second.id).await.unwrap();
+            d.job.state == JobState::Queued && d.waits.as_ref() == Some(&why)
+        })
+        .await;
+        f.core.schedule().await.unwrap();
+        assert!(ran(&f, &second.id).is_empty());
+        if passes {
+            f.release("desktop", &one.id);
+        } else {
+            let body = r#"{"reason":"enough"}"#;
+            post(&f.core, &format!("/api/v1/jobs/{}/cancel", first.id), body).await;
+            f.core.schedule().await.unwrap();
+            let (_, own) = f.offer_where("its own", shard_of(&second.id)).await;
+            f.release("desktop", &own.id);
+        }
+        assert_eq!(f.finished(&second.id).await.verdict, Some(Verdict::Pass));
+        assert_eq!(ran(&f, &second.id).len(), usize::from(!passes));
+    }
+}
+
+#[tokio::test]
+async fn the_queue_takes_over_only_a_whole_leg_by_the_same_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = sharing(tmp.path()).await;
+    let batch = |sha: &str| {
+        let spec: JobSpec = serde_json::from_value(
+            serde_json::json!({"kind": "queue-batch", "ref": sha, "arches": ["x86_64"]}),
+        )
+        .unwrap();
+        f.core.create_job(spec, "queue", Default::default())
+    };
+    // Half a leg is not enough.
+    f.set_plan(&["t1"]);
+    let part = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.finished(&part.id).await;
+    f.set_plan(&["t1", "t2"]);
+    let first = batch(SHA_A).await.unwrap();
+    assert_eq!(f.finished(&first.id).await.verdict, Some(Verdict::Pass));
+    assert_eq!(ran(&f, &first.id), ["t1", "t2"]);
+    // The whole one is.
+    let second = batch(SHA_A).await.unwrap();
+    let done = f.finished(&second.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass));
+    assert!(done.note.unwrap().contains(first.id.as_str()));
+    assert!(ran(&f, &second.id).is_empty());
+    let res = f.result(&second.id).await;
+    assert_eq!((res.ledger.planned, res.ledger.ok), (2, 2));
+    assert_eq!(res.commands.len(), 2);
+    assert!(res.commands.iter().all(|c| c.verdict == "ok"));
+    // Not under other rules.
+    let mut cfg = f.core.config().clone();
+    cfg.tasks.exclusive_commands = vec!["t2".into()];
+    let mut f = f;
+    f.kill("desktop").await;
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop"], T0 + 60).await;
+    f.set_plan(&["t1", "t2"]);
+    let spec = second.spec.clone();
+    let third = f.core.create_job(spec, "queue", Default::default()).await;
+    let third = third.unwrap();
+    assert_eq!(f.finished(&third.id).await.verdict, Some(Verdict::Pass));
+    assert_eq!(ran(&f, &third.id).len(), 2);
 }

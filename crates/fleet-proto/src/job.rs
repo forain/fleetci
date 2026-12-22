@@ -79,6 +79,9 @@ pub struct JobSpec {
     /// A lane run of every suite, on purpose.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full: bool,
+    /// Run every test, also those that passed for the same images before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
     /// Keep workspaces after the job (design 10.5).
     #[serde(default)]
     pub keep: bool,

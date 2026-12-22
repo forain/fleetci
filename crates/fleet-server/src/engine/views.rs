@@ -5,7 +5,7 @@ use super::EngineError;
 use crate::hub::Core;
 use fleet_proto::{
     JobDetail, JobId, JobResult, JobState, LedgerAttempt, LedgerRow, LedgerSummary, LegView,
-    LogInfo, TaskKind, TaskState,
+    LogInfo, TaskId, TaskKind, TaskState,
 };
 use fleet_sched::ledger::{CommandVerdict, ShardReport};
 use std::collections::BTreeMap;
@@ -98,6 +98,15 @@ impl Core {
         let stored = self.db.commands_of_job(&rec.job.id).await?;
         let mut out = Vec::new();
         for leg in rec.legs.values() {
+            if let Some((job, old)) = &leg.same_as {
+                let from = self.job_rec(job).await?;
+                let all = Box::pin(self.ledger_rows(&from)).await?;
+                out.extend(all.into_iter().filter(|r| &r.leg == old).map(|mut r| {
+                    r.leg = leg.leg.clone();
+                    r
+                }));
+                continue;
+            }
             let mut shards: Vec<_> = rec
                 .tasks
                 .values()
@@ -121,6 +130,15 @@ impl Core {
             )
             .map(|v| v.commands)
             .unwrap_or_default();
+            // Results taken over have their log where they were made.
+            let log_of = |t: &TaskId| {
+                let from = rec.tasks.get(t).and_then(|t| t.meta.taken_from.clone());
+                from.unwrap_or_else(|| t.clone())
+            };
+            let log_url = |t: &TaskId| {
+                let job = t.as_str().split(".t").next().unwrap_or_default();
+                format!("/api/v1/jobs/{job}/logs/{t}")
+            };
             // Stored rows cover running shards too; finished ones are the same rows.
             let mut by_cmd: BTreeMap<&str, Vec<LedgerAttempt>> = BTreeMap::new();
             for row in &stored {
@@ -131,13 +149,13 @@ impl Core {
                     .entry(row.result.name.as_str())
                     .or_default()
                     .push(LedgerAttempt {
-                        task: row.task.clone(),
+                        task: log_of(&row.task),
                         host: (!row.result.ran_host.as_str().is_empty())
                             .then(|| row.result.ran_host.clone()),
                         status: row.result.status,
                         rc: row.result.rc,
                         seconds: row.result.seconds,
-                        log: format!("/api/v1/jobs/{}/logs/{}", rec.job.id, row.task),
+                        log: log_url(&log_of(&row.task)),
                         prior_failures: row.result.prior_failures,
                         detail: row.result.detail.clone(),
                         runs: row.result.runs,

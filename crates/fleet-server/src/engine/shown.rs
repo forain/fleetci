@@ -112,6 +112,9 @@ impl Core {
         {
             return Some(format!("waits for its images on {on} ({prep})"));
         }
+        if let Some((c, j)) = rec.legs.values().find_map(|l| l.awaits.iter().next()) {
+            return Some(format!("waits for the result of {c} in {j}"));
+        }
         let on_main: Vec<String> = rec
             .legs
             .values()

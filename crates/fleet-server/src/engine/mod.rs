@@ -18,6 +18,7 @@ pub(crate) mod eta;
 pub mod extra;
 pub mod flow;
 pub mod lanes;
+pub mod same;
 pub mod sched;
 pub mod shown;
 pub mod store;
@@ -529,6 +530,8 @@ impl Core {
                 )));
             }
         }
+        let mut meta = meta;
+        meta.rules = same::rules(&self.cfg);
         let now = self.clock.now();
         let id = self.db.next_job_id().await?;
         let mut rec = JobRec {

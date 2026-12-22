@@ -174,6 +174,9 @@ pub struct LaneLimits {
     /// Refuse a lane run that names no suite, unless it says `full`: the
     /// merge queue tests everything anyway.
     pub refuse_full_runs: bool,
+    /// Take over tests that passed for the same images in another job, for
+    /// lane runs one by one, for the merge queue only a whole leg.
+    pub share_results: bool,
 }
 
 impl Default for LaneLimits {
@@ -182,6 +185,7 @@ impl Default for LaneLimits {
             max_open_jobs: 2,
             max_running_shards: 8,
             refuse_full_runs: true,
+            share_results: true,
         }
     }
 }
@@ -508,6 +512,7 @@ impl ServerConfig {
                 max_open_jobs: 0,
                 max_running_shards: 0,
                 refuse_full_runs: false,
+                share_results: false,
             },
             disk: crate::disk::DiskConfig {
                 reserve_mb: 0,

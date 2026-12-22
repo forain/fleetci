@@ -32,6 +32,8 @@ pub struct JobMeta {
     pub base_leg: Option<String>,
     /// The lane of a lane run, for its limits ([`super::lanes`]).
     pub lane: Option<String>,
+    /// What its verdicts are judged by ([`super::same::rules`]).
+    pub rules: String,
     /// The merge queue has been told the verdict.
     pub queue_reported: bool,
 }
@@ -113,6 +115,12 @@ pub struct Leg {
     pub base: Option<super::base::BaseCheck>,
     #[serde(default)]
     pub on_base: Vec<fleet_proto::BaseFinding>,
+    /// Commands whose result is awaited from another job of the same key.
+    #[serde(default)]
+    pub awaits: BTreeMap<String, JobId>,
+    /// This leg was not run: that leg of an earlier job stands for it.
+    #[serde(default)]
+    pub same_as: Option<(JobId, String)>,
     /// Lanes that could merge in spite of all of `on_base`.
     #[serde(default)]
     pub mergeable: Vec<String>,
@@ -141,6 +149,8 @@ impl Leg {
             base: None,
             on_base: Vec::new(),
             mergeable: Vec::new(),
+            awaits: BTreeMap::new(),
+            same_as: None,
         }
     }
 }
@@ -166,6 +176,8 @@ pub struct TaskMeta {
     pub stopped: u32,
     /// Another task ran on its machine at the same time.
     pub beside: bool,
+    /// Not run: its results are those of this task of another job.
+    pub taken_from: Option<TaskId>,
     /// A flaky re-run (8.6).
     pub rerun: bool,
     pub cancel_reason: Option<String>,

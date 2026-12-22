@@ -773,6 +773,9 @@ async fn what_main_fails_of_too_does_not_stop_a_lane_it_passed_for_elsewhere() {
         serde_json::json!({"kind": "lane-run", "ref": x, "arches": ["aarch64"], "machine": "pi1"});
     let own = r.f.submit(body).await;
     assert_eq!(r.f.finished(&own.id).await.verdict, Some(Verdict::Pass));
+    // The third try has only the machines it fails on.
+    let r1 = post(&r.f.core, "/api/v1/machines/pi1/drain", "{}").await;
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.text);
     r.add("x", &x, "Merge lane x").await;
     r.settle().await;
     let e = r.entry("x").await;
@@ -923,6 +926,9 @@ async fn a_real_regression_that_looks_like_a_flake_still_gets_its_strikes() {
         serde_json::json!({"kind": "lane-run", "ref": x, "arches": ["aarch64"], "machine": "pi1"});
     let own = r.f.submit(body).await;
     r.f.finished(&own.id).await;
+    // The third try has only the machines it fails on.
+    let r1 = post(&r.f.core, "/api/v1/machines/pi1/drain", "{}").await;
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.text);
     r.add("x", &x, "Merge lane x").await;
     r.settle().await;
     let e = r.entry("x").await;

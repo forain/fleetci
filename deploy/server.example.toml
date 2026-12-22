@@ -151,6 +151,7 @@ whole_arch = true
 max_open_jobs      = 2     # further runs of the lane wait; 0: no limit
 max_running_shards = 8     # 0: no limit
 refuse_full_runs   = true  # a run without --suite needs --full
+share_results      = true  # tests that passed for the same images are not run again (fleet run --fresh does)
 
 # The merge queue (design 12).
 #   mode = "off"     nothing runs (default)

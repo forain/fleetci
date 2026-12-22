@@ -354,6 +354,23 @@ impl Db {
         rows.iter().map(job_from_row).collect()
     }
 
+    /// Jobs that ran tests of a build key since `since`, newest first.
+    pub async fn jobs_with_key(&self, key: &BuildKey, since: Ts) -> Result<Vec<JobId>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT job_id FROM tasks
+             WHERE kind = 'test-shard' AND created >= ?2 AND json_extract(spec, '$.key') = ?1
+             ORDER BY job_id DESC LIMIT 30",
+        )
+        .bind(key.as_str())
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| JobId::new(r.get::<String, _>(0)))
+            .collect())
+    }
+
     /// Finished queue-batch jobs whose verdict the merge queue has not been told.
     pub async fn unreported_queue_jobs(&self) -> Result<Vec<JobId>> {
         let rows = sqlx::query(
@@ -590,6 +607,7 @@ impl Db {
              FROM tasks t JOIN commands c ON c.task_id = t.id
              WHERE t.created >= ?1 AND t.kind = 'test-shard'
                AND c.status IN ('ok', 'fail', 'timeout') AND c.ran_host <> ''
+               AND json_extract(t.meta, '$.taken_from') IS NULL
              GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
         )
         .bind(since)

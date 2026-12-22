@@ -571,6 +571,7 @@ impl Core {
                             card_key: None,
                             lane: None,
                             full: false,
+                            fresh: false,
                             keep: false,
                         };
                         let queue = st.queue.as_ref().expect("loaded");

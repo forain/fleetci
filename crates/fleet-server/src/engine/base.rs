@@ -35,8 +35,8 @@ use std::pin::Pin;
 
 /// Before other batches: a stage of the queue waits for the answer.
 const BASE_PRIORITY: i32 = 10;
-/// A re-run waits this long for the machine chosen for it.
-const RERUN_PIN_S: i64 = 1800;
+/// A re-run waits this long for the machine chosen for it, which was free.
+const RERUN_PIN_S: i64 = 60;
 /// Jobs of a lane that are searched for a pass on another machine.
 const EVIDENCE_JOBS: u32 = 20;
 
@@ -59,7 +59,7 @@ pub struct BaseCheck {
 }
 
 /// The rows of a leg's shards that can be trusted (design 8.4).
-fn rows(rec: &JobRec, leg: &Leg) -> Vec<CommandResult> {
+pub(super) fn rows(rec: &JobRec, leg: &Leg) -> Vec<CommandResult> {
     let planned: BTreeSet<&str> = leg.planned.iter().map(|c| c.name.as_str()).collect();
     rec.tasks
         .values()

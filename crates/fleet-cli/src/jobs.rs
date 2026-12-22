@@ -30,6 +30,10 @@ pub enum WorkCmd {
         /// Run every suite. The merge queue does that for each lane anyway.
         #[arg(long, conflicts_with_all = ["suites", "checks", "board"])]
         full: bool,
+        /// Run every test again. Without it those that passed for the same
+        /// images are taken over from the job that ran them.
+        #[arg(long)]
+        fresh: bool,
         /// The lane this run is for. Default: the lane branch the commit is
         /// on. A lane has a limited number of runs at once.
         #[arg(long, value_name = "NAME")]
@@ -844,6 +848,7 @@ pub async fn run(
             sha,
             suites,
             full,
+            fresh,
             lane,
             arch,
             kcfg,
@@ -878,6 +883,9 @@ pub async fn run(
             let mut body = body;
             if *full {
                 body["full"] = json!(true);
+            }
+            if *fresh {
+                body["fresh"] = json!(true);
             }
             if let Some(l) = lane {
                 body["lane"] = json!(l);

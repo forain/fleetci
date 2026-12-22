@@ -39,6 +39,7 @@ impl Core {
         let now = self.clock.now();
         self.lease_upkeep(eng, now).await?;
         self.base_upkeep(eng, now).await?;
+        self.serve_waiting(eng, now).await?;
         if !eng.has_work() {
             eng.idle.clear();
             eng.waiting.clear();
