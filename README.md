@@ -66,7 +66,13 @@ cargo build --release
    (boards, kernel configs); a build waits up to `warm_wait_s` (240) for it. An
    alert tells when a host cannot make the copy, and `fleet job` shows for each
    build whether it was warm, or why not. One that fails in a copy is tried
-   once more from nothing.
+   once more from nothing. With `warm_check_hours` in `server.toml`, main is
+   also built both ways and the files are compared. What differs between any two
+   builds goes into `warm_check_ignore` (whole files) or, better,
+   `warm_check_mask`: a regular expression whose one group is the value to leave
+   out, so that every other byte of the file still counts. It must match exactly
+   once in a file. For a build time in a tag:
+   `warm_check_mask = ['BUILD-TAG:[0-9a-f]{10}-([0-9]{8}T[0-9]{4}Z)\x00']`.
 5. **Work volume on a loop file:** deleted images do not give all their room
    back to the host's disk. Set `trim_command` in `worker.toml` (off by
    default) and allow it with `deploy/fleet-trim.sudoers.example`, or with

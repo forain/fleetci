@@ -18,6 +18,7 @@
 //! [`LedgerObserver`](crate::ledger::LedgerObserver) that turns harness
 //! output into ledger rows and merges the report into the task result.
 
+mod mask;
 mod measure;
 pub use measure::PerfHostCfg;
 
@@ -289,6 +290,16 @@ pub struct RunnerConfig {
     /// end stands for anything.
     #[serde(default)]
     pub warm_check_ignore: Vec<String>,
+    /// Values inside files that differ between two builds of one commit,
+    /// such as the time in a kernel's build tag: regular expressions over the
+    /// file's bytes, whose one group is the value. The comparison leaves out
+    /// only that value, and only where the expression matches exactly once.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "mask::checked"
+    )]
+    pub warm_check_mask: Vec<String>,
     /// This host measures speed ([`fleet_proto::TaskKind::PerfRun`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perf: Option<PerfHostCfg>,
@@ -367,6 +378,7 @@ impl RunnerConfig {
             warm_places: d_places(),
             warm_wait_s: d_place_wait(),
             warm_check_ignore: Vec::new(),
+            warm_check_mask: Vec::new(),
             perf: None,
             cargo_commands: Vec::new(),
             lock3: true,
@@ -1893,13 +1905,15 @@ impl Runner {
                 None => p == i,
             })
         };
-        let mut differ: Vec<&String> = warm
-            .keys()
-            .chain(cold.keys())
-            .filter(|p| warm.get(*p) != cold.get(*p) && !ignored(p))
-            .collect();
-        differ.sort();
-        differ.dedup();
+        let paths: BTreeSet<&String> = warm.keys().chain(cold.keys()).collect();
+        let (unseen, seen): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| ignored(p));
+        let differs = |p: &&String| warm.get(*p) != cold.get(*p);
+        let differ: Vec<&String> = seen.into_iter().filter(differs).collect();
+        // Shows which entries of the list are not needed any more.
+        for p in unseen {
+            let how = if differs(&p) { "differs" } else { "is equal" };
+            say(format!("ignored: {p} {how}"));
+        }
         if warm_rc == 0 && differ.is_empty() {
             let n = cold.len();
             self.report.how = Some(format!("warm and cold agree on {n} files ({how})"));
@@ -1928,24 +1942,49 @@ impl Runner {
     }
 
     /// The files to compare of what a build made, with their contents'
-    /// checksums. An image file differs with every build; the packer's list
-    /// of the files in it (`<image>.files`) speaks for it.
+    /// checksums, without the values of `warm_check_mask`. An image file
+    /// differs with every build; the packer's list of the files in it
+    /// (`<image>.files`) speaks for it. It has checksums only: a file in the
+    /// image that is one of the build's own, byte for byte, is compared as
+    /// that one is.
     fn made_files(&self, tree: &Path, rels: &[String]) -> Result<BTreeMap<String, String>, Fail> {
+        let masks = self.tf.cfg.warm_check_mask.iter();
+        let masks: Vec<_> = masks
+            .map(|m| mask::compile(m))
+            .collect::<Result<_, _>>()
+            .map_err(other)?;
+        let name = |rel: &str| rel.rsplit('/').next().unwrap_or(rel).to_string();
+        let (lists, files): (Vec<_>, Vec<_>) =
+            rels.iter().partition(|r| name(r).ends_with(".files"));
         let mut out = BTreeMap::new();
-        for rel in rels {
-            let name = rel.rsplit('/').next().unwrap_or(rel);
-            if name.ends_with(".files") {
-                let text = std::fs::read(tree.join(rel)).map_err(|e| io_fail("file list", e))?;
-                for line in String::from_utf8_lossy(&text).lines() {
-                    // The path is the last field; what precedes it is mode,
-                    // owner, size and checksum.
-                    let (rest, path) = line.rsplit_once('\t').unwrap_or(("", line));
-                    out.insert(path.to_string(), rest.to_string());
-                }
-            } else if !name.contains(".img") && !name.starts_with("initrd-") {
-                let h =
-                    fleet_delta::hash_file(&tree.join(rel)).map_err(|e| io_fail("compare", e))?;
-                out.insert(rel.clone(), h.sha256);
+        // By the checksum of the whole file.
+        let mut masked = BTreeMap::new();
+        for rel in files {
+            if name(rel).contains(".img") || name(rel).starts_with("initrd-") {
+                continue;
+            }
+            let mut data = std::fs::read(tree.join(rel)).map_err(|e| io_fail("compare", e))?;
+            let whole = buildkey::sha256_hex(&data);
+            let sum = if mask::apply(&mut data, &masks) {
+                let m = format!("masked:{}", buildkey::sha256_hex(&data));
+                masked.insert(whole, m.clone());
+                m
+            } else {
+                whole
+            };
+            out.insert(rel.clone(), sum);
+        }
+        for rel in lists {
+            let text = std::fs::read(tree.join(rel)).map_err(|e| io_fail("file list", e))?;
+            for line in String::from_utf8_lossy(&text).lines() {
+                // The path is the last field; what precedes it is checksum,
+                // mode, owner and size.
+                let (rest, path) = line.rsplit_once('\t').unwrap_or(("", line));
+                let fields: Vec<&str> = rest
+                    .split('\t')
+                    .map(|f| masked.get(f).map_or(f, String::as_str))
+                    .collect();
+                out.insert(path.to_string(), fields.join("\t"));
             }
         }
         Ok(out)
@@ -3081,6 +3120,16 @@ mod tests {
             c.lock3_cfg().dir.is_none(),
             "the switch turns the check off"
         );
+        // A mask is checked here, and reaches the task runner as it is.
+        let with = |mask: &str| {
+            toml::from_str::<RunnerConfig>(&format!(
+                "mirror = \"/m\"\nartifact_cache = \"/c\"\nharness = \"h\"\nwarm_check_mask = ['{mask}']\n"
+            ))
+        };
+        let m = with(r"\x7fTAG\x01==\x02:[0-9a-f]{10}-([0-9]{8}T[0-9]{4}Z)\x00").unwrap();
+        let sent = serde_json::to_string(&m).unwrap();
+        assert_eq!(serde_json::from_str::<RunnerConfig>(&sent).unwrap(), m);
+        assert!(with("no group").is_err());
         // There is no build-type setting to get wrong (policy 4.1).
         assert!(toml::from_str::<RunnerConfig>(
             "mirror = \"/m\"\nartifact_cache = \"/c\"\nbuild_type = \"debug\"\n"

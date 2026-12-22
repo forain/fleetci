@@ -48,12 +48,20 @@ sha=$(git rev-parse HEAD)
 mkdir -p target/final-$arch
 printf 'KERNEL tag=%s\n' "$(echo $sha | cut -c1-10)" > target/final-$arch/kernel
 [ -e target/stale ] && echo stale >> target/final-$arch/kernel
+if [ -n "$FAKE_LISTED" ]; then
+  t=2222; [ -e target/tag ] && t=$(cat target/tag)
+  printf 'TIME=%s\0' "$t" >> target/final-$arch/kernel
+fi
 [ "$FAKE_BUILD_FAULT" = stalekernel ] && echo "KERNEL tag=old" > target/final-$arch/kernel
 echo "image $arch $(cat kernel/main.rs)" > disk-$arch.img
 # the built tree: userland outputs that are no image (tests that build a variant of the tree read them)
 mkdir -p userland/target/$arch-unknown-none/release
 [ "$FAKE_BUILD_FAULT" = noinit ] || echo "init $arch" > userland/target/$arch-unknown-none/release/init
 [ "$FAKE_BUILD_FAULT" = nolist ] || echo "sha256 mode uid gid size path" > disk-$arch.img.files
+if [ -n "$FAKE_LISTED" ]; then
+  k=target/final-$arch/kernel; [ -e target/oldimage ] && k=target/oldimage
+  printf '%s\t100644\t0\t0\t1\t/boot/kernel\n' "$(sha256sum < $k | cut -c1-64)" > disk-$arch.img.files
+fi
 if [ -n "$pi" ]; then
   [ "$LEANDROS_BOARD $LEANDROS_SKIP_PORTAL" = "rpi5 1" ] || { echo "board environment missing"; exit 7; }
   mkdir -p target/kconfig-$arch
@@ -1540,6 +1548,8 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
     let mut h = Host::new("desk", false, None, |c, base| {
         c.warm_builds = Some(base.join("farm/warm").to_str().unwrap().into());
         c.warm_wait_s = 1;
+        c.warm_check_mask = vec![r"TIME=([0-9]{4})\x00".into()];
+        c.warm_check_ignore = vec!["userland/*".into()];
     })
     .await;
     let base = h.base.join("farm/warm/x86_64/base-0/tree");
@@ -1622,7 +1632,7 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
         assert!(base.join("target/warm-marker").exists(), "the base stays");
         write(&base.join("target/stale"), "old\n", false);
         c.id = "j-1.t900".into();
-        let d = h.run(c).await;
+        let d = h.run(c.clone()).await;
         assert_eq!(d.result.rc, Some(98), "{}", d.log);
         let how = d.result.how.clone().unwrap();
         assert!(
@@ -1630,6 +1640,30 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
             "{how}"
         );
         assert!(!base.join("target/stale").exists());
+
+        // A kernel, and the image's list with its checksum. Only the time in
+        // it may differ: `warm_check_mask`.
+        c.env.insert("FAKE_LISTED".into(), "1".into());
+        let both = "differ in 2 files: /boot/kernel, target/final-x86_64/kernel";
+        let cases = [
+            ("tag", "1111", "warm and cold agree on "),
+            ("tag", "11111", both),
+            ("tag", "", both),
+            ("stale", "old", both),
+            // The image has another kernel than the build made.
+            ("oldimage", "old kernel", "differ in 1 files: /boot/kernel"),
+        ];
+        for (i, (file, text, want)) in cases.into_iter().enumerate() {
+            write(&base.join("target").join(file), text, false);
+            c.id = format!("j-1.t90{}", i + 1).into();
+            let d = h.run(c.clone()).await;
+            let how = d.result.how.clone().unwrap();
+            assert!(how.contains(want), "{file} {text}: {how}");
+            let rc = if i == 0 { 0 } else { 98 };
+            assert_eq!(d.result.rc, Some(rc), "{}", d.log);
+            let init = "ignored: userland/target/x86_64-unknown-none/release/init is equal";
+            assert!(d.log.contains(init), "{}", d.log);
+        }
         write(&base.join("target/warm-marker"), "objects\n", false);
     }
 
