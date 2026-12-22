@@ -1,9 +1,10 @@
 //! Git plumbing in one git dir (design 12).
 //!
 //! Every call is `git --git-dir <dir> <plumbing>`: object and ref commands
-//! only. Nothing here needs, reads or writes a worktree or an index, and
-//! there is no fetch, pull or push. The only command that changes a ref is
+//! only. [`Git`] needs, reads and writes no worktree and no index, and there
+//! is no fetch, pull or push. The only command that changes a ref is
 //! [`Git::update_ref`], and it always names the value it expects to replace.
+//! The one exception with a worktree is [`Checkout`], which moves no ref.
 //! All calls block; run them on the blocking pool.
 
 use anyhow::{bail, Context, Result};
@@ -200,6 +201,163 @@ impl Git {
     }
 }
 
+/// A worktree a person works in, which follows a branch the queue moves.
+#[derive(Clone, Debug)]
+pub struct Checkout {
+    path: PathBuf,
+}
+
+/// What [`Checkout::sync`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Synced {
+    /// Files and index are at the new commit, apart from local changes.
+    Done,
+    /// Another branch (or no branch) is checked out: nothing to do.
+    OtherBranch,
+    /// Something is in the way. Nothing was touched.
+    Refused(String),
+}
+
+impl Checkout {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn output(&self, args: &[&str]) -> Result<Output> {
+        Command::new("git")
+            .arg("-C")
+            .arg(&self.path)
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .args(args)
+            .output()
+            .with_context(|| format!("running git {}", args.first().copied().unwrap_or("")))
+    }
+
+    /// The command that does by hand what [`Checkout::sync`] does.
+    pub fn command(&self, old: &Sha, new: &Sha) -> String {
+        format!(
+            "git -C '{}' read-tree -m -u {old} {new}",
+            self.path.display()
+        )
+    }
+
+    /// Brings index and files from `old` to `new`, after `branch` was moved
+    /// from the one to the other: what `git merge --ff-only` does besides
+    /// moving the branch. Git itself refuses, before it touches anything,
+    /// when a file that has to change has a local change or an untracked
+    /// file is in the way; local changes of other files are kept. Doing it
+    /// twice is harmless.
+    pub fn sync(&self, branch: &str, old: &Sha, new: &Sha) -> Result<Synced> {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        let top = self.output(&["rev-parse", "--is-inside-work-tree"])?;
+        if text(&top.stdout) != "true" {
+            return Ok(Synced::Refused(format!(
+                "{} is no worktree: {}",
+                self.path.display(),
+                text(&top.stderr)
+            )));
+        }
+        let head = self.output(&["symbolic-ref", "--quiet", "HEAD"])?;
+        if text(&head.stdout) != branch {
+            return Ok(Synced::OtherBranch);
+        }
+        let tip = self.output(&["rev-parse", "--verify", "--quiet", branch])?;
+        if text(&tip.stdout) != new.as_str() {
+            return Ok(Synced::Refused(format!(
+                "{branch} is not at {} there: the worktree belongs to another repository, or somebody moved the branch",
+                new.short()
+            )));
+        }
+        // Stat data only; it says with its exit status that files differ.
+        self.output(&["update-index", "-q", "--refresh"])?;
+        if let Some(path) = self.in_the_way(old, new)? {
+            return Ok(Synced::Refused(format!(
+                "the untracked file {path} would be overwritten"
+            )));
+        }
+        let out = self.output(&["read-tree", "-m", "-u", old.as_str(), new.as_str()])?;
+        if out.status.success() {
+            Ok(Synced::Done)
+        } else {
+            let why: Vec<&str> = std::str::from_utf8(&out.stderr)
+                .unwrap_or("git read-tree failed")
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(8)
+                .collect();
+            Ok(Synced::Refused(why.join("; ")))
+        }
+    }
+
+    /// An untracked file where `new` adds one. Git refuses those too, but
+    /// not when an ignore rule matches the file, and then it is lost.
+    fn in_the_way(&self, old: &Sha, new: &Sha) -> Result<Option<String>> {
+        let list = |args: &[&str]| -> Result<Vec<Vec<u8>>> {
+            let out = self.output(args)?;
+            if !out.status.success() {
+                bail!(
+                    "git {} failed: {}",
+                    args[0],
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let parts = out.stdout.split(|b| *b == 0);
+            Ok(parts
+                .filter(|p| !p.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect())
+        };
+        let added = list(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            old.as_str(),
+            new.as_str(),
+        ])?;
+        if added.is_empty() {
+            return Ok(None);
+        }
+        let tracked: std::collections::HashSet<Vec<u8>> =
+            list(&["ls-files", "-z", "--full-name", ":/"])?
+                .into_iter()
+                .collect();
+        let top = self.output(&["rev-parse", "--show-toplevel"])?;
+        let top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim_end_matches('\n'));
+        for path in added {
+            use std::os::unix::ffi::OsStrExt;
+            let rel = Path::new(std::ffi::OsStr::from_bytes(&path));
+            // The path itself, or a file where it needs a directory.
+            for p in rel.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+                let Ok(meta) = std::fs::symlink_metadata(top.join(p)) else {
+                    continue;
+                };
+                let blocks = !meta.is_dir() || p == rel;
+                if blocks && !tracked.contains(p.as_os_str().as_bytes()) {
+                    // A directory that only holds tracked files makes room.
+                    let holds_tracked = meta.is_dir()
+                        && tracked
+                            .iter()
+                            .any(|t| Path::new(std::ffi::OsStr::from_bytes(t)).starts_with(p));
+                    if !holds_tracked {
+                        return Ok(Some(p.display().to_string()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub mod testrepo {
     //! Test support: a throwaway bare repository built with plumbing only,
     //! inside a directory the caller owns (a temp dir).
@@ -343,5 +501,114 @@ pub mod testrepo {
         assert_eq!(r.git.rev_parse("refs/heads/main").unwrap(), Some(m));
         // No worktree and no index file appeared in the git dir's parent.
         assert!(!r.git.dir().join("index").exists());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_checkout_follows_its_branch_and_loses_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = "refs/heads/main";
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_else(|_| "(none)".into());
+        // Returns (result, status) after main moved from `old` to `new`,
+        // with `prepare` run in the worktree before.
+        let mut n = 0;
+        let mut case = |prepare: &dyn Fn(&Path)| {
+            n += 1;
+            let dir = tmp.path().join(format!("case{n}"));
+            std::fs::create_dir(&dir).unwrap();
+            let r = Repo::new(&dir);
+            let old = r.commit(
+                None,
+                &[("a", b"a\n"), ("b", b"b\n"), (".gitignore", b"*.log\n")],
+                "old",
+            );
+            r.set_ref(main, &old);
+            let work = dir.join("work");
+            let p = work.to_str().unwrap();
+            r.git
+                .run(&["worktree", "add", "--quiet", p, "main"])
+                .unwrap();
+            prepare(&work);
+            let new = r.commit(
+                Some(&old),
+                &[("a", b"A\n"), ("d/new", b"new\n"), ("x.log", b"log\n")],
+                "new",
+            );
+            r.git.update_ref(main, &new, &old, "t").unwrap().unwrap();
+            let c = Checkout::new(&work);
+            let res = c.sync(main, &old, &new).unwrap();
+            if res == Synced::Done {
+                assert_eq!(c.sync(main, &old, &new).unwrap(), res, "twice is harmless");
+            }
+            (res, work)
+        };
+        let refused = |r: &Synced, what: &str| match r {
+            Synced::Refused(why) => assert!(why.contains(what), "{why}"),
+            other => panic!("{other:?}"),
+        };
+
+        let (res, w) = case(&|_| {});
+        assert_eq!(res, Synced::Done);
+        assert_eq!(
+            (read(&w.join("a")), read(&w.join("d/new"))),
+            ("A\n".into(), "new\n".into())
+        );
+
+        // A change of another file stays, staged or not.
+        let (res, w) = case(&|w| std::fs::write(w.join("b"), "mine\n").unwrap());
+        assert_eq!(res, Synced::Done);
+        assert_eq!(
+            (read(&w.join("a")), read(&w.join("b"))),
+            ("A\n".into(), "mine\n".into())
+        );
+
+        // A change of a file that has to change: nothing moves.
+        let (res, w) = case(&|w| std::fs::write(w.join("a"), "mine\n").unwrap());
+        refused(&res, "a");
+        assert_eq!(
+            (read(&w.join("a")), read(&w.join("d/new"))),
+            ("mine\n".into(), "(none)".into())
+        );
+
+        // Untracked files in the way, an ignored one and one where a
+        // directory has to be.
+        for (file, name) in [("x.log", "x.log"), ("d", "d")] {
+            let (res, w) = case(&|w| std::fs::write(w.join(file), "mine\n").unwrap());
+            refused(&res, name);
+            assert_eq!(
+                (read(&w.join(file)), read(&w.join("a"))),
+                ("mine\n".into(), "a\n".into())
+            );
+        }
+        // Untracked, but not in the way.
+        let (res, w) = case(&|w| std::fs::write(w.join("other"), "mine\n").unwrap());
+        assert_eq!(
+            (res, read(&w.join("other"))),
+            (Synced::Done, "mine\n".into())
+        );
+
+        // Another branch, or none: left alone.
+        for args in [
+            &["checkout", "-q", "-b", "mine"][..],
+            &["checkout", "-q", "--detach"],
+        ] {
+            let (res, w) = case(&|w| {
+                let ok = Command::new("git")
+                    .arg("-C")
+                    .arg(w)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(ok.success());
+            });
+            assert_eq!(
+                (res, read(&w.join("a"))),
+                (Synced::OtherBranch, "a\n".into())
+            );
+        }
+        // No worktree there at all.
+        let c = Checkout::new(tmp.path().join("nowhere"));
+        let sha = Sha::new("a".repeat(40));
+        refused(&c.sync(main, &sha, &sha).unwrap(), "no worktree");
     }
 }

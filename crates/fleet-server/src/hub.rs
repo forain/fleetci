@@ -116,6 +116,8 @@ pub struct Core {
     pub(crate) engine: Mutex<Engine>,
     /// The merge queue runner.
     pub(crate) mq: Mutex<MqState>,
+    /// When the queue last tried to bring its checkout along.
+    pub(crate) checkout_tried: std::sync::Mutex<Ts>,
     /// Serialises appends to the log store.
     pub(crate) log_lock: Mutex<()>,
     /// Delta transfers of the artifact store.
@@ -161,6 +163,7 @@ impl Core {
             }),
             engine: Mutex::new(Engine::default()),
             mq: Mutex::new(MqState::default()),
+            checkout_tried: std::sync::Mutex::new(0),
             log_lock: Mutex::new(()),
             delta: Default::default(),
             events_tx,

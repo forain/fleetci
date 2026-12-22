@@ -283,6 +283,12 @@ pub struct QueueSettings {
     /// plumbing runs in with `git --git-dir`. No worktree is ever touched
     /// and nothing is ever pushed.
     pub git_dir: Option<PathBuf>,
+    /// A worktree of the same repository that a person works in. When it has
+    /// `main_ref` checked out, a fast-forward brings its files and index
+    /// along, like `git merge --ff-only` in it would. Local changes and
+    /// untracked files are never overwritten: if one is in the way, main
+    /// stays moved, the files stay as they are and an alert says what to do.
+    pub checkout: Option<PathBuf>,
     pub main_ref: String,
     /// A lane `x` is the branch `<lane_ref_prefix>x`.
     pub lane_ref_prefix: String,
@@ -308,6 +314,7 @@ impl Default for QueueSettings {
         Self {
             mode: QueueMode::Off,
             git_dir: None,
+            checkout: None,
             main_ref: "refs/heads/main".to_string(),
             lane_ref_prefix: "refs/heads/lane/".to_string(),
             committer_name: "FleetCI merge queue".to_string(),
@@ -566,6 +573,14 @@ impl ServerConfig {
                 "queue.mode = {:?} needs queue.git_dir",
                 self.queue.mode.as_str()
             );
+        }
+        if self
+            .queue
+            .checkout
+            .as_ref()
+            .is_some_and(|c| !c.is_absolute())
+        {
+            bail!("queue.checkout must be an absolute path");
         }
         if !self.queue.main_ref.starts_with("refs/")
             || !self.queue.lane_ref_prefix.starts_with("refs/")

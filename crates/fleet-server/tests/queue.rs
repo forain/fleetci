@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use common::fleet::*;
 use common::*;
 use fleet_proto::*;
-use fleet_server::config::QueueMode;
+use fleet_server::config::{QueueMode, ServerConfig};
 use fleet_server::git::testrepo::{ident, Repo};
 use fleet_server::git::Ident;
 use std::path::Path;
@@ -21,6 +21,10 @@ struct Rig {
 }
 
 async fn rig(dir: &Path, mode: QueueMode) -> Rig {
+    rig_with(dir, mode, |_| {}).await
+}
+
+async fn rig_with(dir: &Path, mode: QueueMode, tweak: impl FnOnce(&mut ServerConfig)) -> Rig {
     let repo = Repo::new(dir);
     let base = repo.commit(None, &[("README", b"base\n")], "base");
     repo.set_ref(MAIN, &base);
@@ -31,6 +35,7 @@ async fn rig(dir: &Path, mode: QueueMode) -> Rig {
     cfg.queue.committer_name = "Queue Bot".into();
     cfg.queue.committer_email = "queue@example.invalid".into();
     cfg.queue.push_base_ref = Some("refs/remotes/origin/main".into());
+    tweak(&mut cfg);
     let f = Fleet::start_with(dir, cfg, &["desktop", "mac", "pi1"], T0).await;
     Rig { f, repo, base }
 }
@@ -546,4 +551,113 @@ async fn compare_against_main_runs_the_bad_commands_at_local_main() {
     let res = r.f.result(&cmp.id).await;
     assert_eq!(res.ledger.planned, 1);
     assert_eq!(res.commands[0].command, "t1");
+}
+
+/// A worktree of the rig's repository, with `branch` checked out.
+fn worktree(r: &Rig, path: &Path, branch: &str) {
+    let p = path.to_str().unwrap();
+    r.repo
+        .git
+        .run(&["worktree", "add", "--quiet", p, branch])
+        .unwrap();
+}
+
+fn status_of(path: &Path) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn read(path: &Path, file: &str) -> String {
+    std::fs::read_to_string(path.join(file)).unwrap_or_else(|_| "(none)".into())
+}
+
+#[tokio::test]
+async fn a_fast_forward_brings_the_checkout_along() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let w = work.clone();
+    let r = rig_with(tmp.path(), QueueMode::Live, |c| c.queue.checkout = Some(w)).await;
+    worktree(&r, &work, "main");
+    // Clean: the files follow, and nothing looks changed.
+    let x = r.lane("x", &[("dir/x.txt", b"x\n"), ("README", b"new\n")], "x");
+    r.add("x", &x, "Merge lane x: x").await;
+    r.settle().await;
+    assert_ne!(r.main(), r.base);
+    assert_eq!(read(&work, "dir/x.txt"), "x\n");
+    assert_eq!(read(&work, "README"), "new\n");
+    assert_eq!(status_of(&work), "");
+    assert_eq!(events_of(&r.f.core, "queue.checkout-synced").await.len(), 1);
+
+    // A local change of a file the merge changes: main moves all the same,
+    // the file stays, and one alert names it and the command.
+    std::fs::write(work.join("README"), "mine\n").unwrap();
+    let before = r.main();
+    let lane = |name: &str, files: &[(&str, &[u8])]| {
+        let sha = r.repo.commit(Some(&r.main()), files, name);
+        r.repo.set_ref(&format!("refs/heads/lane/{name}"), &sha);
+        sha
+    };
+    let y = lane("y", &[("README", b"theirs\n"), ("y.txt", b"y\n")]);
+    r.add("y", &y, "Merge lane y: y").await;
+    r.settle().await;
+    assert_ne!(r.main(), before);
+    assert_eq!(read(&work, "README"), "mine\n");
+    assert_eq!(read(&work, "y.txt"), "(none)", "all or nothing");
+    for _ in 0..3 {
+        r.f.advance(61).await;
+        r.f.core.mq_pump().await.unwrap();
+    }
+    let alerts = events_of(&r.f.core, "alert.queue-checkout").await;
+    assert_eq!(alerts.len(), 1, "told once");
+    let text = alerts[0].detail["message"].as_str().unwrap();
+    assert!(text.contains("README"), "{text}");
+    let fix = format!("read-tree -m -u {before} {}", r.main());
+    assert!(text.contains(&fix), "{text}");
+
+    // The next merge pays the debt of both once nothing is in the way.
+    let z = lane("z", &[("z.txt", b"z\n")]);
+    r.add("z", &z, "Merge lane z: z").await;
+    std::fs::write(work.join("README"), "new\n").unwrap();
+    r.settle().await;
+    assert_eq!(read(&work, "README"), "theirs\n");
+    assert_eq!(
+        (read(&work, "y.txt"), read(&work, "z.txt")),
+        ("y\n".into(), "z\n".into())
+    );
+    assert_eq!(status_of(&work), "");
+}
+
+/// The server stopped after it moved main and before the files followed.
+#[tokio::test]
+async fn a_checkout_left_behind_by_a_crash_follows_at_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let w = work.clone();
+    let mut r = rig_with(tmp.path(), QueueMode::Live, |c| c.queue.checkout = Some(w)).await;
+    worktree(&r, &work, "main");
+    let new = r.repo.commit(Some(&r.base), &[("x.txt", b"x\n")], "x");
+    let owed = serde_json::json!({"from": r.base, "to": new}).to_string();
+    r.f.core.db().kv_set("queue_checkout", &owed).await.unwrap();
+    // Before the ref moved there is nothing to follow, and it stays owed.
+    r.f.core.mq_pump().await.unwrap();
+    assert_eq!(status_of(&work), "");
+    r.repo.set_ref(MAIN, &new);
+    assert_eq!(
+        status_of(&work),
+        "D  x.txt\n",
+        "as if it reverted the merge"
+    );
+    let cfg = r.f.core.config().clone();
+    for m in ["desktop", "mac", "pi1"] {
+        r.f.kill(m).await;
+    }
+    let f = Fleet::start_with(tmp.path(), cfg, &[], T0).await;
+    assert_eq!(read(&work, "x.txt"), "x\n");
+    assert_eq!(status_of(&work), "");
+    assert_eq!(f.core.db().kv_get("queue_checkout").await.unwrap(), None);
 }

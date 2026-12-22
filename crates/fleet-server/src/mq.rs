@@ -338,6 +338,19 @@ pub fn push_check(
     })
 }
 
+const CHECKOUT_KEY: &str = "queue_checkout";
+
+/// A fast-forward `queue.checkout` has not followed yet.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct CheckoutDebt {
+    /// The commit its files and index are at.
+    from: Sha,
+    to: Sha,
+    /// The reason the alert was written for.
+    #[serde(default)]
+    told: Option<String>,
+}
+
 impl Core {
     fn git(&self) -> std::result::Result<Git, EngineError> {
         self.cfg
@@ -383,6 +396,11 @@ impl Core {
             }
         }
         st.queue = Some(queue);
+        // The last fast-forward may have been cut off before the checkout
+        // followed. No reason not to start.
+        if let Err(e) = self.sync_checkout(true).await {
+            tracing::error!("the queue's checkout: {e:#}");
+        }
         Ok(())
     }
 
@@ -553,6 +571,9 @@ impl Core {
                     let git = self.git().map_err(|e| anyhow!("{e}"))?;
                     let name = self.cfg.queue.main_ref.clone();
                     let (from, to) = (main_from.clone(), main_to.clone());
+                    // Written before the ref moves: a crash in between
+                    // leaves the note that the checkout has to follow.
+                    self.owe_checkout(&main_from, &main_to).await?;
                     let why = format!("fleet queue: merged {}", lanes.join(" "));
                     let moved = self
                         .blocking(move || {
@@ -574,9 +595,11 @@ impl Core {
                                        "to": main_to, "lanes": lanes}),
                             )
                             .await?;
+                            self.sync_checkout(true).await?;
                             self.note_main_keys(&main_to).await?;
                         }
                         Err(reason) => {
+                            self.unowe_checkout(&main_from, &main_to).await?;
                             self.emit_full(
                                 "queue.fast-forward-refused",
                                 None,
@@ -657,6 +680,141 @@ impl Core {
         Ok(())
     }
 
+    async fn checkout_debt(&self) -> Result<Option<CheckoutDebt>> {
+        Ok(match self.db.kv_get(CHECKOUT_KEY).await? {
+            Some(s) => serde_json::from_str(&s).ok(),
+            None => None,
+        })
+    }
+
+    async fn owe_checkout(&self, from: &Sha, to: &Sha) -> Result<()> {
+        if self.cfg.queue.checkout.is_none() || from == to {
+            return Ok(());
+        }
+        // Somebody may have dealt with the last one by hand since.
+        self.sync_checkout(true).await?;
+        // What an earlier fast-forward still owes is paid with this one.
+        let old = self.checkout_debt().await?;
+        let debt = match old {
+            Some(d) if &d.to == to => d,
+            Some(d) if &d.to == from => CheckoutDebt {
+                from: d.from,
+                to: to.clone(),
+                told: None,
+            },
+            _ => CheckoutDebt {
+                from: from.clone(),
+                to: to.clone(),
+                told: None,
+            },
+        };
+        self.db
+            .kv_set(CHECKOUT_KEY, &serde_json::to_string(&debt)?)
+            .await
+    }
+
+    /// The ref did not move after all.
+    async fn unowe_checkout(&self, from: &Sha, to: &Sha) -> Result<()> {
+        match self.checkout_debt().await? {
+            Some(d) if &d.to == to && &d.from == from => self.db.kv_del(CHECKOUT_KEY).await,
+            Some(d) if &d.to == to => {
+                let d = CheckoutDebt {
+                    to: from.clone(),
+                    ..d
+                };
+                self.db
+                    .kv_set(CHECKOUT_KEY, &serde_json::to_string(&d)?)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Brings `queue.checkout` to where the last fast-forward moved main.
+    ///
+    /// Main is moved first and stays moved even if this is refused: the
+    /// merge was tested and is right, and somebody's unfinished edit is no
+    /// reason to stop the queue. The debt is stored, and tried again with
+    /// the next fast-forward, at the start of the server and once a minute;
+    /// the alert is written once per reason.
+    pub(crate) async fn sync_checkout(&self, now: bool) -> Result<()> {
+        let Some(path) = self.cfg.queue.checkout.clone() else {
+            return Ok(());
+        };
+        let Some(debt) = self.checkout_debt().await? else {
+            return Ok(());
+        };
+        let t = self.clock.now();
+        {
+            let mut last = self.checkout_tried.lock().expect("not poisoned");
+            if !now && t - *last < 60 {
+                return Ok(());
+            }
+            *last = t;
+        }
+        let git = self.git().map_err(|e| anyhow!("{e}"))?;
+        let branch = self.cfg.queue.main_ref.clone();
+        let d = debt.clone();
+        let done = self
+            .blocking(move || {
+                let main = git.rev_parse(&branch)?;
+                if main.as_ref() == Some(&d.from) {
+                    return Ok(None); // not moved yet: the action is still pending
+                }
+                let c = crate::git::Checkout::new(path);
+                let command = c.command(&d.from, &d.to);
+                let res = match c.sync(&branch, &d.from, &d.to) {
+                    Ok(r) => r,
+                    Err(e) => crate::git::Synced::Refused(format!("{e:#}")),
+                };
+                Ok(Some((res, command)))
+            })
+            .await?;
+        let Some((res, command)) = done else {
+            return Ok(());
+        };
+        use crate::git::Synced;
+        match res {
+            Synced::Done | Synced::OtherBranch => {
+                self.db.kv_del(CHECKOUT_KEY).await?;
+                let what = if res == Synced::Done {
+                    "queue.checkout-synced"
+                } else {
+                    "queue.checkout-other-branch"
+                };
+                let detail = json!({"from": debt.from, "to": debt.to});
+                self.emit_full(what, None, None, None, "queue", detail)
+                    .await?;
+            }
+            Synced::Refused(why) if debt.told.as_ref() != Some(&why) => {
+                let message = format!(
+                    "main was moved to {}, but the files of the checkout could not follow: {why}. \
+                     Nothing there was changed; it looks as if it reverted the merge, so do not commit there. \
+                     Move what is in the way aside, then run: {command}",
+                    debt.to.short()
+                );
+                self.emit_full(
+                    "alert.queue-checkout",
+                    None,
+                    None,
+                    None,
+                    "queue",
+                    json!({"message": message, "reason": why, "fix": command}),
+                )
+                .await?;
+                let debt = CheckoutDebt {
+                    told: Some(why),
+                    ..debt
+                };
+                self.db
+                    .kv_set(CHECKOUT_KEY, &serde_json::to_string(&debt)?)
+                    .await?;
+            }
+            Synced::Refused(_) => {}
+        }
+        Ok(())
+    }
+
     async fn mark_reported(&self, job: &JobId) -> Result<()> {
         if let Some(mut rec) = self.db.load_job(job).await? {
             if !rec.meta.queue_reported {
@@ -710,6 +868,7 @@ impl Core {
         let git = self.git().map_err(|e| anyhow!("{e}"))?;
         let mut st = self.mq.lock().await;
         self.mq_drain(&mut st).await?;
+        self.sync_checkout(false).await?;
 
         for id in self.db.unreported_queue_jobs().await? {
             let Some(rec) = self.db.load_job(&id).await? else {

@@ -135,10 +135,17 @@ whole_arch = true
 #                    recorded as the event queue.shadow-verdict; no ref moves
 #   mode = "live"    a passing batch fast-forwards local main
 # All git work is `git --git-dir <git_dir>` plumbing: no worktree is touched
-# and nothing is ever pushed.
+# (except `checkout`, below) and nothing is ever pushed.
 [queue]
 mode            = "off"
 git_dir         = "/path/to/leandros.git"
+# A worktree of git_dir's repository that a person works in. While it has
+# main_ref checked out, a fast-forward brings its files along, as `git merge
+# --ff-only` there would; without this they stay behind and look like changes
+# that revert the merge. Local changes and untracked files are never
+# overwritten: if one is in the way, main stays moved, no file is touched, and
+# the event alert.queue-checkout names it and the command that fixes it.
+# checkout      = "/path/to/leandros"
 main_ref        = "refs/heads/main"
 lane_ref_prefix = "refs/heads/lane/"
 committer_name  = "FleetCI merge queue"
