@@ -530,7 +530,13 @@ async fn exclusive_shards_of_all_jobs_share_one_drain_and_the_next_one_waits() {
         assert_eq!(f.finished(&j.id).await.verdict, Some(Verdict::Pass));
     }
     f.core.schedule().await.unwrap();
-    assert_eq!(held().await, before + 1, "one hold for all three");
+    // A job that was planned late found the desktop empty: no new drain.
+    let drains = || async {
+        let ev = events_of(&f.core, "lease.released").await;
+        ev.iter().filter(|e| e.detail["drained"] == true).count()
+    };
+    assert_eq!(drains().await, 1, "one drain for all three");
+    let before = held().await;
     assert!(f.core.db().leases().await.unwrap().is_empty());
 
     // Soon after, the busy desktop is not emptied again ...
@@ -551,7 +557,7 @@ async fn exclusive_shards_of_all_jobs_share_one_drain_and_the_next_one_waits() {
         d.remaining_s.is_some_and(|s| s > 1700)
     })
     .await;
-    assert_eq!(held().await, before + 1);
+    assert_eq!(held().await, before);
     // ... but once it is empty by itself it takes the shard at once.
     f.release("desktop", &running.id);
     let (_, lat) = f
@@ -560,5 +566,57 @@ async fn exclusive_shards_of_all_jobs_share_one_drain_and_the_next_one_waits() {
         })
         .await;
     f.release("desktop", &lat.id);
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+}
+
+/// `memtest` and the like list one command several times.
+#[tokio::test]
+async fn a_repeated_command_passes_with_all_its_runs_and_shows_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    let set = |runs: u32, last_ok: bool| {
+        f.set_hook(move |_, _, r| {
+            for p in r.planned.iter_mut().filter(|p| p.name == X) {
+                p.repeat = 5;
+            }
+            for c in r.commands.iter_mut().filter(|c| c.name == X) {
+                c.runs = runs;
+                if !last_ok {
+                    c.status = CommandStatus::Fail;
+                    c.detail = Some("in 1 of 5 runs".into());
+                }
+            }
+            Do::Send
+        });
+    };
+    set(5, true);
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    let res = f.result(&job.id).await;
+    assert_eq!(res.ledger.text(), "2 planned: 2 passed");
+    assert_eq!(row(&res, X).story(), "all 5 runs passed");
+    // Four of five is not a pass.
+    set(4, true);
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::InfraError));
+    set(5, false);
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Fail));
+    let res = f.result(&job.id).await;
+    assert_eq!(
+        row(&res, X).story(),
+        "failed 3 of 3 tries, the last in 1 of 5 runs"
+    );
+    // A test worker that does not count yet sends one row per run.
+    f.set_hook(|_, _, r| {
+        for p in r.planned.iter_mut().filter(|p| p.name == X) {
+            p.repeat = 3;
+        }
+        let more: Vec<_> = r.commands.iter().filter(|c| c.name == X).cloned().collect();
+        r.commands
+            .extend(more.iter().cloned().cycle().take(more.len() * 2));
+        Do::Send
+    });
+    let job = f.lane_run(SHA_B, &["x86_64"]).await;
     assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
 }

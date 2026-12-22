@@ -29,6 +29,7 @@ use fleet_proto::{
     RAN_BY_ITS_LOG,
 };
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -370,6 +371,43 @@ pub struct LedgerObserver {
     pub report: PathBuf,
     parser: LedgerParser,
     sent: Vec<CommandResult>,
+    /// Commands the suite lists more than once, with how often.
+    repeats: BTreeMap<String, u32>,
+    /// Their runs so far, until all of them are in.
+    partial: BTreeMap<String, Vec<CommandResult>>,
+}
+
+/// One row for several runs of a command, `want` of which are owed. The
+/// worst run gives the status; what is missing is `not-run`.
+fn merge_runs(rows: Vec<CommandResult>, want: u32) -> Option<CommandResult> {
+    let got = rows.len() as u32;
+    let rank = |s: CommandStatus| match s {
+        CommandStatus::Ok => 0,
+        CommandStatus::Skip => 1,
+        CommandStatus::NotRun => 2,
+        CommandStatus::Timeout => 3,
+        CommandStatus::Fail => 4,
+    };
+    let bad = rows.iter().filter(|r| rank(r.status) >= 3).count();
+    let seconds = rows.iter().map(|r| r.seconds).sum();
+    let prior_failures = rows.iter().map(|r| r.prior_failures).sum();
+    let mut out = rows.into_iter().reduce(|a, b| {
+        if rank(b.status) > rank(a.status) {
+            b
+        } else {
+            a
+        }
+    })?;
+    if bad > 0 {
+        out.detail = Some(format!("in {bad} of {got} runs"));
+    } else if got < want {
+        out.status = CommandStatus::NotRun;
+        out.detail = Some(format!("only {got} of {want} runs were reported"));
+    }
+    out.runs = got;
+    out.seconds = seconds;
+    out.prior_failures = prior_failures;
+    Some(out)
 }
 
 impl LedgerObserver {
@@ -379,6 +417,7 @@ impl LedgerObserver {
         attempt: u32,
         ledger: bool,
         report: PathBuf,
+        repeats: BTreeMap<String, u32>,
     ) -> Self {
         Self {
             task,
@@ -388,6 +427,8 @@ impl LedgerObserver {
             report,
             parser: LedgerParser::default(),
             sent: Vec::new(),
+            repeats,
+            partial: BTreeMap::new(),
         }
     }
 }
@@ -410,6 +451,18 @@ impl LineObserver for LedgerObserver {
                     attempt: self.attempt,
                     prior_failures: row.prior_failures,
                     detail: row.detail,
+                    runs: 1,
+                };
+                let want = self.repeats.get(&r.name).copied().unwrap_or(1);
+                let r = if want > 1 {
+                    let runs = self.partial.entry(r.name.clone()).or_default();
+                    runs.push(r);
+                    if (runs.len() as u32) < want {
+                        return Vec::new();
+                    }
+                    merge_runs(std::mem::take(runs), want).expect("a run was just added")
+                } else {
+                    r
                 };
                 self.sent.push(r.clone());
                 vec![r]
@@ -420,6 +473,12 @@ impl LineObserver for LedgerObserver {
 
     fn finish(&mut self, result: &mut TaskResult) {
         let report = RunnerReport::load(&self.report);
+        for (name, runs) in std::mem::take(&mut self.partial) {
+            self.sent.extend(merge_runs(
+                runs,
+                self.repeats.get(&name).copied().unwrap_or(1),
+            ));
+        }
         result.commands = std::mem::take(&mut self.sent);
         if self.parser.footers > 0 {
             result.boots_seen = Some(self.parser.boots);
@@ -473,6 +532,37 @@ mod tests {
         assert!(p.feed(retry).is_none());
         let r = p.feed("=== /bin/other: RC=0 [ok, 4.8s] fails=0").unwrap();
         assert_eq!(r.prior_failures, 0, "of another command");
+    }
+
+    #[test]
+    fn runs_of_a_repeated_command_become_one_row() {
+        let row = |status, detail: Option<&str>| CommandResult {
+            task: "t".into(),
+            name: "x".into(),
+            status,
+            rc: None,
+            seconds: 2.0,
+            ran_host: "m".into(),
+            accel: None,
+            attempt: 1,
+            prior_failures: 0,
+            detail: detail.map(Into::into),
+            runs: 1,
+        };
+        use CommandStatus::*;
+        let of = |s: &[CommandStatus], want| {
+            let r = merge_runs(s.iter().map(|s| row(*s, None)).collect(), want).unwrap();
+            assert_eq!(r.seconds, 2.0 * s.len() as f64);
+            (r.status, r.runs, r.detail.unwrap_or_default())
+        };
+        assert_eq!(of(&[Ok, Ok, Ok], 3), (Ok, 3, String::new()));
+        assert_eq!(of(&[Ok, Fail, Ok], 3), (Fail, 3, "in 1 of 3 runs".into()));
+        assert_eq!(
+            of(&[Ok, Ok], 3),
+            (NotRun, 2, "only 2 of 3 runs were reported".into())
+        );
+        assert_eq!(of(&[Ok, Timeout], 3).0, Timeout);
+        assert!(merge_runs(vec![], 3).is_none());
     }
 
     #[test]

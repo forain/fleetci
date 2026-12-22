@@ -1747,6 +1747,7 @@ impl Sim {
                     attempt: spec.attempt,
                     prior_failures: 0,
                     detail: None,
+                    runs: 1,
                 });
             }
         }

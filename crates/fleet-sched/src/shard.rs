@@ -260,7 +260,8 @@ pub fn plan_shards(
         }
         seconds[i] = est
             .command(&c.name, &class.machine, &class.class, class.accel, speed)
-            .seconds;
+            .seconds
+            * f64::from(c.repeat.max(1));
         if c.self_boots {
             own.push(Unit {
                 members: vec![i],
@@ -378,6 +379,7 @@ mod tests {
             self_boots: false,
             needs_cargo: false,
             not_applicable: None,
+            repeat: 1,
         }
     }
     fn host_test(name: &str) -> PlannedCommand {

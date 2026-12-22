@@ -595,6 +595,7 @@ mod tests {
             log: String::new(),
             prior_failures: 0,
             detail: None,
+            runs: 1,
         };
         let row = |c: &str, v: &str, a| LedgerRow {
             leg: "aarch64".into(),

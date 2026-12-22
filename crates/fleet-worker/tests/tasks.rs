@@ -115,6 +115,7 @@ esac; done
 cmds=$(mktemp)
 for s in $suites; do case $s in
   regress) printf '%s\n' "/bin/vfstest" "/bin/nettest --quick" "host:own.sh" "host:shared.sh" >> $cmds;;
+  rep) printf '%s\n' "/bin/memtest big" "/bin/memtest big" "/bin/memtest big" "/bin/vfstest" >> $cmds;;
   net) printf '%s\n' "/bin/udptest" >> $cmds;;
   empty) ;;
   *) echo "unknown suite '$s'; known: regress, net, empty"; rm -f $cmds; exit 2;;
@@ -132,7 +133,7 @@ esac
 [ -s disk-$arch.img ] || { echo "run 0: boot failed (attempt 1): no image"; echo "boots failed: 1/1; overall: FAIL"; exit 1; }
 echo "runtests: arch=$arch accel=kvm gpu=none scale=1 timeout=300s repeat=1 out=$FFSESSION_OUT/tests-$tag"
 [ -n "$FAKE_BOOTLOG" ] && echo boot >> "$FAKE_BOOTLOG"
-bad=0
+bad=0; nth=0
 while IFS= read -r c; do
   [ "$FAKE_DROP" = "$c" ] && continue
   [ "$FAKE_HANG" = "$c" ] && sleep 60
@@ -154,6 +155,9 @@ while IFS= read -r c; do
       continue
     fi;;
   esac
+  # one run of several fails: FAKE_FAIL_RUN is its number
+  [ "$c" = "/bin/memtest big" ] && nth=$((nth+1))
+  if [ "$c" = "/bin/memtest big" ] && [ "$FAKE_FAIL_RUN" = $nth ]; then echo "=== $c: RC=1 [ok, 0.2s] fails=1 boom"; bad=1; continue; fi
   case "$c" in host:*) echo "${c#host:}: PASS" > "$log";; esac
   if [ "$FAKE_FAIL" = "$c" ] && [ "${RUNTESTS_RETRY_FAILED:-1}" != 0 ]; then
     # its own retry, on by default, passes: only `flake=` tells
@@ -576,6 +580,19 @@ impl Host {
             run,
             next_id: 0,
         }
+    }
+
+    async fn run_shard(
+        &mut self,
+        key: &BuildKey,
+        cmds: &[PlannedCommand],
+        bad_run: Option<&str>,
+    ) -> Done {
+        let mut s = self.shard(key, cmds);
+        if let Some(n) = bad_run {
+            s.env.insert("FAKE_FAIL_RUN".into(), n.into());
+        }
+        self.run(s).await
     }
 
     async fn desk() -> Self {
@@ -1248,6 +1265,34 @@ async fn the_harness_does_not_retry_by_itself() {
     assert!(!d.log.contains("--- retry"), "{}", d.log);
 }
 
+/// A suite may list a command several times: the harness runs it that often.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_the_suite_repeats_is_one_row_with_every_run_in_it() {
+    let mut h = Host::desk().await;
+    let mut s = h.spec(TaskKind::Plan);
+    s.env.insert("FLEET_SUITES".into(), "regress rep".into());
+    let d = h.run(s).await;
+    d.completed();
+    let planned = d.result.planned;
+    let mem = |p: &PlannedCommand| p.name == "/bin/memtest big";
+    let found: Vec<_> = planned.iter().filter(|p| mem(p)).collect();
+    assert_eq!(found.len(), 1, "one entry of the plan: {}", d.log);
+    assert_eq!((found[0].repeat, found[0].suite.as_str()), (3, "rep"));
+    assert!(planned.iter().filter(|p| !mem(p)).all(|p| p.repeat == 1));
+    let key = h.build().await;
+    let only: Vec<PlannedCommand> = planned.iter().filter(|p| mem(p)).cloned().collect();
+    let d = h.run_shard(&key, &only, None).await;
+    assert_eq!(d.rows.len(), 1, "{}", d.log);
+    let r = &d.rows[0];
+    assert_eq!((r.status, r.runs), (CommandStatus::Ok, 3));
+    assert_eq!(d.result.commands, d.rows);
+    // One bad run out of three.
+    let d = h.run_shard(&key, &only, Some("2")).await;
+    let r = &d.rows[0];
+    assert_eq!((r.status, r.runs), (CommandStatus::Fail, 3), "{}", d.log);
+    assert_eq!(r.detail.as_deref(), Some("in 1 of 3 runs"));
+}
+
 const HARNESS_PY: &str = r#"
 import sys
 HOST_ARCH_ONLY = {"own.sh": "aarch64", "shared.sh": "x86_64"}
@@ -1619,6 +1664,7 @@ async fn harness_faults_never_read_as_a_pass() {
         self_boots: false,
         needs_cargo: false,
         not_applicable: None,
+        repeat: 1,
     });
     let s = h.shard(&key, &cmds);
     let d = h.run(s).await;

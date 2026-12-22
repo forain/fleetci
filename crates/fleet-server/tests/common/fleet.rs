@@ -144,6 +144,7 @@ pub fn planned(name: &str) -> PlannedCommand {
         self_boots: true,
         needs_cargo: false,
         not_applicable: None,
+        repeat: 1,
     }
 }
 
@@ -159,6 +160,7 @@ pub fn command(spec: &TaskSpec, machine: &str, name: &str, status: CommandStatus
         attempt: spec.attempt,
         prior_failures: 0,
         detail: None,
+        runs: 1,
     }
 }
 

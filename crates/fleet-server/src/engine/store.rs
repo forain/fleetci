@@ -373,8 +373,8 @@ impl Db {
         sqlx::query(
             "INSERT OR REPLACE INTO commands
                  (task_id, idx, attempt, name, suite, planned_host, ran_host, accel, rc, status, seconds,
-                  prior_failures, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  prior_failures, detail, runs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )
         .bind(r.task.as_str())
         .bind(idx as i64)
@@ -389,6 +389,7 @@ impl Db {
         .bind(r.seconds)
         .bind(r.prior_failures as i64)
         .bind(r.detail.as_deref())
+        .bind(r.runs as i64)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -398,7 +399,7 @@ impl Db {
     pub async fn commands_of_job(&self, job: &JobId) -> Result<Vec<CommandRow>> {
         let rows = sqlx::query(
             "SELECT c.task_id, c.name, c.suite, c.ran_host, c.accel, c.rc, c.status, c.seconds, c.attempt,
-                    c.prior_failures, c.detail
+                    c.prior_failures, c.detail, c.runs
              FROM commands c JOIN tasks t ON t.id = c.task_id
              WHERE t.job_id = ?1 ORDER BY t.created, c.task_id, c.idx, c.attempt",
         )
@@ -425,6 +426,7 @@ impl Db {
                     attempt: r.get::<i64, _>(8) as u32,
                     prior_failures: r.get::<i64, _>(9) as u32,
                     detail: r.get(10),
+                    runs: r.get::<i64, _>(11) as u32,
                 },
             })
             .collect())

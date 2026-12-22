@@ -195,6 +195,7 @@ pub fn cmd(name: &str) -> PlannedCommand {
         self_boots: false,
         needs_cargo: false,
         not_applicable: None,
+        repeat: 1,
     }
 }
 

@@ -539,6 +539,11 @@ impl TaskHooks for RunnerHooks {
             spec.attempt,
             matches!(spec.kind, TaskKind::TestShard | TaskKind::HostTest),
             dir.join(REPORT_FILE),
+            spec.commands
+                .iter()
+                .filter(|c| c.repeat > 1)
+                .map(|c| (c.name.clone(), c.repeat))
+                .collect(),
         )))
     }
 
@@ -1373,12 +1378,36 @@ impl Runner {
                 say(format!("plan FAILED: suite {suite:?} lists no commands"));
                 return Ok(3);
             }
+            let mut repeats: BTreeMap<String, u32> = BTreeMap::new();
+            for name in &cmds {
+                *repeats.entry(name.clone()).or_default() += 1;
+            }
+            let mut here = BTreeSet::new();
             for name in cmds {
-                if !seen.insert(name.clone()) {
-                    say(format!(
-                        "note: {name:?} is in more than one suite; planned once, in the first"
-                    ));
+                // Listed again by the same suite: a run more, not a command
+                // more. The harness runs it that often in one go.
+                if !here.insert(name.clone()) {
                     continue;
+                }
+                let repeat = repeats[&name];
+                if !seen.insert(name.clone()) {
+                    let first = planned
+                        .iter()
+                        .position(|p: &PlannedCommand| p.name == name)
+                        .expect("seen before");
+                    if repeat <= planned[first].repeat {
+                        say(format!(
+                            "note: {name:?} is in more than one suite; planned once, in {}",
+                            planned[first].suite
+                        ));
+                        continue;
+                    }
+                    say(format!(
+                        "note: {name:?} is in more than one suite; planned in {suite}, which runs it {repeat} times"
+                    ));
+                    planned.remove(first);
+                } else if repeat > 1 {
+                    say(format!("note: {suite} runs {name:?} {repeat} times"));
                 }
                 let script = name
                     .strip_prefix("host:")
@@ -1389,6 +1418,7 @@ impl Runner {
                     .map(|a| format!("{a} only"));
                 planned.push(PlannedCommand {
                     not_applicable,
+                    repeat,
                     self_boots: self_boots(&harness_dir, &name),
                     needs_cargo: compiles(&harness_dir, &name)
                         || self
@@ -2141,7 +2171,10 @@ impl Runner {
             |l| {
                 let mut s = state.borrow_mut();
                 if let Some(row) = s.0.feed(l) {
-                    s.1.retain(|p| p != &row.name);
+                    // One run: the harness runs a repeated command again.
+                    if let Some(i) = s.1.iter().position(|p| p == &row.name) {
+                        s.1.remove(i);
+                    }
                     s.2 = Instant::now();
                 }
                 if let (Some(re), Some(tag)) = (banner, kernel_tag) {

@@ -796,7 +796,8 @@ impl Core {
                     .command(&c.name, machine, &host.class, accel, speed)
                     .seconds;
                 let limit = command_timeout_s(e, self.cfg.tasks.suite_timeout_s, cfg);
-                sum = sum.saturating_add(limit);
+                // The worker applies the limit to each run.
+                sum = sum.saturating_add(limit.saturating_mul(c.repeat.max(1).into()));
                 timeouts.insert(c.name.clone(), limit);
             }
             total = Some(

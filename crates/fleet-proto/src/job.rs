@@ -241,6 +241,18 @@ pub struct PlannedCommand {
     /// is sent to no machine and counts neither as passed nor as failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_applicable: Option<String>,
+    /// How often the suite lists the command. The harness then runs it that
+    /// often in a row, and it passes only if every run passed.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub repeat: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 /// What the worker is asked to run. `argv` is exec'd directly, never via a shell.
@@ -326,6 +338,10 @@ pub struct CommandResult {
     /// shows that the command ran ([`RAN_BY_ITS_LOG`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Runs of the command this row stands for ([`PlannedCommand::repeat`]).
+    /// `seconds` is their sum.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub runs: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -337,6 +353,11 @@ fn is_zero(n: &u32) -> bool {
 pub const RAN_BY_ITS_LOG: &str = "ran, by its log";
 
 impl CommandResult {
+    /// Seconds of one run.
+    pub fn seconds_each(&self) -> f64 {
+        self.seconds / f64::from(self.runs.max(1))
+    }
+
     /// A host command that took no measurable time and passed, from a worker
     /// that did not say it had read the command's log. Nothing shows that it
     /// ran: it most likely skipped itself.

@@ -107,7 +107,7 @@ impl DurationHistory {
     /// says nothing about how long the command takes.
     pub fn record_result(&mut self, result: &CommandResult, class: &HostClass) {
         if result.status == CommandStatus::Ok {
-            self.record(&result.name, class, result.accel, result.seconds);
+            self.record(&result.name, class, result.accel, result.seconds_each());
         }
     }
 
@@ -377,7 +377,7 @@ impl<'a> Estimator<'a> {
         };
         for c in &spec.commands {
             let e = self.command(&c.name, machine, class, accel, speed_class);
-            total.seconds += e.seconds;
+            total.seconds += e.seconds * f64::from(c.repeat.max(1));
             total.source = total.source.max(e.source);
         }
         total
@@ -566,6 +566,7 @@ mod tests {
             attempt: 1,
             prior_failures: 0,
             detail: None,
+            runs: 1,
         };
         h.record_result(&r, &hc("pi"));
         r.status = CommandStatus::Fail;

@@ -136,6 +136,7 @@ impl Core {
                         log: format!("/api/v1/jobs/{}/logs/{}", rec.job.id, row.task),
                         prior_failures: row.result.prior_failures,
                         detail: row.result.detail.clone(),
+                        runs: row.result.runs,
                     });
             }
             for c in &leg.planned {
@@ -209,6 +210,7 @@ impl Core {
                             log: format!("/api/v1/jobs/{}/logs/{}", rec.job.id, t.id()),
                             prior_failures: 0,
                             detail: None,
+                            runs: 1,
                         })
                         .collect(),
                     reason: None,

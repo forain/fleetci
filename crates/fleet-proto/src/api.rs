@@ -143,9 +143,16 @@ pub struct LedgerAttempt {
     /// Failed runs inside this one (the harness's own retry).
     #[serde(default)]
     pub prior_failures: u32,
-    /// Why it was skipped or did not run.
+    /// Why it was skipped or did not run, or how many runs failed.
     #[serde(default)]
     pub detail: Option<String>,
+    /// Runs in a row, when the suite lists the command more than once.
+    #[serde(default = "one_run")]
+    pub runs: u32,
+}
+
+fn one_run() -> u32 {
+    1
 }
 
 /// One planned command with everything that was reported for it
@@ -197,18 +204,31 @@ impl LedgerRow {
     /// tries`, or the reason it did not run. Empty when there is nothing to
     /// add to the verdict.
     pub fn story(&self) -> String {
+        let last = self.attempts.last();
+        let runs = self.attempts.iter().map(|a| a.runs).max().unwrap_or(1);
+        // "x runs each" of a command the suite repeats.
+        let each = |s: String| match runs {
+            0 | 1 => s,
+            n => format!("{s}, {n} runs each"),
+        };
         match self.verdict.as_str() {
+            "ok" if runs > 1 => format!("all {runs} runs passed"),
             "flaky-ok" => {
                 let (failed, tries) = (self.failures(), self.tries());
-                if tries == failed + 1 {
+                each(if tries == failed + 1 {
                     format!("passed on try {tries} of {tries}")
                 } else {
                     format!("passed {} of {tries} tries", tries - failed)
-                }
+                })
             }
             "failed" if !self.attempts.is_empty() => {
-                format!("failed {} of {} tries", self.failures(), self.tries())
+                let s = format!("failed {} of {} tries", self.failures(), self.tries());
+                match last.and_then(|a| a.detail.as_ref()) {
+                    Some(d) => format!("{s}, the last {d}"),
+                    None => s,
+                }
             }
+            "unrunnable" => last.and_then(|a| a.detail.clone()).unwrap_or_default(),
             _ => self.reason.clone().unwrap_or_default(),
         }
     }
@@ -494,6 +514,7 @@ mod tests {
             log: String::new(),
             prior_failures,
             detail: None,
+            runs: 1,
         };
         let row = |verdict: &str, attempts| LedgerRow {
             leg: "aarch64".into(),

@@ -205,6 +205,7 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
                         self_boots: true,
                         needs_cargo: false,
                         not_applicable: (s.skips && *n == "t2").then(|| "aarch64 only".into()),
+                        repeat: 1,
                     })
                     .collect();
             }
@@ -252,6 +253,7 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
                         attempt: spec.attempt,
                         prior_failures: 0,
                         detail: (s.skips && c.name == "t3").then(|| "no GPU".into()),
+                        runs: 1,
                     }
                 })
                 .collect();

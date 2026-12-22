@@ -511,6 +511,7 @@ impl Core {
             if !(c.seconds.is_finite() && c.seconds > 0.0) {
                 continue;
             }
+            let each_s = c.seconds_each();
             let class = class_of(&c.ran_host);
             let speed = match c.accel {
                 Some(a) => SpeedClass::Guest(arch, a),
@@ -519,15 +520,15 @@ impl Core {
             let Engine {
                 history, speeds, ..
             } = &mut *eng;
-            speeds.observe_command(history, cfg, &c.ran_host, speed, &c.name, c.seconds);
-            history.record(&c.name, &class, c.accel, c.seconds);
+            speeds.observe_command(history, cfg, &c.ran_host, speed, &c.name, each_s);
+            history.record(&c.name, &class, c.accel, each_s);
             self.db
                 .add_duration(
                     &super::store::DurationRow {
                         name: c.name.clone(),
                         class: class.as_str().to_string(),
                         accel: c.accel,
-                        seconds: c.seconds,
+                        seconds: each_s,
                     },
                     now,
                 )

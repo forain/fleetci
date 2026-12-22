@@ -18,6 +18,9 @@
 //!   it is no PASS, and no failure of the commit either;
 //! - a leg in which no command passed is never a PASS, however well every
 //!   skip is explained;
+//! - a command that its suite lists more than once runs that often in one
+//!   shard. It is one entry of the plan with a repeat count: every run has
+//!   to be reported and to pass, one failed run fails the try;
 //! - failures the harness retried away by itself (`flake=a/b`) are failed
 //!   tries like any other: they count for the flaky rule;
 //! - a shard that did not finish properly (no final lines, wrong boot count,
@@ -157,7 +160,7 @@ pub enum ReplanReason {
     NotRun,
     /// Skipped where it should have run.
     Skipped,
-    /// More than one result for it in one shard.
+    /// More results for it in one shard than it was to run there.
     Ambiguous,
     /// Its shard did not finish properly.
     ShardIncomplete,
@@ -285,6 +288,8 @@ pub enum LedgerError {
 
 #[derive(Default)]
 struct Tally {
+    /// Runs every shard owes ([`PlannedCommand::repeat`]).
+    repeat: u32,
     oks: u32,
     failures: u32,
     /// Times a shard was given the command.
@@ -324,7 +329,11 @@ pub fn verdict_with_skips(
     }
     let mut tallies: BTreeMap<&str, Tally> = BTreeMap::new();
     for c in planned {
-        if tallies.insert(c.name.as_str(), Tally::default()).is_some() {
+        let tally = Tally {
+            repeat: c.repeat,
+            ..Tally::default()
+        };
+        if tallies.insert(c.name.as_str(), tally).is_some() {
             return Err(LedgerError::DuplicatePlanned {
                 name: c.name.clone(),
             });
@@ -357,18 +366,31 @@ pub fn verdict_with_skips(
                 tally.last_gap = Some(ReplanReason::ShardIncomplete);
                 continue;
             }
-            let mut results = shard.results.iter().filter(|r| r.name == name);
-            let gap = match (results.next(), results.next()) {
-                (None, _) => ReplanReason::Missing,
-                (Some(_), Some(_)) => ReplanReason::Ambiguous,
-                (Some(r), None) => match r.status {
+            let rows: Vec<&CommandResult> =
+                shard.results.iter().filter(|r| r.name == name).collect();
+            let repeat = tally.repeat;
+            let runs: u32 = rows.iter().map(|r| r.runs.max(1)).sum();
+            let has = |f: fn(CommandStatus) -> bool| rows.iter().find(|r| f(r.status));
+            // The worst of its runs speaks for all of them.
+            let worst = has(|s| matches!(s, CommandStatus::Fail | CommandStatus::Timeout))
+                .or_else(|| has(|s| s == CommandStatus::NotRun))
+                .or_else(|| has(|s| s == CommandStatus::Skip))
+                .or_else(|| rows.first());
+            let prior: u32 = rows.iter().map(|r| r.prior_failures).sum();
+            let gap = match worst {
+                None => ReplanReason::Missing,
+                // More results than runs were planned.
+                Some(_) if rows.len() as u32 > repeat.max(1) => ReplanReason::Ambiguous,
+                Some(r) => match r.status {
+                    // Fewer runs than planned prove nothing.
+                    CommandStatus::Ok if runs < repeat => ReplanReason::Missing,
                     CommandStatus::Ok => {
                         tally.oks += 1;
-                        tally.failures += r.prior_failures;
+                        tally.failures += prior;
                         continue;
                     }
                     CommandStatus::Fail | CommandStatus::Timeout => {
-                        tally.failures += 1 + r.prior_failures;
+                        tally.failures += 1 + prior;
                         if tally
                             .last_failure
                             .as_ref()
@@ -507,6 +529,7 @@ mod tests {
             attempt,
             prior_failures: 0,
             detail: None,
+            runs: 1,
         }
     }
 
@@ -963,6 +986,7 @@ mod tests {
         CommandResult {
             rc: Some(0),
             detail: Some(why.into()),
+            runs: 1,
             ..res(name, Skip, host, 1)
         }
     }
@@ -1042,6 +1066,48 @@ mod tests {
         let only = shard("t1", "m1", &["x"], vec![skipped("x", "m1", "no GPU")]);
         let v = verdict_with_skips(&p[1..], &[only], &cfg, &settle(&[("x", true)])).unwrap();
         assert_eq!(v.outcome, LedgerOutcome::InfraError);
+    }
+
+    #[test]
+    fn a_repeated_command_passes_only_if_every_run_did() {
+        let mut p = plan(&["x"]);
+        p[0].repeat = 3;
+        let of = |rows: Vec<CommandResult>| {
+            verdict(
+                &p,
+                &[shard("t1", "m1", &["x"], rows)],
+                &SchedConfig::default(),
+            )
+            .unwrap()
+            .commands["x"]
+                .clone()
+        };
+        let row = |status, runs| CommandResult {
+            runs,
+            ..res("x", status, "m1", 1)
+        };
+        let again = |reason| CommandVerdict::NeedsReplan { reason };
+        // One row for all runs, or one row each.
+        assert_eq!(of(vec![row(Ok, 3)]), CommandVerdict::Ok);
+        assert_eq!(of(vec![row(Ok, 1); 3]), CommandVerdict::Ok);
+        assert_eq!(of(vec![row(Ok, 2)]), again(ReplanReason::Missing));
+        assert_eq!(of(vec![row(Ok, 1); 2]), again(ReplanReason::Missing));
+        assert_eq!(
+            of(vec![row(Ok, 1), row(NotRun, 1), row(Ok, 1)]),
+            again(ReplanReason::NotRun)
+        );
+        // One bad run is one failed try, whatever the others did.
+        for rows in [
+            vec![row(Fail, 3)],
+            vec![row(Ok, 1), row(Fail, 1), row(Timeout, 1)],
+        ] {
+            assert!(matches!(
+                of(rows),
+                CommandVerdict::NeedsRerun { failures: 1, .. }
+            ));
+        }
+        // More results than planned runs contradict the plan.
+        assert_eq!(of(vec![row(Ok, 1); 4]), again(ReplanReason::Ambiguous));
     }
 
     #[test]

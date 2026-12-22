@@ -141,7 +141,7 @@ impl Engine {
             let e = est.command(&c.name, machine, &class, accel, speed);
             unknown += usize::from(e.source == EstimateSource::Default);
             if !skip.contains(&c.name) {
-                total += e.seconds;
+                total += e.seconds * f64::from(c.repeat.max(1));
             }
         }
         // A few new commands among known ones do not spoil the sum.
