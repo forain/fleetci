@@ -962,9 +962,13 @@ async fn without_an_answer_of_main_in_time_the_failure_counts() {
     let on_main = |_: &str, s: &TaskSpec| s.kind == TaskKind::TestShard && s.sha == sha;
     r.f.offer_where("t2 on main", on_main).await;
     let job = r.jobs(false).await[0].id.clone();
-    let open = r.f.core.job_detail(&job).await.unwrap();
-    assert_eq!(open.job.verdict, None, "it waits for the answer");
-    assert!(open.legs.iter().all(|l| l.state == "base-check"));
+    // Both architectures fail, one a little after the other.
+    eventually("both legs wait for the answer", || async {
+        let open = r.f.core.job_detail(&job).await.unwrap();
+        assert_eq!(open.job.verdict, None);
+        open.legs.iter().all(|l| l.state == "base-check")
+    })
+    .await;
 
     let cfg = r.f.core.config().clone();
     for m in ALL {
