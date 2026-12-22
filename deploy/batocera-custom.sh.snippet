@@ -28,6 +28,21 @@ start)
     done
     bash "$FARM/farm-scripts/farm-up.sh" >/dev/null 2>&1 || exit 0
     [ -x "$FARM/opt/fleet/bin/fleet-worker" ] || exit 0
+    # Work folders on an XFS volume that shares unchanged blocks (fleet_volume).
+    # Without it the worker still runs, on the stick's own file system.
+    FL="$FARM/opt/fleet"
+    if [ -f "$FL/volume.img" ]; then
+        modprobe xfs 2>/dev/null; modprobe loop 2>/dev/null
+        mkdir -p "$FL/volume" "$FL/work/ws" "$FL/work/cache"
+        grep -q " $FL/volume xfs " /proc/mounts ||
+            mount -t xfs -o loop,noatime,discard "$FL/volume.img" "$FL/volume"
+        if grep -q " $FL/volume xfs " /proc/mounts; then
+            for d in ws cache; do
+                mkdir -p "$FL/volume/$d"
+                grep -q " $FL/work/$d " /proc/mounts || mount --bind "$FL/volume/$d" "$FL/work/$d"
+            done
+        fi
+    fi
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then exit 0; fi
     (
         while :; do
