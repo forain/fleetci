@@ -6,8 +6,8 @@ use crate::db::Db;
 use anyhow::{Context, Result};
 use fleet_proto::{
     Accel, Arch, ArtifactKind, ArtifactRecord, ArtifactView, BuildKey, CommandResult,
-    CommandStatus, Exclusive, FlakeView, HostArtifact, Job, JobId, JobState, KeyInput,
-    LedgerSummary, MachineId, TaskId, TaskSpec, TaskState, Ts, Verdict,
+    CommandStatus, Exclusive, FlakeView, HostArtifact, HostTries, Job, JobId, JobState, KeyInput,
+    LedgerSummary, MachineFlakes, MachineId, TaskId, TaskSpec, TaskState, Ts, Verdict,
 };
 use sqlx::Row;
 use std::collections::BTreeMap;
@@ -575,6 +575,56 @@ impl Db {
             })
             .collect();
         out.sort_by(|a, b| b.count_7d.cmp(&a.count_7d).then(a.command.cmp(&b.command)));
+        Ok(out)
+    }
+
+    /// Tries and failures per machine, since `since`, of every command that
+    /// failed at least once. The most one-sided first.
+    pub async fn machine_flakes(&self, since: Ts) -> Result<Vec<MachineFlakes>> {
+        let rows = sqlx::query(
+            "SELECT c.name, t.arch, c.ran_host,
+                    SUM(c.prior_failures + (c.status IN ('fail', 'timeout'))),
+                    SUM(c.prior_failures + 1)
+             FROM tasks t JOIN commands c ON c.task_id = t.id
+             WHERE t.created >= ?1 AND t.kind = 'test-shard'
+               AND c.status IN ('ok', 'fail', 'timeout') AND c.ran_host <> ''
+             GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut map: BTreeMap<(String, String), MachineFlakes> = BTreeMap::new();
+        for r in &rows {
+            let (command, arch): (String, String) = (r.get(0), r.get(1));
+            let Ok(a) = arch.parse::<Arch>() else {
+                continue;
+            };
+            map.entry((command.clone(), arch))
+                .or_insert_with(|| MachineFlakes {
+                    command,
+                    arch: a,
+                    hosts: Vec::new(),
+                })
+                .hosts
+                .push(HostTries {
+                    machine: MachineId::new(r.get::<String, _>(2)),
+                    failures: r.get::<i64, _>(3) as u32,
+                    tries: r.get::<i64, _>(4) as u32,
+                });
+        }
+        let mut out: Vec<MachineFlakes> = map
+            .into_values()
+            .filter(|f| f.hosts.iter().any(|h| h.failures > 0))
+            .collect();
+        out.sort_by_key(|f| {
+            let bad = f.hosts.iter().filter(|h| h.failures > 0).count();
+            let failures: u32 = f.hosts.iter().map(|h| h.failures).sum();
+            (
+                bad != 1 || f.hosts.len() == 1,
+                std::cmp::Reverse(failures),
+                f.command.clone(),
+            )
+        });
         Ok(out)
     }
 

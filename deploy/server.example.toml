@@ -166,6 +166,14 @@ depth           = 2
 # when none passed or was tried for this many hours. Never twice for the same
 # main. A failure is an alert and does not stop the queue. 0 (default): never.
 rpi5_nightly_hours = 24
+# Before a batch fails, exactly its failed commands run on its base, on the
+# machines they failed on, up to 3 times. If they all fail there too, no lane
+# gets a strike: the batch merges if each of them has passed for its lanes on
+# another machine, else its lanes wait until main moves. The event
+# queue.base-broken names what is broken on main.
+base_check           = true
+base_check_timeout_s = 2700    # no answer by then: the failures count
+merge_base_broken    = false   # true: merge without the pass elsewhere
 
 # Checks a batch needs besides both architectures.
 #   rpi5-check  the Pi 5 kernel variant and the kernel's module variants

@@ -18,8 +18,8 @@ mod queue;
 
 pub use glob::glob_match;
 pub use queue::{
-    Action, Event, Growth, LaneMerge, LaneRef, LegRule, MergeOutcome, NewEntry, Queue, QueueConfig,
-    QueueError, StageId,
+    Action, BaseReport, Event, Growth, LaneMerge, LaneRef, LegRule, MergeOutcome, NewEntry, OnBase,
+    Queue, QueueConfig, QueueError, StageId,
 };
 
 #[cfg(test)]

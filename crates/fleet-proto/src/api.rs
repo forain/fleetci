@@ -16,7 +16,7 @@ pub struct LegView {
     /// `x86_64`, `aarch64`, or the name of an extra leg.
     pub leg: String,
     pub arch: Arch,
-    /// `planning`, `testing`, `building`, `checking` or `done`.
+    /// `planning`, `testing`, `building`, `checking`, `base-check` or `done`.
     pub state: String,
     #[serde(default)]
     pub key: Option<BuildKey>,
@@ -29,6 +29,101 @@ pub struct LegView {
     pub verdict: Option<Verdict>,
     #[serde(default)]
     pub note: Option<String>,
+    /// What the batch's base said about the leg's failures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_base: Vec<BaseFinding>,
+}
+
+/// Tries of one command on one machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTries {
+    pub machine: MachineId,
+    pub failures: u32,
+    pub tries: u32,
+}
+
+/// What a command that failed in a queue batch does on the batch's base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BaseOutcome {
+    /// It fails there too, on every machine it failed on for the batch.
+    FailsToo,
+    /// It passed there: the failure is the batch's own.
+    Passes,
+    /// Nothing is known; the failure counts.
+    NoResult,
+}
+
+/// One failed command of a queue batch compared with the batch's base.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BaseFinding {
+    pub command: String,
+    pub base: Sha,
+    pub outcome: BaseOutcome,
+    /// Tries of the batch.
+    pub lane: Vec<HostTries>,
+    /// Tries of the base, on the machines the batch failed on.
+    pub on_base: Vec<HostTries>,
+    /// Where it has passed for the lanes: `mac`, or `mac in j-000123`.
+    #[serde(default)]
+    pub passed_on: Vec<String>,
+    /// It did not keep the batch from passing.
+    #[serde(default)]
+    pub tolerated: bool,
+    /// The jobs that ran it on the base.
+    #[serde(default)]
+    pub jobs: Vec<JobId>,
+}
+
+impl BaseFinding {
+    /// `uartgaptest ALSO FAILS ON MAIN 0123456789 (batch: pi2 3 of 3, main:
+    /// pi2 3 of 3), passed on mac`
+    pub fn text(&self) -> String {
+        let tries = |list: &[HostTries]| {
+            let one = |h: &HostTries| format!("{} {} of {}", h.machine, h.failures, h.tries);
+            list.iter().map(one).collect::<Vec<_>>().join(", ")
+        };
+        let sha = &self.base.as_str()[..self.base.as_str().len().min(10)];
+        let what = match self.outcome {
+            BaseOutcome::FailsToo => "ALSO FAILS ON MAIN",
+            BaseOutcome::Passes => "passes on main",
+            BaseOutcome::NoResult => "has no result on main",
+        };
+        let mut s = format!(
+            "{} {what} {sha} (failed: {}",
+            self.command,
+            tries(&self.lane)
+        );
+        if !self.on_base.is_empty() {
+            s += &format!("; on main: {}", tries(&self.on_base));
+        }
+        s += ")";
+        if !self.passed_on.is_empty() {
+            s += &format!(", passed on {}", self.passed_on.join(", "));
+        }
+        s
+    }
+}
+
+/// How a command did per machine (`GET /flakes/machines`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MachineFlakes {
+    pub command: String,
+    pub arch: Arch,
+    pub hosts: Vec<HostTries>,
+}
+
+impl MachineFlakes {
+    /// `fails on pi2 only`, when others tried it and it never failed there.
+    pub fn pattern(&self) -> String {
+        let bad: Vec<&HostTries> = self.hosts.iter().filter(|h| h.failures > 0).collect();
+        match bad[..] {
+            [one] if self.hosts.len() > 1 => format!("fails on {} only", one.machine),
+            [one] => format!("only {} ran it", one.machine),
+            _ if bad.len() == self.hosts.len() => "fails on every machine".to_string(),
+            _ => format!("fails on {} of {} machines", bad.len(), self.hosts.len()),
+        }
+    }
 }
 
 /// Counts over the planned commands of a leg or a job.

@@ -1997,8 +1997,8 @@ impl Sim {
                     };
                     self.new_shard(j, arch, cmds, None, attempt, vec![], avoid, None);
                 }
-                // Flaky re-runs (design 8.6): same host if free, else its
-                // class, else the fallback class.
+                // Flaky re-runs (design 8.6): the same host first, then a
+                // host that has not tried it.
                 for name in v.rerun.iter().filter(|n| !open_cmds.contains(*n)) {
                     let Some(CommandVerdict::NeedsRerun {
                         failures,
@@ -2009,7 +2009,20 @@ impl Sim {
                     };
                     let Some(c) = by_name(name) else { continue };
                     let hosts = self.flaky_hosts(j, arch, &c);
-                    let choice = flaky_rerun_host(arch, failed_on, &hosts, &self.cfg.sched);
+                    let tried: Vec<MachineId> = self.jobs[j].legs[&arch]
+                        .reports
+                        .iter()
+                        .filter(|r| r.planned.contains(name))
+                        .map(|r| r.machine.clone())
+                        .collect();
+                    let choice = flaky_rerun_host(
+                        arch,
+                        *failures,
+                        failed_on,
+                        &tried,
+                        &hosts,
+                        &self.cfg.sched,
+                    );
                     let pin = Some(choice.machine().clone());
                     self.new_shard(j, arch, vec![c], None, failures + 1, vec![], vec![], pin);
                 }
@@ -2095,6 +2108,7 @@ impl Sim {
             culprits.sort();
             culprits.dedup();
             self.queue_inbox.push_back(Event::JobFinished {
+                base: Default::default(),
                 summary: None,
                 stage,
                 verdict,

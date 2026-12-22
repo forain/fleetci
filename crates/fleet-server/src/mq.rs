@@ -11,18 +11,18 @@
 //! `live` fast-forwards local main with a compare-and-swap.
 
 use crate::config::{HygieneConfig, QueueMode, ServerConfig};
-use crate::engine::types::JobMeta;
+use crate::engine::types::{JobMeta, JobRec};
 use crate::engine::EngineError;
 use crate::git::{Git, Ident};
 use crate::hub::Core;
 use anyhow::{anyhow, Context, Result};
 use fleet_proto::{
-    Arch, EntryState, Exclusive, GateCheck, JobId, JobKind, JobSpec, LedgerSummary,
+    Arch, BaseOutcome, EntryState, Exclusive, GateCheck, JobId, JobKind, JobSpec, LedgerSummary,
     PushCheckReport, PushDone, QueueAddRequest, QueueStatus, Sha, TaskKind, Verdict,
 };
 use fleet_queue::{
-    glob_match, Action, Event, LaneMerge, LaneRef, MergeOutcome, NewEntry, Queue, QueueError,
-    StageId,
+    glob_match, Action, BaseReport, Event, LaneMerge, LaneRef, MergeOutcome, NewEntry, OnBase,
+    Queue, QueueError, StageId,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -338,6 +338,38 @@ pub fn push_check(
     })
 }
 
+/// What a finished batch job says about its base.
+fn base_report(rec: &JobRec, verdict: Verdict) -> BaseReport {
+    let commands: Vec<OnBase> = rec
+        .legs
+        .values()
+        .flat_map(|l| l.on_base.iter().map(move |f| (l, f)))
+        .filter(|(_, f)| f.outcome == BaseOutcome::FailsToo)
+        .map(|(l, f)| OnBase {
+            command: format!("{}: {}", l.leg, f.command),
+            text: format!("{}: {}", l.leg, f.text()),
+        })
+        .collect();
+    // For each lane every leg has to agree.
+    let failed = || {
+        rec.legs
+            .values()
+            .filter(|l| l.verdict == Some(Verdict::Fail))
+    };
+    let mergeable = rec
+        .meta
+        .lanes
+        .iter()
+        .filter(|lane| failed().all(|l| l.mergeable.contains(lane)))
+        .cloned()
+        .collect();
+    BaseReport {
+        only: verdict == Verdict::Fail && !commands.is_empty(),
+        commands,
+        mergeable,
+    }
+}
+
 const CHECKOUT_KEY: &str = "queue_checkout";
 
 /// A fast-forward `queue.checkout` has not followed yet.
@@ -352,7 +384,7 @@ struct CheckoutDebt {
 }
 
 impl Core {
-    fn git(&self) -> std::result::Result<Git, EngineError> {
+    pub(crate) fn git(&self) -> std::result::Result<Git, EngineError> {
         self.cfg
             .queue
             .git_dir
@@ -406,6 +438,11 @@ impl Core {
 
     async fn mq_save(&self, st: &MqState) -> Result<()> {
         let queue = st.queue.as_ref().expect("loaded at start");
+        *self.main_broken.lock().expect("not poisoned") = queue
+            .broken_on_main()
+            .iter()
+            .map(|b| b.text.clone())
+            .collect();
         self.db
             .kv_set_many(&[
                 ("queue", serde_json::to_string(queue)?),
@@ -533,7 +570,16 @@ impl Core {
                             card_key: None,
                             keep: false,
                         };
+                        let queue = st.queue.as_ref().expect("loaded");
+                        let lane_shas = queue
+                            .view()
+                            .entries
+                            .into_iter()
+                            .filter(|e| e.state == EntryState::Testing && lanes.contains(&e.lane))
+                            .map(|e| (e.lane, e.sha))
+                            .collect();
                         let meta = JobMeta {
+                            lane_shas,
                             stage: Some(stage.0),
                             lanes,
                             base: Some(base),
@@ -887,17 +933,30 @@ impl Core {
                     .collect();
                 let mut summary = LedgerSummary::default();
                 rec.legs.values().for_each(|l| summary.add(&l.summary));
+                let base = base_report(&rec, verdict);
+                let known = |leg: &str, c: &str| {
+                    let name = format!("{leg}: {c}");
+                    base.commands.iter().any(|b| b.command == name)
+                };
+                let culprit_commands: Vec<String> = rec
+                    .legs
+                    .values()
+                    .flat_map(|l| l.failed.iter().map(move |c| (&l.leg, c)))
+                    .filter(|(l, c)| !known(l, c))
+                    .map(|(l, c)| format!("{l}: {c}"))
+                    .collect();
+                let base = BaseReport {
+                    only: base.only && culprit_commands.is_empty(),
+                    ..base
+                };
                 let ev = Event::JobFinished {
+                    base,
                     summary: (summary.planned > 0).then(|| summary.text()),
                     stage: StageId(stage),
                     verdict,
                     arches,
                     flaky_ok: rec.legs.values().any(|l| !l.flaky_ok.is_empty()),
-                    culprit_commands: rec
-                        .legs
-                        .values()
-                        .flat_map(|l| l.failed.iter().map(move |c| format!("{}: {c}", l.leg)))
-                        .collect(),
+                    culprit_commands,
                 };
                 if let Err(e) = self.mq_step(&mut st, ev).await? {
                     tracing::error!("the queue refused a job result: {e}");

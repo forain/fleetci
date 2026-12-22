@@ -12,6 +12,7 @@
 //! Open jobs live in memory under one mutex and are written through to the
 //! database before any answer leaves; a restart reloads them.
 
+pub mod base;
 pub(crate) mod eta;
 pub mod extra;
 pub mod flow;
@@ -414,6 +415,21 @@ impl Core {
     /// Creates a job: one `Plan` task per leg. Returns at once.
     pub async fn create_job(
         &self,
+        spec: JobSpec,
+        actor: &str,
+        meta: JobMeta,
+    ) -> std::result::Result<Job, EngineError> {
+        let mut eng = self.engine.lock().await;
+        let job = self.create_job_locked(&mut eng, spec, actor, meta).await?;
+        self.schedule_locked(&mut eng).await?;
+        Ok(job)
+    }
+
+    /// [`Core::create_job`] without the scheduling pass, which the caller
+    /// owes.
+    pub(crate) async fn create_job_locked(
+        &self,
+        eng: &mut Engine,
         mut spec: JobSpec,
         actor: &str,
         meta: JobMeta,
@@ -520,7 +536,6 @@ impl Core {
         if !notes.is_empty() {
             rec.job.note = Some(notes.join("; "));
         }
-        let mut eng = self.engine.lock().await;
         self.db.save_job(&rec.job, &rec.meta).await?;
         let legs: Vec<String> = rec.legs.keys().cloned().collect();
         let mut plans = Vec::new();
@@ -545,7 +560,7 @@ impl Core {
         let job = rec.job.clone();
         eng.jobs.insert(id.clone(), rec);
         for t in plans {
-            self.add_task(&mut eng, t).await?;
+            self.add_task(eng, t).await?;
         }
         self.emit_full(
             "job.created",
@@ -557,7 +572,6 @@ impl Core {
                    "legs": legs, "card_key": spec.card_key}),
         )
         .await?;
-        self.schedule_locked(&mut eng).await?;
         Ok(job)
     }
 

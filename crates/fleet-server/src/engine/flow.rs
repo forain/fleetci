@@ -1642,15 +1642,45 @@ impl Core {
                 avoid.push(r.machine.clone());
             }
         }
-        // By host, commands that run alone apart from the others.
-        let mut reruns: BTreeMap<(MachineId, bool), Vec<PlannedCommand>> = BTreeMap::new();
+        // Where each one is to run again; commands that run alone apart from
+        // the others.
+        let mut reruns: BTreeMap<(MachineId, bool), (FlakyHostChoice, Vec<PlannedCommand>)> =
+            BTreeMap::new();
+        let mut tried_by: BTreeMap<String, Vec<MachineId>> = BTreeMap::new();
         for n in v.rerun.iter().filter(|n| !in_flight.contains(n.as_str())) {
-            if let (Some(CommandVerdict::NeedsRerun { failed_on, .. }), Some(c)) =
-                (v.commands.get(n), by_name.get(n.as_str()))
+            if let (
+                Some(CommandVerdict::NeedsRerun {
+                    failed_on,
+                    failures,
+                }),
+                Some(c),
+            ) = (v.commands.get(n), by_name.get(n.as_str()))
             {
+                let alone = self.cfg.tasks.runs_alone(c);
+                let hosts = self
+                    .flaky_hosts(eng, arch, alone, c, job.job.spec.machine.as_ref())
+                    .await;
+                // Also a machine that skipped it or gave no proper report.
+                let mut tried: Vec<MachineId> = reports
+                    .iter()
+                    .filter(|r| r.planned.contains(n))
+                    .map(|r| r.machine.clone())
+                    .collect();
+                tried.sort();
+                tried.dedup();
+                let choice = flaky_rerun_host(
+                    arch,
+                    *failures,
+                    failed_on,
+                    &tried,
+                    &hosts,
+                    &self.cfg.admission,
+                );
+                tried_by.insert(n.clone(), tried);
                 reruns
-                    .entry((failed_on.clone(), self.cfg.tasks.runs_alone(c)))
-                    .or_default()
+                    .entry((choice.machine().clone(), alone))
+                    .or_insert_with(|| (choice, Vec::new()))
+                    .1
                     .push((*c).clone());
             }
         }
@@ -1701,31 +1731,34 @@ impl Core {
             self.make_shards(eng, job_id, leg_name, replan, avoid, None, false, now)
                 .await?;
         }
-        if !reruns.is_empty() {
-            for ((failed_on, alone), cmds) in reruns {
-                let hosts = self.flaky_hosts(eng, arch, alone).await;
-                let choice = flaky_rerun_host(arch, &failed_on, &hosts, &self.cfg.admission);
-                self.emit_full(
-                    "job.flaky-rerun",
-                    Some(choice.machine()),
-                    Some(job_id),
-                    None,
-                    "scheduler",
-                    json!({"leg": leg_name, "failed_on": failed_on, "choice": choice,
-                           "commands": cmds.iter().map(|c| &c.name).collect::<Vec<_>>()}),
-                )
+        for ((machine, _), (choice, cmds)) in reruns {
+            let names: Vec<&String> = cmds.iter().map(|c| &c.name).collect();
+            let mut tried: Vec<MachineId> = names
+                .iter()
+                .filter_map(|n| tried_by.get(*n))
+                .flatten()
+                .cloned()
+                .collect();
+            tried.sort();
+            tried.dedup();
+            self.emit_full(
+                "job.flaky-rerun",
+                Some(&machine),
+                Some(job_id),
+                None,
+                "scheduler",
+                json!({"leg": leg_name, "tried_on": tried, "choice": choice, "commands": names}),
+            )
+            .await?;
+            // Should the machine not take it after all, then rather one that
+            // has not tried it.
+            let avoid = match choice {
+                FlakyHostChoice::OtherHost(_) => tried,
+                _ => vec![],
+            };
+            let pin = Some(machine);
+            self.make_shards(eng, job_id, leg_name, cmds, avoid, pin, true, now)
                 .await?;
-                // One that runs alone is only tied to a machine that is empty
-                // now; else it joins the others wherever they run next.
-                let pin = (!alone
-                    || matches!(
-                        choice,
-                        FlakyHostChoice::SameHost(_) | FlakyHostChoice::SameClass(_)
-                    ))
-                .then(|| choice.machine().clone());
-                self.make_shards(eng, job_id, leg_name, cmds, vec![], pin, true, now)
-                    .await?;
-            }
         }
         if !idle {
             return Ok(());
@@ -1766,6 +1799,23 @@ impl Core {
             notes.push(format!("skipped: {accepted}"));
         }
         let note = (!notes.is_empty()).then(|| notes.join("; "));
+        if verdict == Verdict::Fail {
+            // Its other commands: could the leg have passed without these?
+            let mut rest = Vec::new();
+            if !unrunnable.is_empty() {
+                rest.push(format!("no final status: {}", unrunnable.join(", ")));
+            }
+            if !unexpected.is_empty() {
+                rest.push(format!("skipped, unexpected: {unexpected}"));
+            }
+            let rest = (!rest.is_empty()).then(|| rest.join("; "));
+            if self
+                .ask_base(eng, job_id, leg_name, note.clone(), rest, now)
+                .await?
+            {
+                return Ok(());
+            }
+        }
         self.finish_leg(eng, job_id, leg_name, verdict, note, now)
             .await
     }
@@ -1866,7 +1916,15 @@ impl Core {
 
     /// The machines a flaky re-run could go to, with whether they are free:
     /// for one that runs `alone`, whether nothing runs there.
-    async fn flaky_hosts(&self, eng: &Engine, arch: Arch, alone: bool) -> Vec<FlakyHost> {
+    /// Only those that may run `cmd`, and only `only` if the job is tied to it.
+    async fn flaky_hosts(
+        &self,
+        eng: &Engine,
+        arch: Arch,
+        alone: bool,
+        cmd: &PlannedCommand,
+        only: Option<&MachineId>,
+    ) -> Vec<FlakyHost> {
         let mut out = Vec::new();
         for v in self.machines().await {
             if !v.tags.contains(&tester_tag(arch)) || v.state != MachineState::Online {
@@ -1875,6 +1933,16 @@ impl Core {
             let Some(mc) = self.cfg.machine(&v.id) else {
                 continue;
             };
+            let has_cargo = v.info.as_ref().is_some_and(|i| i.has_cargo);
+            let skipped = eng
+                .skips
+                .skip_reason(&cmd.name, &mc.host_class(), Some(&v.id));
+            if only.is_some_and(|m| m != &v.id)
+                || (cmd.needs_cargo && !has_cargo)
+                || skipped.is_some()
+            {
+                continue;
+            }
             let active = || {
                 eng.all_tasks()
                     .filter(|t| t.is_active() && t.machine.as_ref() == Some(&v.id))
@@ -2005,6 +2073,16 @@ impl Core {
                 .await?;
         }
         Ok(())
+    }
+
+    fn finish_job_boxed<'a>(
+        &'a self,
+        eng: &'a mut Engine,
+        id: JobId,
+        verdict: Verdict,
+        note: Option<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Job>>> + Send + 'a>> {
+        Box::pin(async move { self.finish_job(eng, &id, verdict, note, "scheduler").await })
     }
 
     /// Ends a job: stops its tasks, writes the verdict and the flake
@@ -2167,6 +2245,22 @@ impl Core {
                    "seconds": now - rec.job.created}),
         )
         .await?;
+        // A batch that is over has no more questions to its base.
+        let asked: Vec<JobId> = eng
+            .jobs
+            .values()
+            .filter(|j| j.meta.base_of.as_ref() == Some(id))
+            .map(|j| j.job.id.clone())
+            .collect();
+        for j in asked {
+            let why = Some(format!("{id} has ended"));
+            self.finish_job_boxed(eng, j, Verdict::Cancelled, why)
+                .await?;
+        }
+        if let (Some(parent), Some(leg)) = (&rec.meta.base_of, &rec.meta.base_leg) {
+            self.base_answered(eng, parent.clone(), leg.clone(), now)
+                .await?;
+        }
         Ok(Some(rec.job))
     }
 }

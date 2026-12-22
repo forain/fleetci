@@ -19,6 +19,7 @@ x86_64 or arm64) and connects out to it, so workers need no open ports.
 - **Keeps going.** The server can restart at any time; running work goes on.
 - **Sends only what changed** of a disk image: blocks are matched by content.
 - **Merge queue** with batches, bisection of failures and speculative trains.
+  What fails on main as well, on the same machine, strikes no lane.
   `shadow` mode tests everything and moves no branch. It never pushes.
 - **Web page** (read-only) and a **command line** for everything else.
 

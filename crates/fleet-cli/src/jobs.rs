@@ -10,8 +10,8 @@ use crate::render::{self, age, kebab, table, utc};
 use clap::Subcommand;
 use fleet_proto::{
     ArtifactManifest, ArtifactRecord, ArtifactView, Event, FlakeView, Job, JobDetail, JobResult,
-    LedgerRow, LegView, LogChunk, LogInfo, PushCheckReport, PushDone, QueueStatus, Ts, Verdict,
-    WaitResult,
+    LedgerRow, LegView, LogChunk, LogInfo, MachineFlakes, PushCheckReport, PushDone, QueueStatus,
+    Ts, Verdict, WaitResult,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -146,11 +146,15 @@ pub enum WorkCmd {
         #[arg(long = "host", value_name = "H", required = true)]
         hosts: Vec<String>,
     },
-    /// Commands that failed and then passed on a re-run.
+    /// Commands that failed and then passed on a re-run, and how every
+    /// command that failed in the last 7 days did on each machine.
     Flakes {
         /// Only the chronic ones (6 or more in 7 days).
         #[arg(long)]
         chronic: bool,
+        /// Only the table per machine.
+        #[arg(long, conflicts_with = "chronic")]
+        machines: bool,
     },
 }
 
@@ -438,6 +442,18 @@ pub fn result_text(r: &JobResult, bad_only: bool) -> String {
     if let Some(n) = &j.note {
         s += &format!("note: {n}\n");
     }
+    let on_main: Vec<String> = r
+        .legs
+        .iter()
+        .flat_map(|l| l.on_base.iter().map(move |f| (l, f)))
+        .map(|(l, f)| {
+            let end = if f.tolerated { "; did not stop it" } else { "" };
+            format!("  {}: {}{end}\n", l.leg, f.text())
+        })
+        .collect();
+    if !on_main.is_empty() {
+        s += &format!("\nFAILED COMMANDS, RUN ON MAIN:\n{}", on_main.concat());
+    }
     if !bad_only {
         s += "\n";
         s += &legs_table(&r.legs);
@@ -592,6 +608,27 @@ pub fn artifacts_table(list: &[ArtifactView], now: Ts) -> String {
         &[
             "KEY", "ARCH", "BOARD", "KIND", "SIZE", "FILES", "BUILT ON", "GC", "AGE",
         ],
+        &rows,
+    )
+}
+
+pub fn machine_flakes_table(list: &[MachineFlakes]) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for f in list {
+        for (i, h) in f.hosts.iter().enumerate() {
+            let first = |s: String| if i == 0 { s } else { String::new() };
+            rows.push(vec![
+                first(f.command.clone()),
+                first(f.arch.as_str().to_string()),
+                h.machine.to_string(),
+                h.tries.to_string(),
+                h.failures.to_string(),
+                first(f.pattern()),
+            ]);
+        }
+    }
+    table(
+        &["COMMAND", "ARCH", "MACHINE", "TRIES", "FAILED", ""],
         &rows,
     )
 }
@@ -1111,27 +1148,46 @@ pub async fn run(
                 exit::FAIL
             })
         }
-        WorkCmd::Flakes { chronic } => {
+        WorkCmd::Flakes { chronic, machines } => {
             let q: Vec<(&str, String)> = if *chronic {
                 vec![("chronic", "1".to_string())]
             } else {
                 vec![]
             };
-            let list: Vec<FlakeView> = client.get("/flakes", &q).await?;
-            if json_out {
-                put_json(out, &list)?;
-            } else if list.is_empty() {
-                w(
-                    out,
-                    if *chronic {
-                        "no chronic flakes\n"
-                    } else {
-                        "no flakes recorded\n"
-                    },
-                )?;
-            } else {
-                let now = server_now(client).await;
-                w(out, flakes_table(&list, now))?;
+            if !machines {
+                let list: Vec<FlakeView> = client.get("/flakes", &q).await?;
+                if json_out {
+                    put_json(out, &list)?;
+                } else if list.is_empty() {
+                    w(
+                        out,
+                        if *chronic {
+                            "no chronic flakes\n"
+                        } else {
+                            "no flakes recorded\n"
+                        },
+                    )?;
+                } else {
+                    let now = server_now(client).await;
+                    w(out, flakes_table(&list, now))?;
+                }
+            }
+            if *machines || !(*chronic || json_out) {
+                let list: Vec<MachineFlakes> = client.get("/flakes/machines", &[]).await?;
+                if json_out {
+                    put_json(out, &list)?;
+                } else if !list.is_empty() {
+                    let gap = if *machines { "" } else { "\n" };
+                    w(
+                        out,
+                        format!(
+                            "{gap}failures per machine, last 7 days:\n{}",
+                            machine_flakes_table(&list)
+                        ),
+                    )?;
+                } else if *machines {
+                    w(out, "nothing failed in the last 7 days\n")?;
+                }
             }
             Ok(exit::OK)
         }

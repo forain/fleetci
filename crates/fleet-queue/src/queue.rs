@@ -147,6 +147,27 @@ pub struct LaneRef {
     pub sha: Sha,
 }
 
+/// A failed command of a batch that fails on the batch's base as well.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OnBase {
+    /// `aarch64: host:uartgaptest.py`.
+    pub command: String,
+    /// The whole finding: hosts and tries, with and without the lanes.
+    pub text: String,
+}
+
+/// What running a batch's failed commands on its base said.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BaseReport {
+    pub commands: Vec<OnBase>,
+    /// The batch failed, and of nothing but these: no lane is to blame.
+    pub only: bool,
+    /// Lanes for which each of them has passed on another machine. They may
+    /// merge, but not together with the others of the batch.
+    pub mergeable: Vec<String>,
+}
+
 /// Inputs of [`Queue::step`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "event")]
@@ -206,6 +227,9 @@ pub enum Event {
         /// The ledger counts in words, for the queue's own ledger.
         #[serde(default)]
         summary: Option<String>,
+        /// Failures the base has too. Not in `culprit_commands`.
+        #[serde(default)]
+        base: BaseReport,
     },
     /// The server could not perform an [`Action::FastForward`].
     FastForwardRefused {
@@ -282,6 +306,10 @@ struct Slot {
     /// Commands that failed when the entry last failed alone.
     #[serde(default)]
     culprit: Vec<String>,
+    /// Failed only of what fails on this main too: testing it again before
+    /// main moves would say the same.
+    #[serde(default)]
+    base_hold: Option<Sha>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -301,9 +329,25 @@ struct Stage {
     /// The counts of the job that gave the verdict, in words.
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    on_base: BaseReport,
 }
 
 impl Stage {
+    /// `; ALSO FAIL ON MAIN: ...`: never merged or struck without a word.
+    fn base_note(&self) -> String {
+        if self.on_base.commands.is_empty() {
+            return String::new();
+        }
+        let all: Vec<&str> = self
+            .on_base
+            .commands
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        format!("; ALSO FAIL ON MAIN: {}", all.join("; "))
+    }
+
     /// ` (rpi5-check)`: the extra legs that failed, for the ledger line.
     fn failed_extra(&self) -> String {
         let bad: Vec<&str> = self
@@ -353,6 +397,9 @@ pub struct Queue {
     /// Halves still to test after a batch failed, in order.
     bisect: VecDeque<Vec<String>>,
     merges: Vec<MergeRecord>,
+    /// The main commands were last found to fail on, with the commands.
+    #[serde(default)]
+    broken: Option<(Sha, Vec<OnBase>)>,
 }
 
 fn s8(sha: &Sha) -> &str {
@@ -394,6 +441,15 @@ impl Queue {
             stages: Vec::new(),
             bisect: VecDeque::new(),
             merges: Vec::new(),
+            broken: None,
+        }
+    }
+
+    /// Commands known to fail on the current main without any lane.
+    pub fn broken_on_main(&self) -> &[OnBase] {
+        match &self.broken {
+            Some((sha, list)) if self.main.as_ref() == Some(sha) => list,
+            _ => &[],
         }
     }
 
@@ -635,9 +691,11 @@ impl Queue {
                 flaky_ok,
                 culprit_commands,
                 summary,
+                base,
             } => {
                 if let Some(st) = self.stages.iter_mut().find(|s| s.id == stage) {
                     st.summary = summary;
+                    st.on_base = base;
                 }
                 self.on_job_finished(stage, verdict, arches, flaky_ok, culprit_commands, &mut out)
             }
@@ -705,6 +763,9 @@ impl Queue {
                 slot.culprit.clear();
                 slot.hold_main = None;
             }
+            // Adding it again is asking for another try.
+            slot.base_hold = None;
+            slot.entry.reason = None;
             slot.entry.sha = new.sha;
             slot.entry.desc = new.desc;
             slot.entry.priority = new.priority;
@@ -731,6 +792,7 @@ impl Queue {
             seq,
             hold_main: None,
             culprit: Vec::new(),
+            base_hold: None,
         });
         record(out, "queue.add", detail);
         Ok(())
@@ -1117,8 +1179,90 @@ impl Queue {
         }
     }
 
+    /// Remembers and reports what the head stage found broken on main:
+    /// once per command and main. Only for the head, whose base is main; the
+    /// base of a later stage has lanes in it that may be the cause.
+    fn tell_broken(&mut self, st: &Stage, out: &mut Vec<Action>) {
+        if st.on_base.commands.is_empty() {
+            return;
+        }
+        if self.broken.as_ref().is_none_or(|(sha, _)| *sha != st.base) {
+            self.broken = Some((st.base.clone(), Vec::new()));
+        }
+        let (_, known) = self.broken.as_mut().expect("just set");
+        for c in &st.on_base.commands {
+            if known.iter().any(|k| k.command == c.command) {
+                continue;
+            }
+            known.push(c.clone());
+            record(
+                out,
+                "queue.base-broken",
+                json!({"command": c.command, "main": st.base, "job": st.job, "lanes": st.lanes,
+                       "message": format!("main {} is broken: {}", s8(&st.base), c.text)}),
+            );
+        }
+    }
+
+    /// The batch failed only of what main fails of too. No strike and no
+    /// bisection: the halves would say the same. The lanes that may merge
+    /// are tested again without the others, which wait for a new main.
+    fn base_failed_head(&mut self, st: Stage, out: &mut Vec<Action>) {
+        let (free, held): (Vec<String>, Vec<String>) = st
+            .lanes
+            .iter()
+            .cloned()
+            .partition(|l| st.on_base.mergeable.contains(l));
+        // All of them could merge and yet the batch did not: no progress in
+        // trying that again.
+        let (free, held) = if held.is_empty() {
+            (held, free)
+        } else {
+            (free, held)
+        };
+        let names: Vec<&str> = st
+            .on_base
+            .commands
+            .iter()
+            .map(|c| c.command.as_str())
+            .collect();
+        for lane in &held {
+            if let Some(i) = self.active(lane) {
+                let slot = &mut self.slots[i];
+                slot.entry.state = EntryState::Waiting;
+                slot.entry.reason = Some(format!(
+                    "waits for a new main: {} fail(s) on main {} too",
+                    names.join(", "),
+                    s8(&st.base)
+                ));
+                slot.base_hold = Some(st.base.clone());
+            }
+        }
+        for lane in &free {
+            self.set_state(lane, EntryState::Waiting);
+        }
+        ledger(
+            out,
+            format!(
+                "main is broken, no strike: [{}] not merged, held until main moves{}",
+                lanes_fmt(&held),
+                st.base_note()
+            ),
+        );
+        record(
+            out,
+            "queue.base-held",
+            json!({"stage": st.id, "held": held, "again": free, "base": st.base, "tip": st.tip,
+                   "job": st.job, "commands": st.on_base.commands}),
+        );
+        if !free.is_empty() {
+            self.bisect.push_front(free);
+        }
+    }
+
     fn merge_head(&mut self, out: &mut Vec<Action>) {
         let st = self.stages.remove(0);
+        self.tell_broken(&st, out);
         let tip = st.tip.clone().expect("a passed stage has a tip");
         let mut refs = Vec::new();
         for lane in &st.lanes {
@@ -1138,7 +1282,7 @@ impl Queue {
         ledger(
             out,
             format!(
-                "MERGED [{}] main={} (tested x86_64+aarch64{}{})",
+                "MERGED [{}] main={} (tested x86_64+aarch64{}{}{})",
                 lanes_fmt(&st.lanes),
                 s8(&tip),
                 st.extra_legs
@@ -1148,7 +1292,8 @@ impl Queue {
                 st.summary
                     .as_ref()
                     .map(|s| format!("; {s}"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                st.base_note()
             ),
         );
         record(
@@ -1156,7 +1301,7 @@ impl Queue {
             "queue.merged",
             json!({"stage": st.id, "lanes": refs, "main": tip, "base": st.base, "job": st.job,
                    "arches": ["x86_64", "aarch64"], "extra_legs": st.extra_legs, "flaky_ok": st.flaky_ok, "summary": st.summary,
-                   "tested": true}),
+                   "on_base": st.on_base.commands, "tested": true}),
         );
         self.merges.push(MergeRecord {
             prev_main: st.base.clone(),
@@ -1194,6 +1339,10 @@ impl Queue {
         for slot in &mut self.slots {
             slot.hold_main = None;
         }
+        self.tell_broken(&st, out);
+        if st.on_base.only && !st.on_base.commands.is_empty() {
+            return self.base_failed_head(st, out);
+        }
         if !st.bisect {
             self.clean = 0;
             let floor = self.cfg.k_min.max(1);
@@ -1221,7 +1370,11 @@ impl Queue {
             }
             ledger(
                 out,
-                format!("batch of {n} failed{}, splitting", st.failed_extra()),
+                format!(
+                    "batch of {n} failed{}, splitting{}",
+                    st.failed_extra(),
+                    st.base_note()
+                ),
             );
             record(
                 out,
@@ -1243,9 +1396,10 @@ impl Queue {
         ledger(
             out,
             format!(
-                "FAILED alone{}: {lane} {} ({strikes} of {max})",
+                "FAILED alone{}: {lane} {} ({strikes} of {max}){}",
                 st.failed_extra(),
-                s8(&sha)
+                s8(&sha),
+                st.base_note()
             ),
         );
         record(
@@ -1339,7 +1493,9 @@ impl Queue {
                     .slots
                     .iter()
                     .filter(|s| {
-                        s.entry.state == EntryState::Waiting && s.hold_main.as_ref() != Some(&main)
+                        s.entry.state == EntryState::Waiting
+                            && s.hold_main.as_ref() != Some(&main)
+                            && s.base_hold.as_ref() != Some(&main)
                     })
                     .collect();
                 cands.sort_by_key(|s| (std::cmp::Reverse(s.entry.priority), s.seq));
@@ -1357,7 +1513,10 @@ impl Queue {
                 self.train_id += 1;
             }
             for lane in &lanes {
-                self.set_state(lane, EntryState::Testing);
+                if let Some(i) = self.active(lane) {
+                    self.slots[i].entry.state = EntryState::Testing;
+                    self.slots[i].entry.reason = None;
+                }
             }
             let st = Stage {
                 id: StageId(self.next_stage),
@@ -1372,6 +1531,7 @@ impl Queue {
                 culprit: Vec::new(),
                 flaky_ok: false,
                 summary: None,
+                on_base: BaseReport::default(),
             };
             self.next_stage += 1;
             out.push(self.test_merge_action(&st));

@@ -20,8 +20,8 @@ use axum::{Json, Router};
 use fleet_proto::{
     ArtifactManifest, ArtifactView, BatchSizeRequest, BuildKey, CancelRequest, CompareRequest,
     Event, FlakeView, Job, JobDetail, JobId, JobResult, JobSpec, KeepRequest, LedgerRow, LogChunk,
-    LogInfo, PauseRequest, PushRequest, QueueAddRequest, QueueStatus, RetryRequest, Sha, TaskId,
-    WaitResult,
+    LogInfo, MachineFlakes, PauseRequest, PushRequest, QueueAddRequest, QueueStatus, RetryRequest,
+    Sha, TaskId, WaitResult,
 };
 use futures_util::stream;
 use serde::de::DeserializeOwned;
@@ -67,6 +67,7 @@ pub fn routes() -> Router<Arc<Core>> {
         .route("/artifacts/{key}/manifest", get(artifact_manifest))
         .route("/artifacts/{key}/{action}", post(artifact_action))
         .route("/flakes", get(list_flakes))
+        .route("/flakes/machines", get(list_machine_flakes))
 }
 
 /// A JSON body where an empty body means the default.
@@ -593,6 +594,12 @@ async fn artifact_action(
 #[derive(Debug, Default, Deserialize)]
 struct FlakesQuery {
     chronic: Option<String>,
+}
+
+/// The last 7 days, per command and machine.
+async fn list_machine_flakes(State(core): State<Arc<Core>>) -> ApiResult<Json<Vec<MachineFlakes>>> {
+    let list = core.db().machine_flakes(core.now() - WEEK_S).await;
+    Ok(Json(list.map_err(internal)?))
 }
 
 async fn list_flakes(

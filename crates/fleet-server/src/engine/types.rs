@@ -25,6 +25,11 @@ pub struct JobMeta {
     pub only: BTreeMap<String, Vec<String>>,
     pub compare_of: Option<JobId>,
     pub retry_of: Option<JobId>,
+    /// The commit of each lane of a queue batch.
+    pub lane_shas: BTreeMap<String, Sha>,
+    /// This job asks the base about failures of a leg of that batch.
+    pub base_of: Option<JobId>,
+    pub base_leg: Option<String>,
     /// The merge queue has been told the verdict.
     pub queue_reported: bool,
 }
@@ -40,6 +45,8 @@ pub enum LegState {
     Building,
     /// A check leg waits for its check.
     Checking,
+    /// Its failures are being run on the batch's base ([`super::base`]).
+    BaseCheck,
     Done,
 }
 
@@ -50,6 +57,7 @@ impl LegState {
             LegState::Testing => "testing",
             LegState::Building => "building",
             LegState::Checking => "checking",
+            LegState::BaseCheck => "base-check",
             LegState::Done => "done",
         }
     }
@@ -98,6 +106,14 @@ pub struct Leg {
     /// The last ledger counts, for the API.
     #[serde(default)]
     pub summary: LedgerSummary,
+    /// The question to the base, and what came of it.
+    #[serde(default)]
+    pub base: Option<super::base::BaseCheck>,
+    #[serde(default)]
+    pub on_base: Vec<fleet_proto::BaseFinding>,
+    /// Lanes that could merge in spite of all of `on_base`.
+    #[serde(default)]
+    pub mergeable: Vec<String>,
 }
 
 impl Leg {
@@ -120,6 +136,9 @@ impl Leg {
             prep_infra: BTreeMap::new(),
             build_task: None,
             summary: LedgerSummary::default(),
+            base: None,
+            on_base: Vec::new(),
+            mergeable: Vec::new(),
         }
     }
 }

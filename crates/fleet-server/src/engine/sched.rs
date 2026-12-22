@@ -38,6 +38,7 @@ impl Core {
     pub(crate) async fn schedule_locked(&self, eng: &mut Engine) -> Result<()> {
         let now = self.clock.now();
         self.lease_upkeep(eng, now).await?;
+        self.base_upkeep(eng, now).await?;
         if !eng.has_work() {
             eng.idle.clear();
             eng.waiting.clear();
@@ -529,7 +530,7 @@ impl Core {
                         active.push(ActiveTask {
                             spec: t.spec.clone(),
                             state: t.state,
-                            class: j.job.spec.kind.priority_class(),
+                            class: super::base::class_of(j),
                             started: t.started,
                             lease_expires: t.lease_expires,
                         });
@@ -605,7 +606,7 @@ impl Core {
                 }
                 queued.push(QueuedTask {
                     spec: t.spec.clone(),
-                    class: j.job.spec.kind.priority_class(),
+                    class: super::base::class_of(j),
                     // Seconds of work that can save the rest of the batch.
                     priority: j.job.spec.priority
                         + if t.spec.kind == TaskKind::Check {

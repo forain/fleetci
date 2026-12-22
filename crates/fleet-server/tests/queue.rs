@@ -661,3 +661,333 @@ async fn a_checkout_left_behind_by_a_crash_follows_at_the_next_start() {
     assert_eq!(status_of(&work), "");
     assert_eq!(f.core.db().kv_get("queue_checkout").await.unwrap(), None);
 }
+
+// ----- failures main has too (design 12.7)
+
+/// `t2` fails on aarch64 on the machines `on`, for commits `bad` says so of.
+fn fail_t2(
+    r: &Rig,
+    on: &'static [&'static str],
+    bad: impl Fn(&Sha) -> bool + Send + Sync + 'static,
+) {
+    r.f.set_hook(move |m, s, res| {
+        if s.requirements.arch == Arch::Aarch64 && on.contains(&m) && bad(&s.sha) {
+            for c in res.commands.iter_mut().filter(|c| c.name == "t2") {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+        }
+        Do::Send
+    });
+}
+
+impl Rig {
+    async fn jobs(&self, base: bool) -> Vec<Job> {
+        let all: Vec<Job> = get(&self.f.core, "/api/v1/jobs").await.parse();
+        let mut out: Vec<Job> = all
+            .into_iter()
+            .filter(|j| (j.spec.kind == JobKind::QueueBatch) != base && j.requested_by == "queue")
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Turns the queue until it has nothing to do any more; lanes may wait.
+    async fn rest(&self) {
+        for _ in 0..60 {
+            self.f.core.mq_pump().await.unwrap();
+            let open = |j: &&Job| !matches!(j.state, JobState::Finished | JobState::Cancelled);
+            let jobs = self.jobs(false).await;
+            match jobs.iter().find(open) {
+                Some(j) => {
+                    self.f.finished(&j.id).await;
+                }
+                None if self.status().await.view.train.is_none() => return,
+                None => {}
+            }
+        }
+        panic!("the queue never rests: {:?}", self.status().await);
+    }
+
+    async fn ledger(&self) -> String {
+        let ev = events_of(&self.f.core, "queue.ledger").await;
+        let line = |e: &Event| e.detail["line"].as_str().unwrap_or("").to_string();
+        ev.iter().map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Where t2 ran for a job on aarch64, in order.
+    fn t2_on(&self, job: &JobId) -> Vec<String> {
+        self.f
+            .offers_of(job, TaskKind::TestShard)
+            .into_iter()
+            .filter(|(_, s)| s.requirements.arch == Arch::Aarch64)
+            .filter(|(_, s)| s.commands.iter().any(|c| c.name == "t2"))
+            .map(|(m, _)| m)
+            .collect()
+    }
+}
+
+const ALL: &[&str] = &["desktop", "mac", "pi1"];
+
+#[tokio::test]
+async fn a_flake_of_one_machine_passes_on_another_at_the_third_try() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "x");
+    // Whichever machine gets it first is the one with the problem.
+    let first: std::sync::Arc<std::sync::OnceLock<String>> = Default::default();
+    r.f.set_hook(move |m, s, res| {
+        let has = res.commands.iter().any(|c| c.name == "t2");
+        if s.requirements.arch == Arch::Aarch64 && has {
+            let bad = first.get_or_init(|| m.to_string()) == m;
+            for c in res.commands.iter_mut().filter(|c| bad && c.name == "t2") {
+                c.status = CommandStatus::Fail;
+            }
+        }
+        Do::Send
+    });
+    r.add("x", &x, "Merge lane x").await;
+    r.settle().await;
+    let e = r.entry("x").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Merged, 0));
+    let on = r.t2_on(&r.jobs(false).await[0].id);
+    assert_eq!(on.len(), 3, "{on:?}");
+    assert_eq!(on[0], on[1], "the second try stays");
+    assert_ne!(on[0], on[2], "the third goes elsewhere");
+    assert!(r.jobs(true).await.is_empty(), "nothing to ask main");
+    // Per machine: two of two there, none of one elsewhere.
+    let list: Vec<MachineFlakes> = get(&r.f.core, "/api/v1/flakes/machines").await.parse();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].pattern(), format!("fails on {} only", on[0]));
+    let bad = list[0].hosts.iter().find(|h| h.failures > 0).unwrap();
+    assert_eq!((bad.failures, bad.tries), (2, 2));
+}
+
+#[tokio::test]
+async fn what_main_fails_of_too_does_not_stop_a_lane_it_passed_for_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "x");
+    fail_t2(&r, &["desktop", "mac"], |_| true);
+    let body =
+        serde_json::json!({"kind": "lane-run", "ref": x, "arches": ["aarch64"], "machine": "pi1"});
+    let own = r.f.submit(body).await;
+    assert_eq!(r.f.finished(&own.id).await.verdict, Some(Verdict::Pass));
+    r.add("x", &x, "Merge lane x").await;
+    r.settle().await;
+    let e = r.entry("x").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Merged, 0));
+    // Only the failed command ran on main, on the machines it failed on,
+    // three times each.
+    let job = r.jobs(false).await[0].clone();
+    let asked = r.jobs(true).await;
+    assert_eq!(asked.len(), 2);
+    for j in &asked {
+        assert_eq!(j.spec.sha, r.base);
+        let shards = r.f.offers_of(&j.id, TaskKind::TestShard);
+        assert_eq!(shards.len(), 3);
+        for (m, s) in shards {
+            assert_eq!(
+                Some(m.as_str()),
+                j.spec.machine.as_ref().map(|m| m.as_str())
+            );
+            assert_eq!(s.commands.len(), 1);
+            assert_eq!(s.commands[0].name, "t2");
+        }
+    }
+    // Nothing of it is hidden.
+    let res = r.f.result(&job.id).await;
+    assert_eq!(res.verdict, Some(Verdict::Pass));
+    assert_eq!((res.ledger.failed, res.bad.len()), (1, 1));
+    let leg = res.legs.iter().find(|l| l.leg == "aarch64").unwrap();
+    let f = &leg.on_base[0];
+    assert!(f.tolerated && f.outcome == BaseOutcome::FailsToo);
+    assert_eq!(f.passed_on, [format!("pi1 in {}", own.id)]);
+    let note = leg.note.clone().unwrap();
+    let line = r.ledger().await;
+    for text in [&note, &line] {
+        for part in [
+            "t2 ALSO FAILS ON MAIN",
+            "desktop 3 of 3",
+            "mac 3 of 3",
+            "passed on pi1",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+    assert!(line.contains("MERGED [x ]"), "{line}");
+    assert_eq!(events_of(&r.f.core, "queue.base-broken").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_broken_main_strikes_no_lane_and_holds_them_until_it_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let good = r.lane("good", &[("g.txt", b"g\n")], "good");
+    let bad = r.lane("bad", &[("b.txt", b"b\n")], "bad");
+    let fix = r.repo.commit(Some(&r.base), &[("fix", b"f\n")], "fix");
+    let (git, culprit, fixed) = (r.repo.git.clone(), bad.clone(), fix.clone());
+    r.f.set_hook(move |_, s, res| {
+        let has = |c: &Sha| git.is_ancestor(c, &s.sha).unwrap_or(false);
+        for c in res.commands.iter_mut() {
+            let main = c.name == "t2" && !has(&fixed);
+            let own = c.name == "t3" && has(&culprit);
+            if s.requirements.arch == Arch::Aarch64 && (main || own) {
+                c.status = CommandStatus::Fail;
+            }
+        }
+        Do::Send
+    });
+    r.add("good", &good, "Merge lane good").await;
+    r.add("bad", &bad, "Merge lane bad").await;
+    r.rest().await;
+    // Both together, each alone, and bad once more for its second strike.
+    let g = r.entry("good").await;
+    assert_eq!((g.state, g.strikes), (EntryState::Waiting, 0));
+    assert!(g
+        .reason
+        .unwrap()
+        .contains("waits for a new main: aarch64: t2"));
+    let b = r.entry("bad").await;
+    assert_eq!((b.state, b.strikes), (EntryState::Removed, 2));
+    assert_eq!(r.main(), r.base);
+    for e in events_of(&r.f.core, "queue.strike").await {
+        assert_eq!(e.detail["lane"], "bad");
+        assert_eq!(e.detail["commands"], serde_json::json!(["aarch64: t3"]));
+    }
+    // Told once, shown for as long as main is this.
+    let told = events_of(&r.f.core, "queue.base-broken").await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    let alerts = || async {
+        let all = r.f.core.alerts().await;
+        all.iter()
+            .filter(|a| a.text.contains("main is broken"))
+            .count()
+    };
+    assert_eq!(alerts().await, 1);
+    // What main fails of was run on it once per machine, not per batch.
+    let t2_jobs = {
+        let mut n = Vec::new();
+        for j in r.jobs(true).await {
+            let ran = r.f.offers_of(&j.id, TaskKind::TestShard);
+            if ran
+                .iter()
+                .any(|(_, s)| s.commands.iter().any(|c| c.name == "t2"))
+            {
+                n.push(j.spec.machine.unwrap().to_string());
+            }
+        }
+        n
+    };
+    let mut once = t2_jobs.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), t2_jobs.len(), "{t2_jobs:?}");
+
+    // Nothing is tested over and over meanwhile.
+    let before = r.jobs(false).await.len();
+    r.rest().await;
+    assert_eq!(r.jobs(false).await.len(), before);
+    // Main is repaired: the lane is tested again and merges.
+    r.repo.set_ref(MAIN, &fix);
+    r.settle().await;
+    assert_eq!(r.entry("good").await.state, EntryState::Merged);
+    assert_eq!(alerts().await, 0);
+}
+
+#[tokio::test]
+async fn with_merge_base_broken_the_pass_elsewhere_is_not_needed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let on = |c: &mut ServerConfig| c.queue.merge_base_broken = true;
+    let r = rig_with(tmp.path(), QueueMode::Live, on).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "x");
+    fail_t2(&r, ALL, |_| true);
+    r.add("x", &x, "Merge lane x").await;
+    r.settle().await;
+    assert_eq!(r.entry("x").await.state, EntryState::Merged);
+    let line = r.ledger().await;
+    assert!(line.contains("t2 ALSO FAILS ON MAIN"), "{line}");
+}
+
+#[tokio::test]
+async fn a_real_regression_that_looks_like_a_flake_still_gets_its_strikes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "x");
+    // It passes on one machine, and main itself fails one try of three.
+    let (base, tries) = (r.base.clone(), std::sync::atomic::AtomicU32::new(0));
+    fail_t2(&r, &["desktop", "mac"], move |sha| {
+        sha != &base || tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+    });
+    let body =
+        serde_json::json!({"kind": "lane-run", "ref": x, "arches": ["aarch64"], "machine": "pi1"});
+    let own = r.f.submit(body).await;
+    r.f.finished(&own.id).await;
+    r.add("x", &x, "Merge lane x").await;
+    r.settle().await;
+    let e = r.entry("x").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Removed, 2));
+    assert_eq!(r.main(), r.base);
+    assert!(events_of(&r.f.core, "queue.base-broken").await.is_empty());
+    let res = r.f.result(&r.jobs(false).await[0].id).await;
+    let leg = res.legs.iter().find(|l| l.leg == "aarch64").unwrap();
+    assert_eq!(leg.on_base[0].outcome, BaseOutcome::Passes);
+    assert!(leg.note.clone().unwrap().contains("t2 passes on main"));
+}
+
+/// Main hangs: after the bounded time the failure counts, also over a
+/// restart of the server.
+#[tokio::test]
+async fn without_an_answer_of_main_in_time_the_failure_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = rig(tmp.path(), QueueMode::Live).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "x");
+    let base = r.base.clone();
+    let hook = move |_: &str, s: &TaskSpec, res: &mut TaskResult| {
+        if s.kind != TaskKind::TestShard {
+            return Do::Send;
+        }
+        if s.sha == base {
+            return Do::Hold;
+        }
+        for c in res.commands.iter_mut().filter(|c| c.name == "t2") {
+            c.status = CommandStatus::Fail;
+        }
+        Do::Send
+    };
+    r.f.set_hook(hook.clone());
+    r.add("x", &x, "Merge lane x").await;
+    r.f.core.mq_pump().await.unwrap();
+    let sha = r.base.clone();
+    let on_main = |_: &str, s: &TaskSpec| s.kind == TaskKind::TestShard && s.sha == sha;
+    r.f.offer_where("t2 on main", on_main).await;
+    let job = r.jobs(false).await[0].id.clone();
+    let open = r.f.core.job_detail(&job).await.unwrap();
+    assert_eq!(open.job.verdict, None, "it waits for the answer");
+    assert!(open.legs.iter().all(|l| l.state == "base-check"));
+
+    let cfg = r.f.core.config().clone();
+    for m in ALL {
+        r.f.kill(m).await;
+    }
+    r.f = Fleet::start_with(tmp.path(), cfg, ALL, T0 + 60).await;
+    r.f.set_hook(hook);
+    for _ in 0..60 {
+        r.f.advance(60).await;
+        if r.f.core.job_rec(&job).await.unwrap().job.verdict.is_some() {
+            break;
+        }
+    }
+    let rec = r.f.core.job_rec(&job).await.unwrap();
+    assert_eq!(rec.job.verdict, Some(Verdict::Fail));
+    assert!(rec.job.finished.unwrap() - T0 <= 2700 + 120);
+    let note = rec.job.note.unwrap();
+    assert!(note.contains("t2 has no result on main"), "{note}");
+    for _ in 0..3 {
+        r.f.core.mq_pump().await.unwrap();
+    }
+    assert_eq!(r.entry("x").await.strikes, 1);
+    // Nothing is left running of the first question.
+    let asked = r.jobs(true).await;
+    assert!(asked.iter().any(|j| j.verdict == Some(Verdict::Cancelled)));
+}

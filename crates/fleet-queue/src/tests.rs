@@ -183,6 +183,7 @@ impl Sim {
     fn finish_with(&mut self, idx: usize, verdict: Verdict, arches: &[Arch]) -> Vec<Action> {
         let job = self.jobs.remove(idx);
         self.feed(Event::JobFinished {
+            base: Default::default(),
             summary: None,
             stage: job.stage,
             verdict,
@@ -709,6 +710,7 @@ fn t2_is_discarded_and_replanned_after_t1_fails() {
     let late = s.q.step(
         1,
         Event::JobFinished {
+            base: Default::default(),
             summary: None,
             stage: t2,
             verdict: Verdict::Pass,
@@ -1044,6 +1046,7 @@ fn flaky_ok_counts_as_passed() {
     s.tick();
     let job = s.jobs.remove(0);
     let acts = s.feed(Event::JobFinished {
+        base: Default::default(),
         summary: None,
         stage: job.stage,
         verdict: Verdict::Pass,
@@ -1404,6 +1407,7 @@ fn a_leg_of_every_batch_comes_first_and_is_in_the_ledger() {
     assert_eq!(view.stages[0].extra_legs, names(&["rpi5-check"]));
     let job = s.jobs.remove(0);
     let acts = s.feed(Event::JobFinished {
+        base: Default::default(),
         stage: job.stage,
         verdict: Verdict::Fail,
         arches: vec![],
@@ -1427,4 +1431,124 @@ fn a_leg_of_every_batch_comes_first_and_is_in_the_ledger() {
     s.paths.insert("a".into(), names(&["ports/mesa/x"]));
     s.tick();
     assert_eq!(s.jobs[0].legs, names(&["rpi5-check", "rpi5-build"]));
+}
+
+// ----- failures the base has too -----------------------------------------
+
+/// Finishes the only running job as a failure, `real` of the lanes and
+/// `base` of main.
+fn fail_with(s: &mut Sim, real: &[&str], base: &[&str], mergeable: &[&str]) -> Vec<Action> {
+    let job = s.jobs.remove(0);
+    s.feed(Event::JobFinished {
+        stage: job.stage,
+        verdict: Verdict::Fail,
+        arches: Arch::ALL.to_vec(),
+        flaky_ok: false,
+        culprit_commands: names(real),
+        summary: None,
+        base: BaseReport {
+            commands: base
+                .iter()
+                .map(|c| OnBase {
+                    command: c.to_string(),
+                    text: format!("{c} on pi2"),
+                })
+                .collect(),
+            only: real.is_empty(),
+            mergeable: names(mergeable),
+        },
+    })
+}
+
+#[test]
+fn a_broken_base_strikes_nobody_and_holds_the_lanes_until_main_moves() {
+    let mut s = Sim::with_lanes(&["a", "b"]);
+    s.tick();
+    let acts = fail_with(&mut s, &[], &["aarch64: t"], &[]);
+    assert_eq!(kinds(&acts), ["queue.base-broken", "queue.base-held"]);
+    assert!(ledger(&acts)[0].contains("no strike") && ledger(&acts)[0].contains("t on pi2"));
+    assert_eq!(s.q.broken_on_main().len(), 1);
+    // Not split, not tested again on the same main, and it is said why.
+    s.tick();
+    assert!(s.jobs.is_empty());
+    for e in s.q.view().entries {
+        assert_eq!((e.state, e.strikes), (EntryState::Waiting, 0));
+        assert!(e.reason.unwrap().contains("aarch64: t"));
+    }
+    // A lane added now is tested once; the alert is not repeated.
+    s.add("c", 0);
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, names(&["c"]));
+    let acts = fail_with(&mut s, &[], &["aarch64: t"], &[]);
+    assert_eq!(kinds(&acts), ["queue.base-held"]);
+    // Adding one again asks for another try.
+    s.add("a", 0);
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, names(&["a"]));
+    fail_with(&mut s, &[], &["aarch64: t"], &[]);
+    // Main moves: all of them again, and the banner is gone.
+    s.main = sha(77);
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, names(&["a", "b"]));
+    assert!(s.q.broken_on_main().is_empty());
+}
+
+#[test]
+fn bisection_blames_only_what_the_base_does_not_fail_of() {
+    let mut s = Sim::with_lanes(&["good", "bad"]);
+    s.tick();
+    let acts = fail_with(&mut s, &["x86_64: r"], &["aarch64: t"], &[]);
+    assert!(kinds(&acts).contains(&"queue.split"), "{:?}", kinds(&acts));
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, names(&["good"]));
+    fail_with(&mut s, &[], &["aarch64: t"], &[]);
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, names(&["bad"]));
+    let acts = fail_with(&mut s, &["x86_64: r"], &["aarch64: t"], &[]);
+    let strike = records(&acts, "queue.strike")[0].clone();
+    assert_eq!(strike["commands"], serde_json::json!(["x86_64: r"]));
+    assert!(ledger(&acts)[0].contains("ALSO FAIL ON MAIN: aarch64: t"));
+    let strikes = |l: &str| {
+        let v = s.q.view().entries;
+        v.iter().find(|e| e.lane == l).unwrap().strikes
+    };
+    assert_eq!((strikes("good"), strikes("bad")), (0, 1));
+}
+
+#[test]
+fn lanes_that_may_merge_are_tested_again_without_the_others() {
+    let mut s = Sim::with_lanes(&["a", "b"]);
+    s.tick();
+    fail_with(&mut s, &[], &["aarch64: t"], &["b"]);
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, names(&["b"]));
+    let job = s.jobs.remove(0);
+    let acts = s.feed(Event::JobFinished {
+        stage: job.stage,
+        verdict: Verdict::Pass,
+        arches: Arch::ALL.to_vec(),
+        flaky_ok: false,
+        culprit_commands: vec![],
+        summary: None,
+        base: BaseReport {
+            commands: vec![OnBase {
+                command: "aarch64: t".into(),
+                text: "t on pi2".into(),
+            }],
+            only: false,
+            mergeable: vec![],
+        },
+    });
+    let line = ledger(&acts)[0].to_string();
+    assert!(
+        line.starts_with("MERGED [b ]") && line.contains("ALSO FAIL ON MAIN: t on pi2"),
+        "{line}"
+    );
+    assert_eq!(s.state("b"), EntryState::Merged);
+    // All mergeable and still failed: held, not tried for ever.
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, names(&["a"]));
+    fail_with(&mut s, &[], &["aarch64: t"], &["a"]);
+    s.tick();
+    assert!(s.jobs.is_empty());
 }

@@ -590,7 +590,12 @@ async fn run_wait_result_and_logs_with_their_exit_codes() {
     );
 
     // Flakes, artifacts and the manifest comparison.
-    assert_eq!(r.ok(&["flakes"]).await, "no flakes recorded\n");
+    // Nothing passed on a re-run, but t2 failed, and where is shown.
+    let flakes = r.ok(&["flakes"]).await;
+    assert!(flakes.starts_with("no flakes recorded\n"), "{flakes}");
+    let machines = r.ok(&["flakes", "--machines"]).await;
+    assert!(flakes.ends_with(&machines), "{flakes}");
+    assert!(machines.contains("only desktop ran it"), "{machines}");
     assert_eq!(r.ok(&["flakes", "--chronic", "--json"]).await.trim(), "[]");
     let arts = r.ok(&["artifacts"]).await;
     assert!(

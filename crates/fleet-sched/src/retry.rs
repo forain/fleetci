@@ -128,14 +128,11 @@ pub struct FlakyHost {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "choice", content = "machine", rename_all = "kebab-case")]
 pub enum FlakyHostChoice {
-    /// The host of the failed run is free.
+    /// The host of the failed run, which is free.
     SameHost(MachineId),
-    /// Another free host of the same class.
-    SameClass(MachineId),
-    /// The class has no free host: the fallback class of the arch (the Mac
-    /// for aarch64, the desktop for x86).
-    Fallback(MachineId),
-    /// Nothing else is listed: wait for the host of the failed run.
+    /// A host that has not tried the command yet.
+    OtherHost(MachineId),
+    /// The host of the failed run, once it is free.
     WaitForSameHost(MachineId),
 }
 
@@ -143,49 +140,52 @@ impl FlakyHostChoice {
     pub fn machine(&self) -> &MachineId {
         match self {
             FlakyHostChoice::SameHost(m)
-            | FlakyHostChoice::SameClass(m)
-            | FlakyHostChoice::Fallback(m)
+            | FlakyHostChoice::OtherHost(m)
             | FlakyHostChoice::WaitForSameHost(m) => m,
         }
     }
 }
 
-/// Picks the host for a re-run of a command that failed on `failed_on`: the
-/// same host if it is free, otherwise a free host of the same class,
-/// otherwise a host of the arch's fallback class (a free one first).
-/// `hosts` are the machines eligible for the command.
+/// Picks the host for a re-run of a command that failed on `failed_on`.
+///
+/// The second try stays on that host: the same thing twice tells a flake
+/// from a failure. Every later one goes to a host that has not `tried` the
+/// command, if there is one: what fails on one machine only is no fault of
+/// the commit. Hosts of the same class and of the arch's fallback class (the
+/// Mac for aarch64, the desktop for x86) come before others, which may be
+/// much slower; then free ones; then the fallback class.
+///
+/// `hosts` are the machines online and eligible for the command.
 pub fn flaky_rerun_host(
     arch: Arch,
+    failures: u32,
     failed_on: &MachineId,
+    tried: &[MachineId],
     hosts: &[FlakyHost],
     config: &SchedConfig,
 ) -> FlakyHostChoice {
     let origin = hosts.iter().find(|h| &h.id == failed_on);
-    if origin.is_some_and(|h| h.free) {
-        return FlakyHostChoice::SameHost(failed_on.clone());
-    }
-    if let Some(origin) = origin {
-        let same_class = hosts
-            .iter()
-            .filter(|h| h.free && h.class == origin.class)
-            .map(|h| &h.id)
-            .min();
-        if let Some(m) = same_class {
-            return FlakyHostChoice::SameClass(m.clone());
-        }
+    let same = || match origin {
+        Some(h) if h.free => FlakyHostChoice::SameHost(failed_on.clone()),
+        _ => FlakyHostChoice::WaitForSameHost(failed_on.clone()),
+    };
+    if failures < 2 && origin.is_some() {
+        return same();
     }
     let fallback = match arch {
         Arch::Aarch64 => &config.flaky_fallback_class_aarch64,
         Arch::X86_64 => &config.flaky_fallback_class_x86_64,
     };
-    let in_fallback = hosts
+    hosts
         .iter()
-        .filter(|h| h.class.as_str() == fallback && &h.id != failed_on);
-    // A free one first, then the lower id.
-    match in_fallback.min_by_key(|h| (!h.free, &h.id)) {
-        Some(h) => FlakyHostChoice::Fallback(h.id.clone()),
-        None => FlakyHostChoice::WaitForSameHost(failed_on.clone()),
-    }
+        .filter(|h| &h.id != failed_on && !tried.contains(&h.id))
+        .min_by_key(|h| {
+            let is_fallback = h.class.as_str() == fallback;
+            let near = is_fallback || origin.is_some_and(|o| o.class == h.class);
+            (!near, !h.free, !is_fallback, &h.id)
+        })
+        .map(|h| FlakyHostChoice::OtherHost(h.id.clone()))
+        .unwrap_or_else(same)
 }
 
 #[cfg(test)]
@@ -333,75 +333,113 @@ mod tests {
         };
         let m = |s: &str| MachineId::new(s);
         let cfg = SchedConfig::default();
-        let cases: Vec<(Arch, &str, Vec<FlakyHost>, FlakyHostChoice)> = vec![
-            // The same host is free.
+        let arm = |pi1, pi2, mac| {
+            vec![
+                h("desktop", "desktop", true),
+                h("mac", "mac", mac),
+                h("pi1", "pi", pi1),
+                h("pi2", "pi", pi2),
+            ]
+        };
+        type Case<'a> = (
+            Arch,
+            u32,
+            &'a str,
+            &'a [&'a str],
+            Vec<FlakyHost>,
+            FlakyHostChoice,
+        );
+        let cases: Vec<Case> = vec![
+            // The second try stays, also when it has to wait.
             (
                 Arch::Aarch64,
+                1,
                 "pi1",
-                vec![h("pi1", "pi", true), h("pi2", "pi", true)],
+                &["pi1"],
+                arm(true, true, true),
                 SameHost(m("pi1")),
             ),
-            // It is busy: the other Pi.
             (
                 Arch::Aarch64,
+                1,
                 "pi1",
-                vec![h("pi1", "pi", false), h("pi2", "pi", true)],
-                SameClass(m("pi2")),
+                &["pi1"],
+                arm(false, true, true),
+                WaitForSameHost(m("pi1")),
             ),
-            // Both Pis busy: the Mac for aarch64, even if it is busy too.
+            // Unless its host is gone.
             (
                 Arch::Aarch64,
+                1,
                 "pi1",
-                vec![
-                    h("pi1", "pi", false),
-                    h("pi2", "pi", false),
-                    h("mac", "mac", true),
-                    h("desktop", "desktop", true),
-                ],
-                Fallback(m("mac")),
-            ),
-            (
-                Arch::Aarch64,
-                "pi1",
-                vec![
-                    h("pi1", "pi", false),
-                    h("pi2", "pi", false),
-                    h("mac", "mac", false),
-                ],
-                Fallback(m("mac")),
-            ),
-            // x86: the laptop is busy, the desktop is the fallback.
-            (
-                Arch::X86_64,
-                "laptop",
-                vec![h("laptop", "laptop", false), h("desktop", "desktop", true)],
-                Fallback(m("desktop")),
-            ),
-            // The failed host is gone from the list (offline): straight to the fallback.
-            (
-                Arch::Aarch64,
-                "pi1",
+                &["pi1"],
                 vec![h("mac", "mac", true)],
-                Fallback(m("mac")),
+                OtherHost(m("mac")),
             ),
-            // It failed on the fallback host itself and that is busy: wait for it.
+            // The third goes elsewhere although the first host is free.
             (
                 Arch::Aarch64,
-                "mac",
-                vec![h("mac", "mac", false), h("pi1", "pi", true)],
-                WaitForSameHost(m("mac")),
+                2,
+                "pi2",
+                &["pi2"],
+                arm(true, true, true),
+                OtherHost(m("mac")),
+            ),
+            (
+                Arch::Aarch64,
+                2,
+                "pi2",
+                &["pi2"],
+                arm(true, true, false),
+                OtherHost(m("pi1")),
+            ),
+            // Not to the slow emulation because the others are busy.
+            (
+                Arch::Aarch64,
+                2,
+                "pi2",
+                &["pi2"],
+                arm(false, true, false),
+                OtherHost(m("mac")),
+            ),
+            // A host that tried it (and skipped it, say) is no other host.
+            (
+                Arch::Aarch64,
+                2,
+                "pi2",
+                &["mac", "pi2"],
+                arm(true, true, true),
+                OtherHost(m("pi1")),
+            ),
+            (
+                Arch::Aarch64,
+                2,
+                "pi2",
+                &["mac", "pi1", "pi2", "desktop"],
+                arm(true, true, true),
+                SameHost(m("pi2")),
             ),
             (
                 Arch::X86_64,
+                2,
                 "desktop",
+                &["desktop"],
+                vec![h("laptop", "laptop", false), h("desktop", "desktop", true)],
+                OtherHost(m("laptop")),
+            ),
+            // There is no other.
+            (
+                Arch::X86_64,
+                2,
+                "desktop",
+                &["desktop"],
                 vec![h("desktop", "desktop", false)],
                 WaitForSameHost(m("desktop")),
             ),
         ];
-        for (arch, failed_on, hosts, want) in cases {
-            let got = flaky_rerun_host(arch, &m(failed_on), &hosts, &cfg);
-            assert_eq!(got, want, "{arch:?} failed on {failed_on}");
-            assert_eq!(got.machine(), want.machine());
+        for (arch, failures, failed_on, tried, hosts, want) in cases {
+            let got = flaky_rerun_host(arch, failures, &m(failed_on), &ids(tried), &hosts, &cfg);
+            assert_eq!(got, want, "{arch:?} failed {failures} times on {failed_on}");
         }
     }
 }

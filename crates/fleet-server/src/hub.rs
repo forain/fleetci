@@ -122,6 +122,9 @@ pub struct Core {
     pub(crate) mq: Mutex<MqState>,
     /// When the queue last tried to bring its checkout along.
     pub(crate) checkout_tried: std::sync::Mutex<Ts>,
+    /// What fails on main without any lane, for the alerts: a copy, since
+    /// the queue is locked while git works.
+    pub(crate) main_broken: std::sync::Mutex<Vec<String>>,
     /// Free space on the server's own disks.
     pub disks: crate::disk::Watch,
     /// Serialises appends to the log store.
@@ -176,6 +179,7 @@ impl Core {
             engine: Mutex::new(Engine::default()),
             mq: Mutex::new(MqState::default()),
             checkout_tried: std::sync::Mutex::new(0),
+            main_broken: Default::default(),
             disks: Default::default(),
             log_lock: Mutex::new(()),
             delta: Default::default(),
@@ -764,6 +768,13 @@ impl Core {
         // The rest needs state that a stalled write may hold.
         if self.db.room.waiting() {
             return out;
+        }
+        for text in self.main_broken.lock().expect("not poisoned").iter() {
+            out.push(Alert {
+                level: AlertLevel::Bad,
+                machine: None,
+                text: format!("main is broken: {text}"),
+            });
         }
         out.extend(self.leg_alerts().await);
         let inner = self.inner.lock().await;

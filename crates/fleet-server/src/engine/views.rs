@@ -20,6 +20,7 @@ fn leg_view(l: &Leg) -> LegView {
         ledger: l.summary,
         verdict: l.verdict,
         note: l.note.clone(),
+        on_base: l.on_base.clone(),
     }
 }
 
