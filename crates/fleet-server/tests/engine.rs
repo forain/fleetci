@@ -1111,8 +1111,7 @@ async fn a_busy_mac_lets_an_overflow_pi_build_and_a_failed_one_goes_back() {
     f.set_plan(&["t1"]);
     // The Mac builds a commit and does not finish; pi1's first build of
     // the next commit breaks.
-    let pi_builds = Arc::new(AtomicU32::new(0));
-    let n = pi_builds.clone();
+    let n = AtomicU32::new(0);
     f.set_hook(move |m, s, r| {
         if s.kind != TaskKind::Build {
             return Do::Send;
@@ -1163,7 +1162,10 @@ async fn a_busy_mac_lets_an_overflow_pi_build_and_a_failed_one_goes_back() {
         "limited to three times its estimate: {}",
         b.timeout_s
     );
-    let ev = events_of(&f.core, "build.overflow").await;
+    // The filter takes a part of the name: `build.overflow-failed` may be
+    // there already.
+    let mut ev = events_of(&f.core, "build.overflow").await;
+    ev.retain(|e| e.kind == "build.overflow");
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].machine, Some("pi1".into()));
     assert_eq!(ev[0].detail["regular"], "mac");
@@ -1190,7 +1192,8 @@ async fn a_busy_mac_lets_an_overflow_pi_build_and_a_failed_one_goes_back() {
         "{:?}",
         f.offer_log()
     );
-    assert_eq!(pi_builds.load(Ordering::SeqCst), 1);
+    // (The first job may build its key there meanwhile: the Mac's build
+    // takes long. That is another key.)
 
     // The Mac's build ends: the Mac builds the key, the job passes, and no
     // image ever went to the Mac.

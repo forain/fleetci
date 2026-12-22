@@ -239,7 +239,14 @@ async fn until_done(
     do_ack: bool,
 ) -> (Vec<WorkerMsg>, TaskResult) {
     let mut all = Vec::new();
+    // Heartbeats go on for ever: without an end of its own this would too.
+    let end = tokio::time::Instant::now() + 3 * WAIT;
     loop {
+        assert!(
+            tokio::time::Instant::now() < end,
+            "{task} never ended: {:?}",
+            kinds(&all)
+        );
         let m = next(peer).await;
         if do_ack {
             ack(peer, &m).await;
@@ -916,7 +923,9 @@ async fn after_a_crash_without_shim_the_task_is_reaped_and_reported() {
     );
     let (mut peer, _running, last_seq) = h.accept().await;
     assert!(last_seq >= seq_before, "seq persists across restarts");
-    peer.tx.send(h.welcome(last_seq, vec![])).await.unwrap();
+    // The server has acked what it received, not what the restarted worker may
+    // have queued since: that can hold the end of the orphaned task already.
+    peer.tx.send(h.welcome(seq_before, vec![])).await.unwrap();
     let (msgs, result) = until_done(&mut peer, "j-12.t1", true).await;
     assert!(
         matches!(

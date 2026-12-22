@@ -1907,7 +1907,11 @@ async fn low_disk_collects_the_cache_but_not_pinned_keys() {
     let k2 = h.build().await;
     assert_ne!(k1, k2);
     let cache = h.cache();
-    assert!(cache.lookup(&h.id(&k1, None)).is_some() && cache.lookup(&h.id(&k2, None)).is_some());
+    assert!(cache.lookup(&h.id(&k1, None)).is_some());
+    // File times move in steps of some milliseconds: used at the same time,
+    // neither would be the older one.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(cache.lookup(&h.id(&k2, None)).is_some());
 
     // Room for the next task: the older set goes, however much is asked for;
     // the one used last stays as the base of the next transfer.
