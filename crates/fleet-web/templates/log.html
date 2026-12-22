@@ -10,14 +10,56 @@
 (function () {
   var log = document.getElementById("log"), conn = document.getElementById("conn");
   var es = new EventSource(log.dataset.stream);
+  // The rule of fleet-proto's `quiet`: warnings of rustc and cargo's progress
+  // lines are folded, errors and all other output are not.
+  var state = "text", held = "", pending = "", fold = null;
+  var progress = /^\s{2,}(Compiling|Finished|Checking|Fresh|Blocking) /;
+  var summary = /^warning: `.* generated \d+ warning/, warning = /^warning(\[.*\])?: /;
+  var place = /^ +--> /, sub = /^(note|help): /;
+  var body = /^(note: |help: |\.\.\.$|\s*\d+ +([|+\-~]|$)| +(\||=|--> |::: )| {10})/;
+  function show(text) { fold = null; log.appendChild(document.createTextNode(text)); }
+  function hide(text, isWarning) {
+    if (!fold) {
+      fold = { box: document.createElement("details"), head: document.createElement("summary"),
+        text: document.createElement("span"), lines: 0, warnings: 0 };
+      fold.box.className = "fold"; fold.box.append(fold.head, fold.text); log.appendChild(fold.box);
+    }
+    fold.lines += text.split("\n").length - 1; fold.warnings += isWarning ? 1 : 0;
+    fold.head.textContent = (fold.warnings ? fold.warnings + (fold.warnings === 1 ? " warning, " : " warnings, ") : "")
+      + fold.lines + (fold.lines === 1 ? " line" : " lines");
+    fold.text.appendChild(document.createTextNode(text));
+  }
+  function line(raw) {
+    var l = raw.replace(/[\r\n]+$/, "");
+    if (state === "head") {
+      var h = held; held = "";
+      if (place.test(l)) { state = "block"; hide(h + raw, true); return; }
+      show(h);
+    } else if (state === "block" && l === "") { state = "tail"; hide(raw); return;
+    } else if (state === "block" && body.test(l) && !progress.test(l)) { hide(raw); return;
+    } else if (state === "tail" && sub.test(l)) { state = "block"; hide(raw); return; }
+    state = "text";
+    if (summary.test(l) || progress.test(l)) hide(raw);
+    else if (warning.test(l)) { state = "head"; held = raw; }
+    else show(raw);
+  }
+  function take(text) {
+    pending += text;
+    for (var i; (i = pending.indexOf("\n")) >= 0; pending = pending.slice(i + 1)) line(pending.slice(0, i + 1));
+  }
+  function finish() {
+    if (pending) { var p = pending; pending = ""; line(p); }
+    if (held) { show(held); held = ""; }
+  }
   function atEnd() { return window.innerHeight + window.scrollY >= document.body.scrollHeight - 40; }
   es.onopen = function () { conn.textContent = "live"; conn.className = "pill ok"; };
   es.onmessage = function (e) {
     var stay = atEnd();
-    log.appendChild(document.createTextNode(JSON.parse(e.data).data));
+    take(JSON.parse(e.data).data);
     if (stay) window.scrollTo(0, document.body.scrollHeight);
   };
   es.addEventListener("end", function () {
+    finish();
     es.close(); conn.textContent = "complete"; conn.className = "pill";
     if (!log.textContent) log.textContent = "This task wrote no log.";
   });

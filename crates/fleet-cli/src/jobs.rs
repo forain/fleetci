@@ -105,6 +105,10 @@ pub enum WorkCmd {
         /// Only lines matching this regex.
         #[arg(long, value_name = "RE")]
         grep: Option<String>,
+        /// Everything as it was written, compiler warnings and cargo's
+        /// progress lines too. --grep always searches all of it.
+        #[arg(long)]
+        raw: bool,
     },
     /// Cancel a job.
     Cancel {
@@ -768,10 +772,12 @@ pub fn manifest_diff(m: &ArtifactManifest, hosts: &[String]) -> Result<Vec<Strin
 struct LineOut {
     re: Option<regex::Regex>,
     pending: String,
+    /// Without `--raw` and `--grep`: leaves out warnings.
+    quiet: Option<fleet_proto::quiet::Quiet>,
 }
 
 impl LineOut {
-    fn new(grep: Option<&str>) -> Result<Self, CliError> {
+    fn new(grep: Option<&str>, raw: bool) -> Result<Self, CliError> {
         let re = match grep {
             Some(g) => {
                 Some(regex::Regex::new(g).map_err(|e| CliError::usage(format!("--grep: {e}")))?)
@@ -779,6 +785,7 @@ impl LineOut {
             None => None,
         };
         Ok(Self {
+            quiet: (!raw && re.is_none()).then(Default::default),
             re,
             pending: String::new(),
         })
@@ -788,6 +795,12 @@ impl LineOut {
         self.pending.push_str(text);
         while let Some(i) = self.pending.find('\n') {
             let line: String = self.pending.drain(..=i).collect();
+            if let Some(q) = &mut self.quiet {
+                let mut text = String::new();
+                q.line(&line, &mut |l| text += l);
+                w(out, &text)?;
+                continue;
+            }
             if self
                 .re
                 .as_ref()
@@ -802,8 +815,18 @@ impl LineOut {
     fn finish(&mut self, out: &mut dyn Write) -> Result<(), CliError> {
         if !self.pending.is_empty() {
             let line = std::mem::take(&mut self.pending);
-            if self.re.as_ref().is_none_or(|r| r.is_match(&line)) {
+            if self.quiet.is_some() {
+                self.push(out, &format!("{line}\n"))?;
+            } else if self.re.as_ref().is_none_or(|r| r.is_match(&line)) {
                 w(out, format!("{line}\n"))?;
+            }
+        }
+        if let Some(q) = &mut self.quiet {
+            let mut text = String::new();
+            let end = q.end(&mut |l| text += l);
+            w(out, &text)?;
+            if let Some(end) = end {
+                w(out, format!("{end}\n"))?;
             }
         }
         out.flush().map_err(io_err)
@@ -930,9 +953,10 @@ pub async fn run(
             task,
             follow,
             grep,
+            raw,
         } => {
             let id = seg("job id", id)?;
-            let mut lines = LineOut::new(grep.as_deref())?;
+            let mut lines = LineOut::new(grep.as_deref(), *raw)?;
             let logs: Vec<LogInfo> = client.get(&format!("/jobs/{id}/logs"), &[]).await?;
             let task = match (task, follow) {
                 (Some(t), _) => Some(seg("task id", t)?),
@@ -1408,11 +1432,23 @@ mod tests {
     #[test]
     fn grep_filters_whole_lines_across_pieces() {
         let mut out = Vec::new();
-        let mut l = LineOut::new(Some("^ok")).unwrap();
+        let mut l = LineOut::new(Some("^ok"), false).unwrap();
         l.push(&mut out, "ok one\nfail two\no").unwrap();
         l.push(&mut out, "k three\nlast").unwrap();
         l.finish(&mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "ok one\nok three\n");
-        assert!(LineOut::new(Some("(")).is_err());
+        assert!(LineOut::new(Some("("), false).is_err());
+        // Warnings are left out, unless asked for or searched.
+        let log = "a\nwarning: unused\n --> x.rs:1:1\n  |\n\nb";
+        let mut print = |grep, raw| {
+            let (mut l, mut out) = (LineOut::new(grep, raw).unwrap(), Vec::new());
+            l.push(&mut out, log).unwrap();
+            l.finish(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let end = "1 warning, 4 lines hidden (--raw shows them)";
+        assert_eq!(print(None, false), format!("a\nb\n{end}\n"));
+        assert_eq!(print(None, true), format!("{log}\n"));
+        assert_eq!(print(Some("unused"), false), "warning: unused\n");
     }
 }
