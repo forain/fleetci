@@ -494,3 +494,59 @@ async fn a_failed_check_splits_the_batch_and_the_good_lane_merges() {
         "{log:?}"
     );
 }
+
+#[tokio::test]
+async fn warm_builds_are_compared_with_cold_ones_once_a_day() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), &["desktop", "mac", "pi1"], |c| {
+        c.queue.warm_check_hours = 24;
+    })
+    .await;
+    let bad = std::sync::Arc::new(AtomicBool::new(false));
+    let b = bad.clone();
+    r.f.set_hook(move |_, s, res| {
+        if s.env.contains_key(ENV_COMPARE) && s.kind == TaskKind::Build {
+            assert_eq!(s.key, None, "nobody may wait for its images");
+            res.artifact = None;
+            if b.load(Ordering::SeqCst) && s.requirements.arch == Arch::X86_64 {
+                res.rc = Some(98);
+                res.how = Some("warm and cold differ in 1 files: /bin/x".into());
+            }
+        }
+        Do::Send
+    });
+    // One after the other: both architectures of the one builder that has
+    // warm builds.
+    let day = async || {
+        for _ in 0..4 {
+            r.f.advance(5).await;
+            for j in r.jobs("build").await {
+                r.f.finished(&j.id).await;
+            }
+        }
+    };
+    day().await;
+    let jobs = r.jobs("build").await;
+    assert_eq!(jobs.len(), 2);
+    for j in &jobs {
+        assert_eq!(j.spec.machine, Some("desktop".into()));
+        assert_eq!((&j.spec.sha, j.verdict), (&r.base, Some(Verdict::Pass)));
+    }
+    assert_ne!(jobs[0].spec.arches, jobs[1].spec.arches);
+    assert!(r.alerts().await.is_empty());
+    // The next day one differs: told once, shown until one agrees again.
+    bad.store(true, Ordering::SeqCst);
+    r.f.advance(24 * H).await;
+    day().await;
+    assert_eq!(r.jobs("build").await.len(), 4);
+    assert_eq!(events_of(&r.f.core, "alert.warm-build").await.len(), 1);
+    let shown = r.alerts().await;
+    assert!(
+        shown[0].contains("desktop x86_64") && shown[0].contains("/bin/x"),
+        "{shown:?}"
+    );
+    bad.store(false, Ordering::SeqCst);
+    r.f.advance(24 * H).await;
+    day().await;
+    assert!(r.alerts().await.is_empty());
+}

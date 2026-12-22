@@ -47,6 +47,7 @@ esac
 sha=$(git rev-parse HEAD)
 mkdir -p target/final-$arch
 printf 'KERNEL tag=%s\n' "$(echo $sha | cut -c1-10)" > target/final-$arch/kernel
+[ -e target/stale ] && echo stale >> target/final-$arch/kernel
 [ "$FAKE_BUILD_FAULT" = stalekernel ] && echo "KERNEL tag=old" > target/final-$arch/kernel
 echo "image $arch $(cat kernel/main.rs)" > disk-$arch.img
 # the built tree: userland outputs that are no image (tests that build a variant of the tree read them)
@@ -1589,6 +1590,31 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
         // Unchanged files keep their times, or cargo builds everything.
         let t = std::fs::metadata(&same).unwrap().modified().unwrap();
         assert!(t < long_ago + Duration::from_secs(5), "written again");
+    }
+
+    // The daily comparison: both agree, then the warm one picks up an old
+    // output. Nothing is stored, and the next copy is of the cold tree.
+    if clones {
+        next(&mut h, "fn main() { compared }\n");
+        let mut c = h.spec(TaskKind::Build);
+        c.env.insert("FLEET_BUILD_COMPARE".into(), "1".into());
+        let d = h.run(c.clone()).await;
+        d.completed();
+        let how = d.result.how.clone().unwrap();
+        assert!(how.starts_with("warm and cold agree on "), "{how}");
+        assert!(d.result.artifact.is_none());
+        assert!(base.join("target/warm-marker").exists(), "the base stays");
+        write(&base.join("target/stale"), "old\n", false);
+        c.id = "j-1.t900".into();
+        let d = h.run(c).await;
+        assert_eq!(d.result.rc, Some(98), "{}", d.log);
+        let how = d.result.how.clone().unwrap();
+        assert!(
+            how.contains("differ in 1 files: target/final-x86_64/kernel"),
+            "{how}"
+        );
+        assert!(!base.join("target/stale").exists());
+        write(&base.join("target/warm-marker"), "objects\n", false);
     }
 
     // Somebody else is at work there and takes too long.

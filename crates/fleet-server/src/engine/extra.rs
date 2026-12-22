@@ -27,6 +27,19 @@ pub const STUCK_ALERT_S: i64 = 60;
 pub const NIGHTLY_ACTOR: &str = "nightly";
 const NIGHTLY_PRIORITY: i32 = -100;
 const KV_RPI5: &str = "rpi5_full";
+const KV_WARM: &str = "warm_check";
+
+/// The last comparison of a warm and a cold build, by `<machine> <arch>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct WarmCheck {
+    at: Ts,
+    sha: String,
+    job: JobId,
+    judged: bool,
+    /// What differed in the last one that said anything.
+    #[serde(default)]
+    differs: Option<String>,
+}
 
 /// A task no online machine can run.
 pub(crate) struct Stuck {
@@ -318,6 +331,15 @@ impl Core {
             .into_iter()
             .map(|s| alert(AlertLevel::Bad, format!("{} {} {}", s.job, s.leg, s.why)))
             .collect();
+        if self.cfg.queue.warm_check_hours > 0 {
+            for (what, c) in self.warm_checks().await.unwrap_or_default() {
+                if let Some(d) = c.differs {
+                    let sha = &c.sha[..c.sha.len().min(10)];
+                    let text = format!("warm build on {what} at {sha}: {d} ({})", c.job);
+                    out.push(alert(AlertLevel::Bad, text));
+                }
+            }
+        }
         if self.cfg.queue.rpi5_nightly_hours == 0 {
             return out;
         }
@@ -459,6 +481,120 @@ impl Core {
         st.failed = None;
         st.judged = false;
         self.save_rpi5_state(&st).await
+    }
+
+    /// Starts the comparison of a warm and a cold build that is due, one at a
+    /// time, and looks at how the last one ended.
+    pub async fn warm_check_pump(&self) -> Result<()> {
+        let hours = i64::from(self.cfg.queue.warm_check_hours);
+        if hours == 0 || self.cfg.queue.git_dir.is_none() {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let mut st = self.warm_checks().await?;
+        let mut open = false;
+        for (what, c) in st.iter_mut().filter(|(_, c)| !c.judged) {
+            let (verdict, how) = match self.job_rec(&c.job).await {
+                Ok(rec) => {
+                    let how = rec
+                        .tasks
+                        .values()
+                        .filter_map(|t| t.result.as_ref()?.how.clone());
+                    (rec.job.verdict, how.last().or(rec.job.note))
+                }
+                Err(_) => (Some(Verdict::Cancelled), None),
+            };
+            let Some(v) = verdict else {
+                open = true;
+                continue;
+            };
+            c.judged = true;
+            match v {
+                Verdict::Pass => c.differs = None,
+                Verdict::Fail => {
+                    let why = how.unwrap_or_else(|| "see its log".to_string());
+                    self.emit_full(
+                        "alert.warm-build",
+                        None,
+                        Some(&c.job),
+                        None,
+                        NIGHTLY_ACTOR,
+                        json!({"builder": what, "sha": c.sha, "why": why}),
+                    )
+                    .await?;
+                    c.differs = Some(why);
+                }
+                // Nothing is known; the next one says more.
+                Verdict::InfraError | Verdict::Cancelled => {}
+            }
+        }
+        let machines = self.machine_states().await;
+        let due = machines.iter().find_map(|(m, connected)| {
+            let online = *connected && m.state == MachineState::Online;
+            let arch = [Arch::X86_64, Arch::Aarch64].into_iter().find(|a| {
+                let last = st.get(&format!("{} {}", m.id, a.as_str()));
+                online
+                    && can(m, fleet_proto::WARM_CAPABILITY, Some(*a))
+                    && last.is_none_or(|c| now - c.at >= hours * 3600)
+            })?;
+            Some((m.id.clone(), arch))
+        });
+        if let (Some((machine, arch)), false) = (due, open || self.work_waits().await) {
+            let main = self.main_sha().await?;
+            let spec = JobSpec {
+                kind: JobKind::Build,
+                sha: main.clone(),
+                suites: vec![],
+                arches: vec![arch],
+                kcfg: None,
+                board: None,
+                cmdline: None,
+                machine: Some(machine.clone()),
+                checks: vec![],
+                env: BTreeMap::from([(fleet_proto::ENV_COMPARE.to_string(), "1".to_string())]),
+                priority: NIGHTLY_PRIORITY,
+                card_key: None,
+                lane: None,
+                full: false,
+                keep: false,
+            };
+            let job = self
+                .create_job(spec, NIGHTLY_ACTOR, JobMeta::default())
+                .await
+                .map_err(|e| anyhow::anyhow!("starting it: {e}"))?;
+            let what = format!("{machine} {}", arch.as_str());
+            let differs = st.remove(&what).and_then(|c| c.differs);
+            st.insert(
+                what,
+                WarmCheck {
+                    at: now,
+                    sha: main.to_string(),
+                    job: job.id,
+                    judged: false,
+                    differs,
+                },
+            );
+        }
+        let text = serde_json::to_string(&st)?;
+        if self.db.kv_get(KV_WARM).await?.as_deref() != Some(&text) {
+            self.db.kv_set(KV_WARM, &text).await?;
+        }
+        Ok(())
+    }
+
+    async fn warm_checks(&self) -> Result<BTreeMap<String, WarmCheck>> {
+        let s = self.db.kv_get(KV_WARM).await?;
+        Ok(s.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
+    }
+
+    /// A batch is open, or a task waits: no time for work of our own.
+    async fn work_waits(&self) -> bool {
+        let eng = self.engine.lock().await;
+        let waits = |t: &TaskRow| matches!(t.state, TaskState::Queued | TaskState::Blocked);
+        eng.jobs
+            .values()
+            .any(|j| j.job.spec.kind == JobKind::QueueBatch || j.tasks.values().any(waits))
     }
 
     /// Looks at the end of the last nightly build, once.

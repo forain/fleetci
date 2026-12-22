@@ -357,6 +357,11 @@ pub struct QueueSettings {
     /// Build the full Pi 5 image of main when no such build passed or was
     /// tried for this many hours. 0: never.
     pub rpi5_nightly_hours: u32,
+    /// Every builder that builds in copies of earlier trees also builds main
+    /// from nothing this often and compares the images, when no other work
+    /// waits. A difference is an alert, and the copies start over from the
+    /// tree built from nothing. 0: never.
+    pub warm_check_hours: u32,
     /// Run the failed commands of a batch on its base, on the machines they
     /// failed on, before the batch counts as failed.
     pub base_check: bool,
@@ -382,6 +387,7 @@ impl Default for QueueSettings {
             tuning: fleet_queue::QueueConfig::default(),
             push_base_ref: None,
             rpi5_nightly_hours: 0,
+            warm_check_hours: 0,
             base_check: true,
             base_check_timeout_s: 45 * 60,
             merge_base_broken: false,

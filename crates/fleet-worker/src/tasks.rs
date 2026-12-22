@@ -28,7 +28,7 @@ use crate::store::{self, ArtifactStore, HttpStore, HttpStoreCfg, StoreError};
 use crate::workspace::{CacheNeed, LineObserver, PrepareError, TaskHooks, Workspace};
 use fleet_proto::{
     Arch, ArtifactFile, ArtifactKind, ArtifactRecord, BuildKey, CommandStatus, InfraCause,
-    KeyInput, MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec,
+    KeyInput, MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec, ENV_COMPARE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -280,6 +280,11 @@ pub struct RunnerConfig {
     /// its workspace.
     #[serde(default = "d_place_wait")]
     pub warm_wait_s: u64,
+    /// Files of an image that differ between two builds of one commit, so
+    /// the comparison of warm and cold builds leaves them out. A `*` at the
+    /// end stands for anything.
+    #[serde(default)]
+    pub warm_check_ignore: Vec<String>,
     /// Commands (substring match) that need a Rust toolchain on the host.
     #[serde(default)]
     pub cargo_commands: Vec<String>,
@@ -354,6 +359,7 @@ impl RunnerConfig {
             warm_builds: None,
             warm_places: d_places(),
             warm_wait_s: d_place_wait(),
+            warm_check_ignore: Vec::new(),
             cargo_commands: Vec::new(),
             lock3: true,
             lock3_dir: None,
@@ -587,7 +593,9 @@ impl TaskHooks for RunnerHooks {
             .checks
             .keys()
             .map(|c| fleet_proto::check_capability(c));
-        boards.chain(checks).collect()
+        let warm = self.cfg.warm_builds.is_some();
+        let warm = warm.then(|| fleet_proto::WARM_CAPABILITY.to_string());
+        boards.chain(checks).chain(warm).collect()
     }
 
     fn policy(&self, policy: &MachinePolicy) {
@@ -723,6 +731,9 @@ struct Runner {
     start: String,
     /// ... and may not, because the last try in one failed.
     from_nothing: bool,
+    /// Only a comparison ([`ENV_COMPARE`]): no cache is asked or filled, and
+    /// what the last build made is kept here.
+    made: Option<BTreeMap<String, String>>,
 }
 
 /// The same command under [`crate::reap`], which watches its QEMUs.
@@ -1729,6 +1740,9 @@ impl Runner {
     /// tree is tried once more from nothing: only that failure is the
     /// commit's own.
     fn build(&mut self) -> Result<i32, Fail> {
+        if self.tf.spec.env.contains_key(ENV_COMPARE) {
+            return self.compare_builds();
+        }
         let first = self.build_once();
         let failed = !matches!(first, Ok(0));
         let no_space = matches!(first, Err((InfraCause::Enospc, _)));
@@ -1745,6 +1759,92 @@ impl Runner {
         self.place = None;
         self.from_nothing = true;
         self.build_once()
+    }
+
+    /// Builds the commit warm and cold, at the same place, and compares. When
+    /// they differ the cold tree becomes the base, and the task fails.
+    fn compare_builds(&mut self) -> Result<i32, Fail> {
+        self.made = Some(BTreeMap::new());
+        let warm_rc = self.build_once()?;
+        if !self.copied {
+            self.report.how = Some("no earlier tree: nothing to compare".into());
+            say("there is no earlier tree to build in: nothing to compare");
+            return Ok(0);
+        }
+        let how = self.start.clone();
+        let warm = self.made.replace(BTreeMap::new()).unwrap_or_default();
+        self.place = None;
+        self.from_nothing = true;
+        let cold_rc = self.build_once()?;
+        if cold_rc != 0 {
+            // The commit does not build: that says nothing about the copy.
+            self.report.how = Some("the commit does not build from nothing".into());
+            return Ok(if warm_rc == 0 { 98 } else { 0 });
+        }
+        let cold = self.made.take().unwrap_or_default();
+        let ignore = &self.tf.cfg.warm_check_ignore;
+        let ignored = |p: &str| {
+            ignore.iter().any(|i| match i.strip_suffix('*') {
+                Some(start) => p.starts_with(start),
+                None => p == i,
+            })
+        };
+        let mut differ: Vec<&String> = warm
+            .keys()
+            .chain(cold.keys())
+            .filter(|p| warm.get(*p) != cold.get(*p) && !ignored(p))
+            .collect();
+        differ.sort();
+        differ.dedup();
+        if warm_rc == 0 && differ.is_empty() {
+            let n = cold.len();
+            self.report.how = Some(format!("warm and cold agree on {n} files ({how})"));
+            say(format!("warm and cold agree on {n} files"));
+            return Ok(0);
+        }
+        let what = if warm_rc != 0 {
+            format!("the warm build failed (rc={warm_rc}), the cold one did not")
+        } else {
+            let first: Vec<&str> = differ.iter().take(10).map(|p| p.as_str()).collect();
+            let n = differ.len();
+            format!("warm and cold differ in {n} files: {}", first.join(", "))
+        };
+        for p in &differ {
+            say(format!("differs: {p}"));
+        }
+        say(what.as_str());
+        self.report.how = Some(what);
+        if let Some(p) = self.place.take() {
+            match p.keep(self.tf.spec.sha.as_str(), true) {
+                Ok(_) => say("the next builds start from the cold tree"),
+                Err(e) => say(format!("note: the cold tree is not kept: {e}")),
+            }
+        }
+        Ok(98)
+    }
+
+    /// The files to compare of what a build made, with their contents'
+    /// checksums. An image file differs with every build; the packer's list
+    /// of the files in it (`<image>.files`) speaks for it.
+    fn made_files(&self, tree: &Path, rels: &[String]) -> Result<BTreeMap<String, String>, Fail> {
+        let mut out = BTreeMap::new();
+        for rel in rels {
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            if name.ends_with(".files") {
+                let text = std::fs::read(tree.join(rel)).map_err(|e| io_fail("file list", e))?;
+                for line in String::from_utf8_lossy(&text).lines() {
+                    // The path is the last field; what precedes it is mode,
+                    // owner, size and checksum.
+                    let (rest, path) = line.rsplit_once('\t').unwrap_or(("", line));
+                    out.insert(path.to_string(), rest.to_string());
+                }
+            } else if !name.contains(".img") && !name.starts_with("initrd-") {
+                let h =
+                    fleet_delta::hash_file(&tree.join(rel)).map_err(|e| io_fail("compare", e))?;
+                out.insert(rel.clone(), h.sha256);
+            }
+        }
+        Ok(out)
     }
 
     fn artifact_id(&self, key: &BuildKey) -> Result<ArtifactId, Fail> {
@@ -1854,8 +1954,10 @@ impl Runner {
             Some(h) => h,
             None => {
                 let h = self.hold_artifact(&id)?;
-                if let Some(rc) = self.build_cached(&id)? {
-                    return Ok(rc);
+                if self.made.is_none() {
+                    if let Some(rc) = self.build_cached(&id)? {
+                        return Ok(rc);
+                    }
                 }
                 h
             }
@@ -2001,6 +2103,10 @@ impl Runner {
                 return Ok(96);
             }
         }
+        if self.made.is_some() {
+            self.made = Some(self.made_files(&tree, &rels)?);
+            return Ok(0);
+        }
         // Into the cache: files, sha256 of what was stored, `.complete` last.
         let staged = self.cache.stage(&self.guard, &id).map_err(cache_fail)?;
         let mut recs = Vec::new();
@@ -2033,6 +2139,10 @@ impl Runner {
         if let Some(p) = self.place.take() {
             // Before the upload: the next build need not wait for that.
             let main = self.tf.spec.env.contains_key("FLEET_MAIN");
+            if self.from_nothing {
+                // The same commit failed in a copy of the base.
+                let _ = p.drop_base();
+            }
             match p.keep(self.tf.spec.sha.as_str(), main) {
                 Ok(true) => say("the next builds start from this tree"),
                 Ok(false) => say("the next builds start from main's tree"),
@@ -2759,6 +2869,7 @@ pub fn run_with_store(task_file: &Path, store: Option<Box<dyn ArtifactStore>>) -
         copied: false,
         start: String::new(),
         from_nothing: false,
+        made: None,
     };
     say(format!(
         "{kind:?} task {} attempt {} at {} for {}",

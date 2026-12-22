@@ -484,6 +484,8 @@ impl Core {
         match spec.kind {
             JobKind::LaneRun | JobKind::QueueBatch | JobKind::Soak => {}
             JobKind::Build if spec.board.is_some() => {}
+            // The daily comparison of a warm and a cold build.
+            JobKind::Build if compares(&spec) && spec.machine.is_some() => {}
             JobKind::CargoCheck if !spec.checks.is_empty() => {}
             other => {
                 return Err(EngineError::Usage(format!(
@@ -544,7 +546,7 @@ impl Core {
             leg.kcfg = spec.kcfg.clone();
             leg.board = spec.board.clone();
             // A board image is never booted in QEMU (design 8.2): build only.
-            leg.build_only = spec.board.is_some();
+            leg.build_only = spec.board.is_some() || compares(&spec);
             if spec.board.as_deref() == Some("rpi5") {
                 leg.leg = LEG_RPI5_BUILD.to_string();
             }
@@ -885,6 +887,10 @@ impl Core {
         let eng = self.engine.lock().await;
         (eng.speeds.clone(), eng.history.clone())
     }
+}
+
+fn compares(spec: &JobSpec) -> bool {
+    spec.env.contains_key(fleet_proto::ENV_COMPARE)
 }
 
 /// The commands of each leg that failed for good or were skipped without

@@ -117,7 +117,11 @@ pub fn fake_info(id: &str) -> MachineInfo {
         has_cargo: cargo,
         // Set up for the Pi 5 checks and images.
         capabilities: if id == "desktop" {
-            vec!["check:rpi5".into(), "board:rpi5".into()]
+            vec![
+                "check:rpi5".into(),
+                "board:rpi5".into(),
+                "warm-builds".into(),
+            ]
         } else {
             vec![]
         },

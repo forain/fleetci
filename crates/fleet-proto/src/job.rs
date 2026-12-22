@@ -172,6 +172,13 @@ pub const ENV_CHECK: &str = "FLEET_CHECK";
 /// the commit the batch was merged onto.
 pub const ENV_BASE: &str = "FLEET_BASE";
 
+/// Environment variable of a build that is only a comparison: the commit is
+/// built in a copy of an earlier tree and once more from nothing, and the
+/// files of both images are compared. Nothing is stored.
+pub const ENV_COMPARE: &str = "FLEET_BUILD_COMPARE";
+/// The capability of a worker that builds in copies of earlier trees.
+pub const WARM_CAPABILITY: &str = "warm-builds";
+
 /// The capability a worker reports for a configured check.
 pub fn check_capability(name: &str) -> String {
     format!("check:{name}")
@@ -322,6 +329,9 @@ impl TaskSpec {
             TaskKind::Check => Some(check_capability(
                 self.env.get(ENV_CHECK).map_or("", String::as_str),
             )),
+            TaskKind::Build if self.env.contains_key(ENV_COMPARE) => {
+                Some(WARM_CAPABILITY.to_string())
+            }
             TaskKind::Build => self.board.as_deref().map(board_capability),
             _ => None,
         }

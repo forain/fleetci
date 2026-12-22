@@ -12,7 +12,7 @@ use fleet_proto::LedgerSummary;
 use fleet_proto::{
     Arch, CommandResult, CommandStatus, Exclusive, HeldImages, InfraCause, Job, JobId, JobState,
     KeyInput, MachineId, MachineState, PlannedCommand, ServerMsg, TaskId, TaskKind, TaskOutcome,
-    TaskResult, TaskState, Ts, Verdict, WorkerMsg,
+    TaskResult, TaskState, Ts, Verdict, WorkerMsg, ENV_COMPARE,
 };
 use fleet_sched::estimate::task_history_name;
 use fleet_sched::ledger::{CommandVerdict, LedgerOutcome, ShardReport};
@@ -501,7 +501,9 @@ impl Core {
                 .await?;
             return Ok(());
         }
-        self.record_durations(eng, &t, &result, now).await?;
+        if !t.spec.env.contains_key(ENV_COMPARE) {
+            self.record_durations(eng, &t, &result, now).await?;
+        }
         self.learn_disk(eng, &t, now).await?;
         match t.spec.kind {
             TaskKind::Plan => self.on_plan_done(eng, &t, &result, now).await,
@@ -829,6 +831,11 @@ impl Core {
             let mut b = self.new_task(job, TaskKind::Build, &leg_name, now);
             b.spec.board = board;
             b.spec.key = Some(key);
+            if b.spec.env.contains_key(ENV_COMPARE) {
+                // It leaves no images: nobody may wait for them.
+                b.spec.key = None;
+                b.spec.requirements.pin = job.job.spec.machine.clone();
+            }
             let id = b.spec.id.clone();
             job.legs.get_mut(&leg_name).expect("leg exists").build_task = Some(id);
             self.add_task(eng, b).await?;

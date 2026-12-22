@@ -203,6 +203,12 @@ impl Place {
         }
     }
 
+    /// The base is no good: a build failed in a copy of it and not from
+    /// nothing.
+    pub fn drop_base(&self) -> io::Result<()> {
+        remove(&self.base())
+    }
+
     /// The build was good. Its tree becomes the base of the next ones, if it
     /// is the better one; true if it did.
     pub fn keep(mut self, sha: &str, main: bool) -> io::Result<bool> {

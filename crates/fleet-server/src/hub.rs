@@ -644,6 +644,9 @@ impl Core {
             tracing::error!("merge queue step failed: {e:#}");
         }
         self.tell_stuck_tasks().await?;
+        if let Err(e) = self.warm_check_pump().await {
+            tracing::error!("comparison of warm and cold builds failed: {e:#}");
+        }
         if let Err(e) = self.nightly_pump().await {
             tracing::error!("nightly board build step failed: {e:#}");
         }
