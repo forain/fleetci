@@ -1240,7 +1240,11 @@ async fn a_task_leaves_nothing_in_tmp_and_touches_nothing_else_there() {
 fn how_an_orphaned_qemu_ended_is_reported() {
     let t = tempfile::tempdir().unwrap();
     let qemu = t.path().join("qemu-system-x86_64");
-    std::fs::copy("/bin/sleep", &qemu).unwrap();
+    // A script goes by its own name. (A copy of `sleep` does not everywhere:
+    // it can be one program for all tools, which goes by the name it has.)
+    std::fs::write(&qemu, "#!/bin/sh\nsleep \"$1\" &\nwait\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
     let run = |script: &str| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_fleet-worker"))
             .args(["reap", "--", "sh", "-c", script])
@@ -1254,7 +1258,7 @@ fn how_an_orphaned_qemu_ended_is_reported() {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
-    let daemon = r#"p=$( ( "$Q" 30 >/dev/null 2>&1 & echo $! ) ); sleep 1.5;"#;
+    let daemon = r#"p=$( ( "$Q" 5 >/dev/null 2>&1 & echo $! ) ); sleep 1.5;"#;
     let (rc, out) = run(&format!(
         "{daemon} kill -SEGV $p; sleep 0.3; echo end; exit 3"
     ));
