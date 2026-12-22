@@ -251,6 +251,8 @@ pub struct ExecOpts {
     pub use_scope: bool,
     /// The worker binary, used as exec shim (see [`crate::shim`]).
     pub shim: Option<PathBuf>,
+    /// Tasks may dump core; else their limit is 0.
+    pub core_dumps: bool,
     /// Time between TERM and KILL.
     pub kill_grace: Duration,
     /// How often the output file is read.
@@ -482,6 +484,24 @@ fn spawn_task(
         // A process group of its own: the unit of supervision everywhere.
         .process_group(0)
         .kill_on_drop(false);
+    if !a.opts.core_dumps {
+        // Only the soft limit: a test that wants a dump can raise its own.
+        // SAFETY: two system calls on a local variable, allowed after fork.
+        unsafe {
+            cmd.pre_exec(|| {
+                use nix::libc;
+                let mut l = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_CORE, &mut l) == 0 {
+                    l.rlim_cur = 0;
+                    libc::setrlimit(libc::RLIMIT_CORE, &l);
+                }
+                Ok(())
+            });
+        }
+    }
     cmd.spawn()
 }
 

@@ -49,6 +49,7 @@ mem_reserve_min_mb     = 4096   # ... and 4 GB
 psi_mem_some_avg10_max = 10.0   # percent
 psi_io_full_avg10_max  = 5.0    # percent
 load_per_cpu_max       = 1.5
+system_disk_min_mb     = 5120   # free on / and for temporary files (or a tenth of a small disk)
 overflow_limit_factor  = 3.0    # an overflow build is taken back after this many times its estimate
 snapshot_max_age_s     = 90
 shard_target_s         = 720.0  # 12 minutes
@@ -71,6 +72,13 @@ flaky_fallback_class_x86_64  = "desktop"
 command = "example-heavy-suite"
 class   = "pi"
 reason  = "example entry: needs more memory than a Pi has"
+
+# The server's own disks: the state directory with the database, the artifact
+# store and temporary files.
+[disk]
+warn_gb    = 10.0   # below: an alert on the start page
+stop_gb    = 5.0    # below: no uploads, and no builds that would upload
+reserve_mb = 64     # given up when the database finds its disk full; 0: none
 
 # The farm scripts' lock directory (design 20), while scripts and FleetCI
 # share machines. A machine whose kinds are held (`<kind>.<n>/pid` of a live

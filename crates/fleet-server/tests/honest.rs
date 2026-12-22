@@ -833,3 +833,133 @@ async fn no_shard_is_sent_for_images_a_machine_dropped() {
     assert_eq!(f.finished(&again.id).await.verdict, Some(Verdict::Pass));
     assert_eq!(builds(&f), 2, "built again before the shard was sent");
 }
+
+// ---- the server's own disk
+
+/// The database cannot write for a while. Everything waits, nothing is
+/// lost, no worker is dropped, and the server still answers.
+#[tokio::test]
+async fn a_full_disk_under_the_database_is_survived() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::TestShard => Do::Hold,
+        _ => Do::Send,
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let (m, shard) = f
+        .offer_where("a shard", |_, s| s.kind == TaskKind::TestShard)
+        .await;
+    let room = f.core.db().room.clone();
+    room.pretend_full.store(true, Ordering::SeqCst);
+    // The result arrives and cannot be stored.
+    f.release(&m, &shard.id);
+    let mut waited = false;
+    for _ in 0..200 {
+        waited |= room.waiting();
+        if waited {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(waited, "a write waits for room");
+    // Two minutes later everybody seems to have been silent.
+    f.clock.advance(120);
+    let core = f.core.clone();
+    let tick = tokio::spawn(async move { core.tick().await });
+    let h = tokio::time::timeout(Duration::from_secs(5), get(&f.core, "/api/v1/health")).await;
+    let h = h.expect("it answers meanwhile");
+    assert_eq!(h.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(h.text.contains("disk is full"), "{}", h.text);
+    // A client that gives up waiting has not half changed anything.
+    let body = serde_json::json!({"kind": "lane-run", "ref": SHA_B, "arches": ["x86_64"]});
+    let body = body.to_string();
+    let call = post(&f.core, "/api/v1/jobs", &body);
+    let gone = tokio::time::timeout(Duration::from_millis(300), call).await;
+    assert!(gone.is_err());
+    room.pretend_full.store(false, Ordering::SeqCst);
+    tick.await.unwrap().unwrap();
+    f.set_hook(|_, _, _| Do::Send);
+    for (m, s) in f.offers_of(&job.id, TaskKind::TestShard) {
+        f.release(&m, &s.id);
+    }
+    f.beat().await;
+    f.core.tick().await.unwrap();
+    let jobs: Vec<Job> = get(&f.core, "/api/v1/jobs").await.parse();
+    assert_eq!(jobs.len(), 2);
+    for j in &jobs {
+        let done = f.finished(&j.id).await;
+        assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    }
+    for gone in ["machine.disconnected", "machine.offline", "task.lost"] {
+        assert!(events_of(&f.core, gone).await.is_empty(), "{gone}");
+    }
+    // What is stored is whole: a new server reads the same.
+    let res = f.result(&job.id).await;
+    let cfg = f.core.config().clone();
+    let again = Fleet::start_with(tmp.path(), cfg, &[], T0 + 500).await;
+    assert_eq!(again.result(&job.id).await.ledger, res.ledger);
+}
+
+#[tokio::test]
+async fn a_nearly_full_disk_is_told_early_and_stops_uploads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    f.set_plan(&["t1"]);
+    let free = Arc::new(AtomicU32::new(20 * 1024));
+    let n = free.clone();
+    f.core
+        .disks
+        .set_probe(move |_| Some(n.load(Ordering::SeqCst).into()));
+    let alerts = || async {
+        f.core
+            .alerts()
+            .await
+            .iter()
+            .map(|a| a.text.clone())
+            .collect::<Vec<_>>()
+    };
+    f.advance(5).await;
+    assert!(alerts().await.is_empty());
+    free.store(8 * 1024, Ordering::SeqCst);
+    for _ in 0..3 {
+        f.advance(5).await;
+    }
+    let told = alerts().await;
+    assert!(told[0].contains("8.0 GB free"), "{told:?}");
+    let events = events_of(&f.core, "alert.server-disk").await.len();
+    assert_eq!(events, 3, "once for each of the three places");
+    let start = get(&f.core, "/").await.text;
+    assert!(start.contains("8.0 GB free"), "on the start page");
+
+    // pi1 needs its images from the store: that build waits, and says so.
+    free.store(4 * 1024, Ordering::SeqCst);
+    f.advance(5).await;
+    let job = f
+        .submit(serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["aarch64"], "machine": "pi1"}))
+        .await;
+    let mut waits = Vec::new();
+    for _ in 0..200 {
+        let d = detail_of(&f, &job).await;
+        waits = d.tasks.iter().flat_map(|t| t.waits.clone()).collect();
+        if waits
+            .iter()
+            .any(|w| w.contains("room on the server's disk"))
+        {
+            break;
+        }
+        f.core.schedule().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        waits
+            .iter()
+            .any(|w| w.contains("room on the server's disk")),
+        "{waits:?}"
+    );
+    assert!(f.offers_of(&job.id, TaskKind::Build).is_empty());
+    free.store(20 * 1024, Ordering::SeqCst);
+    f.advance(5).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    assert!(alerts().await.is_empty());
+}

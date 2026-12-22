@@ -169,6 +169,37 @@ pub fn lookup(pid: i32) -> Option<ProcSample> {
     imp::one(pid)
 }
 
+/// The arguments of a process, joined by blanks.
+pub fn command_line(pid: i32) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        let data = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let text = String::from_utf8_lossy(&data).replace('\0', " ");
+        return Some(text.trim_end().to_string());
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// The arguments of every process, one line each.
+pub fn command_lines() -> String {
+    if cfg!(target_os = "linux") {
+        let all = list_processes().unwrap_or_default();
+        return all
+            .iter()
+            .filter_map(|p| command_line(p.pid))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    std::process::Command::new("ps")
+        .args(["-axww", "-o", "command="])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
 /// Changes on every boot. A recorded task from another boot is gone.
 pub fn boot_id() -> String {
     imp::boot_id()

@@ -561,6 +561,7 @@ pub(crate) async fn put_delta(
 ) -> Result<Response, ApiFail> {
     let addr = Addr::parse(&key, &arch, &board)?;
     let who = core.artifact_peer(&peer)?;
+    crate::artifacts::room_for_upload(&core)?;
     let (path, dir) = file_target(&core, &addr, &rel)?;
     let started = std::time::Instant::now();
     let busy = core.delta.busy(&dir).await?;

@@ -818,6 +818,7 @@ impl Sim {
                     mem_used_mb: used.min(mem_mb),
                     mem_free_mb: mem_mb.saturating_sub(used),
                     swap_used_mb: 0,
+                    system_disks: vec![],
                     disks: vec![DiskFree {
                         root: "/farm".to_string(),
                         free_mb: 200 * 1024,

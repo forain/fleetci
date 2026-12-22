@@ -640,6 +640,26 @@ fn io_fail(what: &str, e: std::io::Error) -> Fail {
     }
 }
 
+/// How long an upload waits for a server whose disk is nearly full.
+const NO_SPACE_WAIT: Duration = Duration::from_secs(1800);
+
+/// The built images are here and good: a full server disk is no reason to
+/// lose them. An upload goes on where it was refused.
+fn when_there_is_room(
+    mut upload: impl FnMut() -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let end = Instant::now() + NO_SPACE_WAIT;
+    loop {
+        match upload() {
+            Err(StoreError::Status(507, why)) if Instant::now() < end => {
+                say(format!("the server takes no upload now: {why}; waiting"));
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            r => return r,
+        }
+    }
+}
+
 fn store_fail(what: &str, e: StoreError) -> Fail {
     match e {
         StoreError::Mismatch(m) => (InfraCause::ImageMismatch, format!("{what}: {m}")),
@@ -655,6 +675,34 @@ struct Runner {
     store_override: Option<Box<dyn ArtifactStore>>,
     /// Held while this task uses the host's kept build tree.
     tree_lock: Option<nix::fcntl::Flock<std::fs::File>>,
+}
+
+/// The same command under [`crate::reap`], which watches its QEMUs.
+fn reaped(cmd: Command) -> Command {
+    // On Linux also right when the program was replaced since it started.
+    let exe = if cfg!(target_os = "linux") {
+        Ok(PathBuf::from("/proc/self/exe"))
+    } else {
+        std::env::current_exe()
+    };
+    let Ok(exe) = exe else {
+        return cmd;
+    };
+    let mut out = Command::new(exe);
+    out.arg("reap")
+        .arg("--")
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => out.env(k, v),
+            None => out.env_remove(k),
+        };
+    }
+    if let Some(d) = cmd.get_current_dir() {
+        out.current_dir(d);
+    }
+    out
 }
 
 /// One child with its output forwarded line by line.
@@ -1767,14 +1815,16 @@ impl Runner {
     fn built(&mut self, id: &ArtifactId, rec: ArtifactRecord) -> Result<i32, Fail> {
         if self.tf.spec.upload {
             let store = self.store()?;
-            store::upload_with(
-                store.as_ref(),
-                id,
-                &self.cache.files_dir(id),
-                Some(&self.cache.index_dir(id)),
-                &rec,
-                &mut |l| say(l),
-            )
+            when_there_is_room(|| {
+                store::upload_with(
+                    store.as_ref(),
+                    id,
+                    &self.cache.files_dir(id),
+                    Some(&self.cache.index_dir(id)),
+                    &rec,
+                    &mut |l| say(l),
+                )
+            })
             .map_err(|e| store_fail("upload", e))?;
             drop(store);
         }
@@ -2141,7 +2191,7 @@ impl Runner {
         }
         self.wait_for_lock3()?;
         let tag = self.run_id(&format!("-g{n}"));
-        let mut cmd = self.harness_cmd(tree, &tag, &args, true);
+        let mut cmd = reaped(self.harness_cmd(tree, &tag, &args, true));
         self.child_env(&mut cmd, &tag);
         say(format!(
             "boot group {}/{total} ({}): {} command(s){}",

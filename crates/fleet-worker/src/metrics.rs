@@ -17,6 +17,8 @@ pub struct HostSample {
     pub mem_free_mb: u64,
     pub swap_used_mb: u64,
     pub disks: Vec<DiskFree>,
+    /// `/` and the directories of temporary files ([`system_disks`]).
+    pub system_disks: Vec<DiskFree>,
     pub temp_c: Option<f32>,
     pub throttled: Option<u32>,
     pub on_ac: Option<bool>,
@@ -152,6 +154,31 @@ pub fn disk_free(root: &Path) -> Option<DiskFree> {
     })
 }
 
+/// `/` and the places temporary files go to, once per file system. A
+/// read-only one cannot fill up, and one that holds a farm root is reported
+/// with that.
+pub fn system_disks(farm_roots: &[PathBuf]) -> Vec<DiskFree> {
+    use nix::sys::statvfs::{statvfs, FsFlags};
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    let mut seen: Vec<u64> = farm_roots.iter().filter_map(|r| dev(r)).collect();
+    let mut out = Vec::new();
+    for p in [
+        PathBuf::from("/"),
+        PathBuf::from(crate::tmpfiles::DIR),
+        std::env::temp_dir(),
+    ] {
+        let Some(d) = dev(&p).filter(|d| !seen.contains(d)) else {
+            continue;
+        };
+        seen.push(d);
+        if statvfs(&p).is_ok_and(|s| !s.flags().contains(FsFlags::ST_RDONLY)) {
+            out.extend(disk_free(&p));
+        }
+    }
+    out
+}
+
 /// What the sampler needs to know about the host's role.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MetricsCfg {
@@ -259,6 +286,7 @@ mod imp {
             }
             s.psi = psi();
             s.disks = cfg.farm_roots.iter().filter_map(|r| disk_free(r)).collect();
+            s.system_disks = system_disks(&cfg.farm_roots);
             if cfg.is_pi {
                 s.temp_c = pi_temp();
                 s.throttled = pi_throttled();
@@ -363,6 +391,7 @@ mod imp {
                 mem_free_mb: self.sys.available_memory() / mb,
                 swap_used_mb: self.sys.used_swap() / mb,
                 disks: cfg.farm_roots.iter().filter_map(|r| disk_free(r)).collect(),
+                system_disks: system_disks(&cfg.farm_roots),
                 temp_c: None,
                 throttled: None,
                 on_ac: on_ac(),
@@ -398,6 +427,7 @@ mod imp {
         pub fn sample(&mut self, cfg: &MetricsCfg) -> HostSample {
             HostSample {
                 disks: cfg.farm_roots.iter().filter_map(|r| disk_free(r)).collect(),
+                system_disks: system_disks(&cfg.farm_roots),
                 ..Default::default()
             }
         }

@@ -15,6 +15,7 @@ use crate::health::{
 use crate::metrics::MetricsCfg;
 use crate::outbox::Outbox;
 use crate::scrub::Scrubber;
+use crate::tmpfiles;
 use crate::transport::{Connection, Connector};
 use crate::workspace::{self, CacheNeed, NoHooks, TaskHooks, Workspace};
 use fleet_proto::{
@@ -57,6 +58,11 @@ pub struct WorkerOptions {
     /// a worker restart with their exit status; without it, tasks found
     /// running after a restart are stopped and reported as `worker-lost`.
     pub shim: Option<PathBuf>,
+    /// Tasks may dump core.
+    pub core_dumps: bool,
+    /// Where the harness leaves files by fixed name, to be cleaned up after
+    /// each task ([`crate::tmpfiles`]). `None`: nothing is.
+    pub tmp_dir: Option<PathBuf>,
     /// Time between TERM and KILL.
     pub kill_grace: Duration,
     pub heartbeat: Duration,
@@ -82,6 +88,8 @@ impl WorkerOptions {
             is_laptop: false,
             scope: ScopeMode::Never,
             shim: None,
+            core_dumps: false,
+            tmp_dir: None,
             kill_grace: Duration::from_secs(10),
             heartbeat: Duration::from_secs(fleet_proto::HEARTBEAT_S),
             probe_every: Duration::from_secs(30),
@@ -184,6 +192,7 @@ struct Active {
 struct Finished {
     task: TaskId,
     dir: PathBuf,
+    attempt: u32,
     keep: bool,
 }
 
@@ -339,6 +348,7 @@ impl Worker {
             machine: MachineId::new(opts.name.clone()),
             use_scope,
             shim: opts.shim.clone(),
+            core_dumps: opts.core_dumps,
             kill_grace: opts.kill_grace,
             log_poll: opts.log_poll,
         };
@@ -417,6 +427,7 @@ impl Worker {
                 self.finished.push(Finished {
                     task,
                     dir,
+                    attempt: rec.spec.attempt,
                     keep: rec.spec.keep,
                 });
                 continue;
@@ -451,6 +462,7 @@ impl Worker {
                     self.finished.push(Finished {
                         task,
                         dir,
+                        attempt: rec.spec.attempt,
                         keep: rec.spec.keep,
                     });
                 }
@@ -524,6 +536,7 @@ impl Worker {
             mem_free_mb: s.mem_free_mb,
             swap_used_mb: s.swap_used_mb,
             disks: s.disks.clone(),
+            system_disks: s.system_disks.clone(),
             temp_c: s.temp_c,
             throttled: s.throttled,
             on_ac: s.on_ac,
@@ -790,6 +803,7 @@ impl Worker {
                     self.finished.push(Finished {
                         task,
                         dir: a.dir.clone(),
+                        attempt: a.rec.spec.attempt,
                         keep: a.rec.spec.keep,
                     });
                 }
@@ -808,6 +822,7 @@ impl Worker {
         for f in ready {
             let guard = self.guard.clone();
             let kept_dir = self.opts.state_dir.join(KEPT_DIR);
+            let tmp_dir = self.opts.tmp_dir.clone();
             tokio::task::spawn_blocking(move || {
                 let manifest = f.dir.join(exec::MANIFEST_FILE);
                 if f.keep {
@@ -824,8 +839,17 @@ impl Worker {
                         to.set_extension("manifest.json");
                         let _ = std::fs::rename(&manifest, to);
                     }
-                } else if let Err(e) = Workspace::remove(&guard, &manifest) {
-                    tracing::warn!(task = %f.task, "workspace not removed: {e}");
+                } else {
+                    if let Err(e) = Workspace::remove(&guard, &manifest) {
+                        tracing::warn!(task = %f.task, "workspace not removed: {e}");
+                    }
+                    // The task has ended and its result is delivered.
+                    if let Some(dir) = &tmp_dir {
+                        let n = tmpfiles::remove_run(dir, f.task.as_str(), f.attempt);
+                        if n > 0 {
+                            tracing::info!(task = %f.task, "removed {n} temporary file(s)");
+                        }
+                    }
                 }
                 // The worker's own state, in its own state directory.
                 if let Err(e) = std::fs::remove_dir_all(&f.dir) {
@@ -833,6 +857,41 @@ impl Worker {
                 }
             });
         }
+    }
+
+    /// Temporary files of attempts that ended without this worker noticing:
+    /// it crashed, or an older one did not clean up.
+    fn collect_orphans(&self) {
+        let Some(dir) = self.opts.tmp_dir.clone() else {
+            return;
+        };
+        let mut known: std::collections::BTreeSet<String> = self
+            .active
+            .values()
+            .map(|a| tmpfiles::run_id(a.rec.spec.id.as_str(), a.rec.spec.attempt))
+            .collect();
+        known.extend(
+            self.finished
+                .iter()
+                .map(|f| tmpfiles::run_id(f.task.as_str(), f.attempt)),
+        );
+        // Tasks somebody asked to keep.
+        let kept = std::fs::read_dir(self.opts.state_dir.join(KEPT_DIR));
+        for e in kept.into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stem = name.trim_end_matches(".manifest.json");
+            if let Some((task, n)) = stem.rsplit_once(".a") {
+                if let Ok(n) = n.parse() {
+                    known.insert(tmpfiles::run_id(task, n));
+                }
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let n = tmpfiles::remove_orphans(&dir, &known, tmpfiles::ORPHAN_AGE);
+            if n > 0 {
+                tracing::info!("removed {n} temporary file(s) of earlier tasks");
+            }
+        });
     }
 
     /// Cuts the worker's own artifact cache down when the disk is low, or
@@ -903,6 +962,7 @@ impl Worker {
         connector: C,
         mut shutdown: Shutdown,
     ) -> anyhow::Result<()> {
+        self.collect_orphans();
         let mut backoff = Backoff::new(self.opts.backoff_min, self.opts.backoff_max);
         let mut link = Link::Down {
             connector,

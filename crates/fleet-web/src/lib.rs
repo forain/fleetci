@@ -387,6 +387,20 @@ fn card(m: &MachineInput, now: Ts) -> CardVm {
             },
         });
     }
+    // `/` and temporary files, only when they get short.
+    for d in s.system_disks.iter().filter(|d| d.free_mb < 10 * 1024) {
+        let used = d.total_mb.saturating_sub(d.free_mb);
+        let short = d.free_mb < (5 * 1024).min(d.total_mb / 10);
+        if d.total_mb < 50 * 1024 && !short {
+            continue;
+        }
+        c.disks.push(BarVm {
+            label: d.root.clone(),
+            pct: ratio_pct(used, d.total_mb),
+            text: format!("{} free of {}", fmt_mb(d.free_mb), fmt_mb(d.total_mb)),
+            class: if short { "bad" } else { "warn" },
+        });
+    }
     let mut temp = Vec::new();
     if let Some(t) = s.temp_c {
         temp.push(format!("{t:.0} °C"));
@@ -645,6 +659,7 @@ mod tests {
             mem_used_mb: 8 * 1024,
             mem_free_mb: 24 * 1024,
             swap_used_mb: 0,
+            system_disks: vec![],
             disks: vec![DiskFree {
                 root: "/farm".into(),
                 free_mb: 10 * 1024,

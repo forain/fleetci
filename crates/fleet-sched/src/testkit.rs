@@ -67,6 +67,7 @@ fn host(
                 mem_used_mb: mem_mb / 5,
                 mem_free_mb: mem_mb - mem_mb / 5,
                 swap_used_mb: 0,
+                system_disks: vec![],
                 disks: vec![DiskFree {
                     root: "/farm".to_string(),
                     free_mb: 200 * 1024,

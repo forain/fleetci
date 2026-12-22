@@ -21,6 +21,10 @@ pub struct SchedConfig {
     pub psi_mem_some_avg10_max: f32,
     /// PSI io `full avg10` must stay below this, percent (7.2.2: 5).
     pub psi_io_full_avg10_max: f32,
+    /// Nothing starts on a host with less free space than this, in MB, on
+    /// `/` or where temporary files go. On a small file system a tenth of
+    /// its size is enough.
+    pub system_disk_min_mb: u64,
     /// load1 must stay below `cpus` times this (7.2.2: 1.5).
     pub load_per_cpu_max: f64,
     /// A snapshot older than this is not trusted for admission (section 9: 90 s).
@@ -203,6 +207,7 @@ impl Default for SchedConfig {
             mem_reserve_min_mb: 4096,
             psi_mem_some_avg10_max: 10.0,
             psi_io_full_avg10_max: 5.0,
+            system_disk_min_mb: 5 * 1024,
             load_per_cpu_max: 1.5,
             snapshot_max_age_s: 90,
             shard_target_s: 720.0,

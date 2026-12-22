@@ -631,6 +631,7 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
+ "nix",
  "rcgen",
  "regex",
  "rustls",

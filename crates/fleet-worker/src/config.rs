@@ -48,6 +48,11 @@ pub struct WorkerConfig {
     /// Seconds between TERM and KILL when a task is stopped.
     #[serde(default = "default_grace")]
     pub kill_grace_s: u64,
+    /// Let programs of tasks dump core. Off by default: a QEMU that crashes
+    /// at its exit would fill the system disk with dumps. How a QEMU died
+    /// is in the task's log either way.
+    #[serde(default)]
+    pub core_dumps: bool,
     /// Host settings of the real task kinds (plan, build, test, fetch).
     /// Without this table the worker only runs tasks that carry an argv.
     #[serde(default)]
@@ -147,6 +152,7 @@ impl WorkerConfig {
         o.is_pi = self.is_pi;
         o.is_laptop = self.is_laptop;
         o.scope = self.systemd_scope;
+        o.core_dumps = self.core_dumps;
         o.kill_grace = std::time::Duration::from_secs(self.kill_grace_s);
         o
     }

@@ -26,6 +26,12 @@ enum Cmd {
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
+    /// Internal: run the harness and see how its QEMUs end (see `reap`).
+    #[command(hide = true)]
+    Reap {
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
     /// Internal: run a plan, build, fetch or test task (see `tasks`).
     #[command(hide = true)]
     RunTask { task_file: PathBuf },
@@ -35,6 +41,9 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if let Some(Cmd::ExecShim { rc_file, argv }) = &cli.cmd {
         std::process::exit(fleet_worker::shim::run(rc_file, argv));
+    }
+    if let Some(Cmd::Reap { argv }) = &cli.cmd {
+        std::process::exit(fleet_worker::reap::run(argv));
     }
     if let Some(Cmd::RunTask { task_file }) = &cli.cmd {
         std::process::exit(fleet_worker::tasks::run(task_file));
@@ -49,6 +58,7 @@ fn main() -> anyhow::Result<()> {
     let cfg = WorkerConfig::load(&path)?;
     let connector = WsConnector::new(&cfg.server_url, cfg.tls_files()?, cli.insecure)?;
     let mut opts = cfg.options();
+    opts.tmp_dir = Some(fleet_worker::tmpfiles::DIR.into());
     // The binary doubles as exec shim, so tasks survive a worker restart.
     opts.shim = std::env::current_exe().ok();
     if let Some(exe) = &opts.shim {

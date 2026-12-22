@@ -34,7 +34,7 @@ toml.workspace = true
 regex = "1.12"
 sha2 = "0.10"
 fastrand = "2.3"
-nix = { version = "0.30", features = ["signal", "fs", "process"] }
+nix = { version = "0.30", features = ["signal", "fs", "process", "user"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }

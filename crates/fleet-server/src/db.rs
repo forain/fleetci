@@ -24,6 +24,8 @@ pub const IDEMPOTENCY_KEEP_S: i64 = 7 * 24 * 3600;
 #[derive(Clone)]
 pub struct Db {
     pub(crate) pool: SqlitePool,
+    /// What writes do when the disk is full.
+    pub room: std::sync::Arc<crate::disk::Room>,
 }
 
 /// The runtime columns of a `machines` row: what must survive a restart.
@@ -95,7 +97,8 @@ impl Db {
             .await
             .with_context(|| format!("opening database {}", path.display()))?;
         MIGRATOR.run(&pool).await.context("applying migrations")?;
-        Ok(Self { pool })
+        let room = std::sync::Arc::new(crate::disk::Room::new(path));
+        Ok(Self { pool, room })
     }
 
     pub async fn close(&self) {
@@ -173,36 +176,40 @@ impl Db {
             Some(i) => Some(serde_json::to_string(i)?),
             None => None,
         };
-        sqlx::query(
-            "UPDATE machines SET info = ?2, last_seen = ?3, online = ?4, offline_since = ?5,
+        crate::durable!(
+            self,
+            sqlx::query(
+                "UPDATE machines SET info = ?2, last_seen = ?3, online = ?4, offline_since = ?5,
                     offline_alerted = ?6, drained = ?7, drain_reason = ?8, quarantined = ?9,
                     quarantine_reason = ?10, needs_upgrade = ?11, away_reason = ?12
              WHERE name = ?1",
-        )
-        .bind(name.as_str())
-        .bind(info)
-        .bind(row.last_seen)
-        .bind(row.online)
-        .bind(row.offline_since)
-        .bind(row.offline_alerted)
-        .bind(row.drain_reason.is_some())
-        .bind(row.drain_reason.as_deref())
-        .bind(row.quarantine_reason.is_some())
-        .bind(row.quarantine_reason.as_deref())
-        .bind(row.needs_upgrade)
-        .bind(row.away_reason.as_deref())
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(name.as_str())
+            .bind(info.as_deref())
+            .bind(row.last_seen)
+            .bind(row.online)
+            .bind(row.offline_since)
+            .bind(row.offline_alerted)
+            .bind(row.drain_reason.is_some())
+            .bind(row.drain_reason.as_deref())
+            .bind(row.quarantine_reason.is_some())
+            .bind(row.quarantine_reason.as_deref())
+            .bind(row.needs_upgrade)
+            .bind(row.away_reason.as_deref())
+            .execute(&self.pool)
+        )?;
         Ok(())
     }
 
     /// Only the heartbeat time: the hot path of every heartbeat.
     pub async fn touch_machine(&self, name: &MachineId, ts: Ts) -> Result<()> {
-        sqlx::query("UPDATE machines SET last_seen = ?2 WHERE name = ?1")
-            .bind(name.as_str())
-            .bind(ts)
-            .execute(&self.pool)
-            .await?;
+        crate::durable!(
+            self,
+            sqlx::query("UPDATE machines SET last_seen = ?2 WHERE name = ?1")
+                .bind(name.as_str())
+                .bind(ts)
+                .execute(&self.pool)
+        )?;
         Ok(())
     }
 
@@ -210,12 +217,14 @@ impl Db {
 
     /// Stores a heartbeat sample under the server's receive time.
     pub async fn insert_snapshot(&self, received: Ts, snap: &Snapshot) -> Result<()> {
-        sqlx::query("INSERT OR REPLACE INTO snapshots (machine, ts, data) VALUES (?1, ?2, ?3)")
-            .bind(snap.machine.as_str())
-            .bind(received)
-            .bind(serde_json::to_string(snap)?)
-            .execute(&self.pool)
-            .await?;
+        crate::durable!(
+            self,
+            sqlx::query("INSERT OR REPLACE INTO snapshots (machine, ts, data) VALUES (?1, ?2, ?3)")
+                .bind(snap.machine.as_str())
+                .bind(received)
+                .bind(serde_json::to_string(snap)?)
+                .execute(&self.pool)
+        )?;
         Ok(())
     }
 
@@ -268,23 +277,27 @@ impl Db {
         let cut_keep = now - SNAPSHOT_KEEP_S;
         let cut_full = (now - SNAPSHOT_FULL_RES_S).div_euclid(60) * 60;
         let from = thin_from.max(cut_keep).div_euclid(60) * 60;
-        sqlx::query("DELETE FROM snapshots WHERE ts < ?1")
-            .bind(cut_keep)
-            .execute(&self.pool)
-            .await?;
+        crate::durable!(
+            self,
+            sqlx::query("DELETE FROM snapshots WHERE ts < ?1")
+                .bind(cut_keep)
+                .execute(&self.pool)
+        )?;
         if from < cut_full {
-            sqlx::query(
-                "DELETE FROM snapshots
+            crate::durable!(
+                self,
+                sqlx::query(
+                    "DELETE FROM snapshots
                  WHERE ts >= ?1 AND ts < ?2
                    AND (machine, ts) NOT IN (
                        SELECT machine, MIN(ts) FROM snapshots
                        WHERE ts >= ?1 AND ts < ?2
                        GROUP BY machine, ts / 60)",
-            )
-            .bind(from)
-            .bind(cut_full)
-            .execute(&self.pool)
-            .await?;
+                )
+                .bind(from)
+                .bind(cut_full)
+                .execute(&self.pool)
+            )?;
         }
         Ok(cut_full)
     }
@@ -293,7 +306,7 @@ impl Db {
 
     /// Appends one audit event and returns it with its id.
     pub async fn append_event(&self, ev: NewEvent) -> Result<Event> {
-        let res = sqlx::query(
+        let res = crate::durable!(self, sqlx::query(
             "INSERT INTO events (ts, type, machine, job, task, actor, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(ev.ts)
@@ -303,8 +316,7 @@ impl Db {
         .bind(ev.task.as_ref().map(|m| m.as_str()))
         .bind(&ev.actor)
         .bind(serde_json::to_string(&ev.detail)?)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(Event {
             id: res.last_insert_rowid() as u64,
             ts: ev.ts,
@@ -377,7 +389,7 @@ impl Db {
         kind: &str,
         msg: &str,
     ) -> Result<bool> {
-        let res = sqlx::query(
+        let res = crate::durable!(self, sqlx::query(
             "INSERT OR IGNORE INTO worker_seq (machine, seq, received, kind, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(machine.as_str())
@@ -385,8 +397,7 @@ impl Db {
         .bind(received)
         .bind(kind)
         .bind(msg)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(res.rows_affected() == 1)
     }
 
@@ -448,7 +459,7 @@ impl Db {
         created: Ts,
         resp: &StoredResponse,
     ) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT OR IGNORE INTO idempotency (key, method, path, actor, status, body, created)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
@@ -459,16 +470,17 @@ impl Db {
         .bind(resp.status as i64)
         .bind(&resp.body)
         .bind(created)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
     pub async fn purge_idempotency(&self, now: Ts) -> Result<()> {
-        sqlx::query("DELETE FROM idempotency WHERE created < ?1")
-            .bind(now - IDEMPOTENCY_KEEP_S)
-            .execute(&self.pool)
-            .await?;
+        crate::durable!(
+            self,
+            sqlx::query("DELETE FROM idempotency WHERE created < ?1")
+                .bind(now - IDEMPOTENCY_KEEP_S)
+                .execute(&self.pool)
+        )?;
         Ok(())
     }
 }

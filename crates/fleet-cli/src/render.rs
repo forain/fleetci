@@ -281,7 +281,7 @@ pub fn machine_detail(m: &MachineView, now: Ts) -> String {
                 },
             );
         }
-        for d in &s.disks {
+        for d in s.disks.iter().chain(&s.system_disks) {
             kv(
                 "disk",
                 format!("{}  {} free of {}", d.root, gb(d.free_mb), gb(d.total_mb)),

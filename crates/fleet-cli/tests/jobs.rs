@@ -67,6 +67,7 @@ fn snapshot(now: Ts) -> Snapshot {
         mem_used_mb: 4_000,
         mem_free_mb: 60_000,
         swap_used_mb: 0,
+        system_disks: vec![],
         disks: vec![DiskFree {
             root: "/farm/desktop".into(),
             free_mb: 400_000,

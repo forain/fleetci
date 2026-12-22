@@ -105,6 +105,10 @@ pub(crate) struct Inner {
     pub(crate) next_generation: u64,
 }
 
+/// How long after a write that waited for disk space silence of a worker
+/// is not held against it: the time it is offline after.
+const STALL_GRACE: std::time::Duration = std::time::Duration::from_secs(OFFLINE_AFTER_S);
+
 /// The server core: config, database, clock and the live machine registry.
 pub struct Core {
     pub(crate) cfg: ServerConfig,
@@ -118,6 +122,8 @@ pub struct Core {
     pub(crate) mq: Mutex<MqState>,
     /// When the queue last tried to bring its checkout along.
     pub(crate) checkout_tried: std::sync::Mutex<Ts>,
+    /// Free space on the server's own disks.
+    pub disks: crate::disk::Watch,
     /// Serialises appends to the log store.
     pub(crate) log_lock: Mutex<()>,
     /// Delta transfers of the artifact store.
@@ -170,6 +176,7 @@ impl Core {
             engine: Mutex::new(Engine::default()),
             mq: Mutex::new(MqState::default()),
             checkout_tried: std::sync::Mutex::new(0),
+            disks: Default::default(),
             log_lock: Mutex::new(()),
             delta: Default::default(),
             events_tx,
@@ -206,7 +213,7 @@ impl Core {
         self.change_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    async fn emit(
+    pub(crate) async fn emit(
         &self,
         kind: &str,
         machine: Option<&MachineId>,
@@ -551,8 +558,13 @@ impl Core {
     /// Periodic work: offline detection, the 30-minute alert, retention.
     /// Driven by the server's timer; tests call it after moving the clock.
     pub async fn tick(&self) -> Result<()> {
+        if let Err(e) = self.check_disks().await {
+            tracing::error!("disk watch: {e:#}");
+        }
         let now = self.clock.now();
-        {
+        // While writes had to wait for space, heartbeats waited behind
+        // them: nobody was silent.
+        if !self.db.room.stalled_within(STALL_GRACE) {
             let mut inner = self.inner.lock().await;
             let ids: Vec<MachineId> = inner.machines.keys().cloned().collect();
             for id in ids {
@@ -748,7 +760,12 @@ impl Core {
     /// What the UI banner and `/health` show right now.
     pub async fn alerts(&self) -> Vec<Alert> {
         let now = self.clock.now();
-        let mut out = self.leg_alerts().await;
+        let mut out = self.disk_alerts();
+        // The rest needs state that a stalled write may hold.
+        if self.db.room.waiting() {
+            return out;
+        }
+        out.extend(self.leg_alerts().await);
         let inner = self.inner.lock().await;
         for (id, m) in &inner.machines {
             let name = id.to_string();
@@ -802,6 +819,21 @@ impl Core {
     pub async fn health(&self) -> Health {
         let db_ok = self.db.ping().await.is_ok();
         let alerts = self.alerts().await;
+        if self.db.room.waiting() {
+            // Answer without the state a stalled write may hold.
+            return Health {
+                ok: false,
+                now: self.clock.now(),
+                started: self.started,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                proto: PROTO_VERSION,
+                db_ok,
+                machines_total: self.cfg.machines.len(),
+                machines_online: 0,
+                workers_connected: 0,
+                alerts,
+            };
+        }
         let inner = self.inner.lock().await;
         Health {
             ok: db_ok,

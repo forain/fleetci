@@ -579,6 +579,10 @@ impl Core {
                 if t.state != TaskState::Queued || is_bound(t) != bound {
                     continue;
                 }
+                // It could not deliver what it builds.
+                if t.spec.upload && self.uploads_stopped().is_some() {
+                    continue;
+                }
                 let mut excluded = t.meta.excluded.clone();
                 for m in &legacy {
                     if !excluded.contains(m) {

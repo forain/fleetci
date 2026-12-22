@@ -59,6 +59,7 @@ fn snapshot(id: &str, cpu: f32) -> Snapshot {
         mem_used_mb: 2048,
         mem_free_mb: 6144,
         swap_used_mb: 0,
+        system_disks: vec![],
         disks: vec![
             DiskFree {
                 root: "/farm/a".into(),

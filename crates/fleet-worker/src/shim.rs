@@ -13,16 +13,10 @@ pub const RC_SPAWN_FAILED: i32 = 127;
 
 /// Runs `argv`, waits for it, records its status in `rc_file` and returns it.
 pub fn run(rc_file: &Path, argv: &[String]) -> i32 {
-    let Some((prog, args)) = argv.split_first() else {
+    if argv.is_empty() {
         return 2;
-    };
-    let rc = match Command::new(prog).args(args).status() {
-        Ok(st) => exit_code(&st),
-        Err(e) => {
-            eprintln!("exec-shim: cannot start {prog}: {e}");
-            RC_SPAWN_FAILED
-        }
-    };
+    }
+    let rc = run_plain(argv);
     let tmp = rc_file.with_extension("tmp");
     if std::fs::write(&tmp, format!("{rc}\n"))
         .and_then(|_| std::fs::rename(&tmp, rc_file))
@@ -31,6 +25,20 @@ pub fn run(rc_file: &Path, argv: &[String]) -> i32 {
         eprintln!("exec-shim: cannot record the exit status");
     }
     rc
+}
+
+/// Runs `argv` and waits for it.
+pub fn run_plain(argv: &[String]) -> i32 {
+    let Some((prog, args)) = argv.split_first() else {
+        return 2;
+    };
+    match Command::new(prog).args(args).status() {
+        Ok(st) => exit_code(&st),
+        Err(e) => {
+            eprintln!("exec-shim: cannot start {prog}: {e}");
+            RC_SPAWN_FAILED
+        }
+    }
 }
 
 /// The exit code, or 128 + signal number for a signalled process.

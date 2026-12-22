@@ -85,6 +85,9 @@ pub struct ServerConfig {
     /// only. Default: `queue.git_dir`.
     #[serde(default)]
     pub source_git_dir: Option<PathBuf>,
+    /// When the server's own disks run full.
+    #[serde(default)]
+    pub disk: crate::disk::DiskConfig,
     /// The farm scripts' locks, honoured until the scripts are retired
     /// (design 20).
     #[serde(default)]
@@ -458,6 +461,10 @@ impl ServerConfig {
             artifacts: ArtifactConfig::default(),
             source_git_dir: None,
             legacy_locks: Default::default(),
+            disk: crate::disk::DiskConfig {
+                reserve_mb: 0,
+                ..Default::default()
+            },
         }
     }
 
@@ -594,6 +601,10 @@ impl ServerConfig {
                 "queue.mode = {:?} needs queue.git_dir",
                 self.queue.mode.as_str()
             );
+        }
+        let d = &self.disk;
+        if !(d.stop_gb >= 0.0 && d.warn_gb >= d.stop_gb) {
+            bail!("[disk]: want 0 <= stop_gb <= warn_gb");
         }
         if self
             .queue

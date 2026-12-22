@@ -246,6 +246,8 @@ impl Core {
             } else if t.state == TaskState::Blocked {
                 let on: Vec<&str> = t.spec.depends_on.iter().map(|d| d.as_str()).collect();
                 lines.push(format!("{} to end", on.join(", ")));
+            } else if let Some(why) = self.uploads_stopped().filter(|_| t.spec.upload) {
+                lines.push(format!("room on the server's disk: {why}"));
             } else if let Some(w) = eng.waiting.get(t.id()) {
                 let mut by_reason: Vec<(String, Vec<&str>)> = Vec::new();
                 for (m, why) in &w.why {

@@ -390,6 +390,18 @@ fn parse_range(v: &str, size: u64) -> Option<(u64, u64)> {
     (start <= end).then_some((start, end))
 }
 
+/// Refuses an upload while the disk is nearly full.
+pub(crate) fn room_for_upload(core: &Core) -> Result<(), ApiFail> {
+    match core.uploads_stopped() {
+        Some(why) => Err(ApiFail::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "no-space",
+            why,
+        )),
+        None => Ok(()),
+    }
+}
+
 async fn put_file(
     State(core): State<Arc<Core>>,
     Extension(peer): Extension<Peer>,
@@ -399,6 +411,7 @@ async fn put_file(
 ) -> Result<Response, ApiFail> {
     let addr = Addr::parse(&key, &arch, &board)?;
     core.artifact_peer(&peer)?;
+    room_for_upload(&core)?;
     let (path, dir) = file_target(&core, &addr, &rel)?;
     // An interrupted delta may still be putting its last blocks in place.
     drop(core.delta.busy(&dir).await?);

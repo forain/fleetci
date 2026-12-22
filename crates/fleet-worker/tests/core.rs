@@ -71,10 +71,18 @@ impl Harness {
         o.greeting_timeout = Duration::from_secs(10);
         o.disk_floor_gb = 0;
         o.shim = self.shim.clone();
+        o.tmp_dir = Some(self.tmp_dir());
         if let Some(h) = &self.hooks {
             o.hooks = h.clone();
         }
         o
+    }
+
+    /// Stands for `/tmp`.
+    fn tmp_dir(&self) -> PathBuf {
+        let d = self.farm.parent().unwrap().join("tmp");
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 
     /// Starts a worker process-equivalent on the same state directory.
@@ -1178,4 +1186,92 @@ async fn a_shard_keeps_all_its_results_across_restarts() {
         }
         assert_eq!(log.matches("=== ").count(), 6, "{log}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_leaves_nothing_in_tmp_and_touches_nothing_else_there() {
+    let mut h = Harness::new().await;
+    h.crash().await;
+    let tmp = h.tmp_dir();
+    let old = tmp.join("leandros-fleet-j-1-t9-a1-g0-root.img");
+    let other = tmp.join("leandros-rf-farm-serial.log");
+    for p in [&old, &other] {
+        std::fs::write(p, "x").unwrap();
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        let hours = Duration::from_secs(3 * 3600);
+        f.set_modified(std::time::SystemTime::now() - hours)
+            .unwrap();
+    }
+    h.start().await;
+    let mut peer = h.connect().await;
+    eventually("what a crash left is gone", || !old.exists()).await;
+    let script =
+        "d=$1; for n in serial.log ssh; do echo x > $d/leandros-fleet-j-20-t1-a1-g0-$n; done; \
+                  ulimit -S -c";
+    let mut s = spec(
+        "j-20.t1",
+        &["sh", "-c", script, "sh", tmp.to_str().unwrap()],
+    );
+    s.timeout_s = 60;
+    peer.tx.send(offer(s)).await.unwrap();
+    let running = tmp.join("leandros-fleet-j-21-t1-a1-g0-serial.log");
+    std::fs::write(&running, "x").unwrap();
+    let (msgs, _) = until_done(&mut peer, "j-20.t1", true).await;
+    let log: String = msgs
+        .iter()
+        .filter_map(|m| match m {
+            WorkerMsg::Log { data, .. } => Some(data.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(log, "0\n", "no core dumps");
+    eventually("the task's files are gone", || {
+        !tmp.join("leandros-fleet-j-20-t1-a1-g0-ssh").exists()
+            && !tmp.join("leandros-fleet-j-20-t1-a1-g0-serial.log").exists()
+    })
+    .await;
+    assert!(running.exists() && other.exists());
+}
+
+/// A program named like a QEMU, started the way the harness does it: its
+/// parent is gone when it ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn how_an_orphaned_qemu_ended_is_reported() {
+    let t = tempfile::tempdir().unwrap();
+    let qemu = t.path().join("qemu-system-x86_64");
+    std::fs::copy("/bin/sleep", &qemu).unwrap();
+    let run = |script: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fleet-worker"))
+            .args(["reap", "--", "sh", "-c", script])
+            .env("Q", &qemu)
+            // The group is what belongs to the task.
+            .env("LEANDROS_RUN_ID", "no-such-run")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let daemon = r#"p=$( ( "$Q" 30 >/dev/null 2>&1 & echo $! ) ); sleep 1.5;"#;
+    let (rc, out) = run(&format!(
+        "{daemon} kill -SEGV $p; sleep 0.3; echo end; exit 3"
+    ));
+    assert_eq!(rc, Some(3), "{out}");
+    let died = out.find("[fleet-runner] QEMU died under its test: qemu-system-x86 (pid ");
+    assert!(died.is_some() && out.contains("SIGSEGV"), "{out}");
+    assert!(died < out.find("end"), "told when it happens: {out}");
+    // It ended by itself, or because the harness stops it.
+    let (_, out) = run(&format!(
+        "{daemon} sh -c 'sleep 0.6; :' driver.py stop & sleep 1.8; {daemon} echo"
+    ));
+    assert!(!out.contains("QEMU"), "{out}");
+    let stop = "sh -c 'kill -SEGV $1; sleep 0.5' driver.py $p stop";
+    let (rc, out) = run(&format!("{daemon} {stop}"));
+    assert_eq!(rc, Some(0));
+    assert!(
+        out.contains("QEMU crashed in its cleanup") && !out.contains("died under"),
+        "{out}"
+    );
 }

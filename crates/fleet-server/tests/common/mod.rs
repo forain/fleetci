@@ -108,6 +108,7 @@ pub fn snapshot(id: &str, cpu: f32, flags: Vec<HealthFlag>) -> Snapshot {
         mem_used_mb: 1000,
         mem_free_mb: 7000,
         swap_used_mb: 0,
+        system_disks: vec![],
         disks: vec![DiskFree {
             root: format!("/farm/{id}"),
             free_mb: 50_000,

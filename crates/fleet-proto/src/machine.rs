@@ -212,6 +212,11 @@ pub struct Snapshot {
     pub mem_free_mb: u64,
     pub swap_used_mb: u64,
     pub disks: Vec<DiskFree>,
+    /// Other file systems the host's tasks depend on: `/` and where
+    /// temporary files go. Not listed: read-only ones, and those a farm
+    /// root is on.
+    #[serde(default)]
+    pub system_disks: Vec<DiskFree>,
     /// Pi only.
     #[serde(default)]
     pub temp_c: Option<f32>,

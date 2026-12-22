@@ -171,6 +171,8 @@ pub struct LedgerParser {
     pub signs: Signs,
     /// The command the harness is retrying, and its failed runs so far.
     retrying: Option<(String, u32)>,
+    /// A QEMU a signal ended since the last row ([`crate::reap::DIED`]).
+    died: Option<String>,
 }
 
 impl LedgerParser {
@@ -179,6 +181,11 @@ impl LedgerParser {
         let line = line.trim_end_matches(['\r', '\n']);
         if line.starts_with("=== ") {
             let mut row = parse_row(line)?;
+            if let Some(d) = self.died.take() {
+                if !matches!(row.status, CommandStatus::Ok | CommandStatus::Skip) {
+                    row.detail.get_or_insert(d);
+                }
+            }
             // The harness counts the failed runs only when the last one
             // passed (`flake=`); its retry lines tell them in every case.
             if let Some((name, n)) = self.retrying.take() {
@@ -188,6 +195,13 @@ impl LedgerParser {
             }
             self.rows.push(row.clone());
             return Some(row);
+        }
+        if let Some((_, what)) = line.split_once(crate::reap::DIED) {
+            if line.starts_with("[fleet-runner] ") {
+                let what = what.trim_start_matches([':', ' ']);
+                self.died = Some(format!("QEMU died: {what}"));
+                return None;
+            }
         }
         if let Some(c) = retry_re().captures(line) {
             self.retrying = Some((c[1].to_string(), c[2].parse().unwrap_or(1)));
@@ -563,6 +577,34 @@ mod tests {
         );
         assert_eq!(of(&[Ok, Timeout], 3).0, Timeout);
         assert!(merge_runs(vec![], 3).is_none());
+    }
+
+    #[test]
+    fn a_dead_qemu_is_named_with_the_command_that_failed_for_it() {
+        let mut p = LedgerParser::default();
+        let died = "[fleet-runner] QEMU died under its test: qemu-system-aarch64 (pid 7), SIGSEGV";
+        assert!(p.feed(died).is_none());
+        let r = p.feed("=== /bin/x: RC=1 [ok, 1.0s] fails=1 x").unwrap();
+        let what = "QEMU died: qemu-system-aarch64 (pid 7), SIGSEGV";
+        assert_eq!(r.detail.as_deref(), Some(what));
+        // Not with a pass, not with the next one, and a crash in the
+        // cleanup is nobody's failure.
+        p.feed(died);
+        assert_eq!(
+            p.feed("=== /bin/y: RC=0 [ok, 1.0s] fails=0")
+                .unwrap()
+                .detail,
+            None
+        );
+        p.feed(
+            "[fleet-runner] QEMU crashed in its cleanup: qemu-system-x86_64 (pid 8), SIGSEGV; x",
+        );
+        assert_eq!(
+            p.feed("=== /bin/z: RC=1 [ok, 1.0s] fails=1 z")
+                .unwrap()
+                .detail,
+            None
+        );
     }
 
     #[test]

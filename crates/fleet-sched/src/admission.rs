@@ -74,6 +74,12 @@ pub enum Inadmissible {
         free_mb: i64,
         need_mb: i64,
     },
+    /// `/` or the place of temporary files is nearly full.
+    SystemDisk {
+        root: String,
+        free_mb: u64,
+        need_mb: u64,
+    },
     Load {
         load1: f32,
         limit: f32,
@@ -135,6 +141,16 @@ impl std::fmt::Display for Inadmissible {
                 "lacks disk: {:.1} GB free, {:.1} GB needed with its reserve",
                 gb(free_mb),
                 gb(need_mb)
+            ),
+            Inadmissible::SystemDisk {
+                root,
+                free_mb,
+                need_mb,
+            } => write!(
+                f,
+                "has {:.1} GB free on {root}, less than {:.1} GB",
+                *free_mb as f64 / 1024.0,
+                *need_mb as f64 / 1024.0
             ),
             Inadmissible::Load { load1, limit } => {
                 write!(f, "is loaded ({load1:.1}, limit {limit:.0})")
@@ -222,6 +238,7 @@ pub fn free_mem_mb(host: &HostState, adjust: &Adjust) -> i64 {
 /// - PSI mem `some avg10` and io `full avg10` under their limits, where the
 ///   host has PSI;
 /// - free disk on the work root at least the task's disk plus the host's floor;
+/// - free space on `/` and for temporary files, where the host reports it;
 /// - load1 below cpus x 1.5;
 /// - guests within `max_guests` (halved when thermal), builds within
 ///   `max_parallel_builds`;
@@ -294,6 +311,17 @@ pub fn admit(
         return Err(Inadmissible::Disk { free_mb, need_mb });
     }
 
+    for d in &snap.system_disks {
+        let need = config.system_disk_min_mb.min(d.total_mb / 10);
+        if d.free_mb < need {
+            return Err(Inadmissible::SystemDisk {
+                root: d.root.clone(),
+                free_mb: d.free_mb,
+                need_mb: need,
+            });
+        }
+    }
+
     if !adjust.ignore_load {
         let limit = (f64::from(info.cpus) * config.load_per_cpu_max) as f32;
         if snap.load1 >= limit {
@@ -349,6 +377,26 @@ mod tests {
 
     fn adm(spec: &TaskSpec, host: &HostState) -> Result<(), Inadmissible> {
         admit(spec, host, &Adjust::default(), &SchedConfig::default(), NOW)
+    }
+
+    #[test]
+    fn a_full_system_disk_stops_new_work() {
+        // (free, total, admitted): 5 GB, or a tenth of a small one.
+        for (free, total, ok) in [
+            (5 * 1024, 400_000, true),
+            (5 * 1024 - 1, 400_000, false),
+            (900, 8_000, true),
+            (700, 8_000, false),
+        ] {
+            let mut h = desktop();
+            snap(&mut h).system_disks = vec![DiskFree {
+                root: "/".into(),
+                free_mb: free,
+                total_mb: total,
+            }];
+            let r = adm(&shard("t", Arch::X86_64, &["a"]).spec, &h);
+            assert_eq!(r.is_ok(), ok, "{free} of {total}: {r:?}");
+        }
     }
 
     #[test]

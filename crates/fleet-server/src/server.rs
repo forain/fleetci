@@ -15,9 +15,31 @@ pub const TICK_EVERY: Duration = Duration::from_secs(5);
 
 /// The HTTP application of the client listener: `/api/v1` and the web UI.
 pub fn app(core: Arc<Core>) -> Router {
+    let api =
+        crate::api::router(core.clone()).layer(axum::middleware::from_fn(finish_what_was_begun));
     Router::new()
-        .nest("/api/v1", crate::api::router(core.clone()))
+        .nest("/api/v1", api)
         .merge(crate::ui::router(core))
+}
+
+/// A client that hangs up would stop the handler at its next await, also in
+/// the middle of a change: likely when a write waits for disk space. So a
+/// call that can change something runs to its end on its own.
+async fn finish_what_was_begun(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    match tokio::spawn(next.run(req)).await {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::error!("an API call failed: {e}");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// A started server. Dropping it does not stop the tasks; call

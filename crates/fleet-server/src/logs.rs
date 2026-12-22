@@ -69,22 +69,28 @@ impl Core {
         let fresh = &bytes[skip.min(bytes.len())..];
         let at = offset.max(row.bytes);
         let path = self.log_dir().join(&row.path);
-        let fresh_owned = fresh.to_vec();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
+        loop {
+            let (path, data) = (path.clone(), fresh.to_vec());
+            let write = move || -> std::io::Result<()> {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)?;
+                f.seek(SeekFrom::Start(at))?;
+                f.write_all(&data)
+            };
+            match tokio::task::spawn_blocking(write).await? {
+                // At the same offset again once there is room.
+                Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+                    self.db.room.make_room(&e.to_string()).await;
+                }
+                r => break r.with_context(|| format!("writing the log of {task}"))?,
             }
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
-            f.seek(SeekFrom::Start(at))?;
-            f.write_all(&fresh_owned)?;
-            Ok(())
-        })
-        .await??;
+        }
         row.lines += fresh.iter().filter(|b| **b == b'\n').count() as u64;
         row.bytes = end;
         self.db.save_log_row(&row, now).await?;

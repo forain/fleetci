@@ -125,37 +125,41 @@ impl Db {
     }
 
     pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
         )
         .bind(key)
         .bind(value)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
     pub async fn kv_del(&self, key: &str) -> Result<()> {
-        sqlx::query("DELETE FROM kv WHERE key = ?1")
-            .bind(key)
-            .execute(&self.pool)
-            .await?;
+        crate::durable!(
+            self,
+            sqlx::query("DELETE FROM kv WHERE key = ?1")
+                .bind(key)
+                .execute(&self.pool)
+        )?;
         Ok(())
     }
 
     /// Several keys in one transaction.
     pub async fn kv_set_many(&self, pairs: &[(&str, String)]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        for (k, v) in pairs {
-            sqlx::query(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
-            )
-            .bind(k)
-            .bind(v)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
+        let all = || async {
+            let mut tx = self.pool.begin().await?;
+            for (k, v) in pairs {
+                sqlx::query(
+                    "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
+                )
+                .bind(k)
+                .bind(v)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await
+        };
+        crate::durable!(self, all())?;
         Ok(())
     }
 
@@ -163,13 +167,19 @@ impl Db {
     pub async fn next_job_id(&self) -> Result<JobId> {
         // One statement: a read followed by a write in one deferred
         // transaction can lose its snapshot to another writer.
-        let next: String = sqlx::query_scalar(
-            "INSERT INTO kv (key, value) VALUES ('next_job', '2')
+        // All rows are read, not one: the statement commits after its last
+        // row, and an error of that (a full disk) would go unseen, with the
+        // same id given out twice.
+        let next: Vec<String> = crate::durable!(
+            self,
+            sqlx::query_scalar(
+                "INSERT INTO kv (key, value) VALUES ('next_job', '2')
              ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
              RETURNING value",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+            )
+            .fetch_all(&self.pool)
+        )?;
+        let next = next.first().context("no job id")?;
         let n: u64 = next.parse::<u64>().unwrap_or(2).saturating_sub(1);
         Ok(JobId::new(format!("j-{n:06}")))
     }
@@ -177,7 +187,7 @@ impl Db {
     // ---------------------------------------------------------------- jobs
 
     pub async fn save_job(&self, job: &Job, meta: &JobMeta) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT INTO jobs (id, kind, sha, spec, state, verdict, requested_by, card_key, lane,
                                priority, keep, created, started, finished, note, meta)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
@@ -200,26 +210,27 @@ impl Db {
         .bind(job.finished)
         .bind(job.note.as_deref())
         .bind(serde_json::to_string(meta)?)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
     pub async fn save_leg(&self, job: &JobId, leg: &Leg) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO job_legs (job_id, leg, data) VALUES (?1, ?2, ?3)
+        crate::durable!(
+            self,
+            sqlx::query(
+                "INSERT INTO job_legs (job_id, leg, data) VALUES (?1, ?2, ?3)
              ON CONFLICT (job_id, leg) DO UPDATE SET data = ?3",
-        )
-        .bind(job.as_str())
-        .bind(&leg.leg)
-        .bind(serde_json::to_string(leg)?)
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(job.as_str())
+            .bind(&leg.leg)
+            .bind(serde_json::to_string(leg)?)
+            .execute(&self.pool)
+        )?;
         Ok(())
     }
 
     pub async fn save_task(&self, t: &TaskRow) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT INTO tasks (id, job_id, kind, arch, spec, depends_on, state, machine, attempt,
                                 lease_expires, result, created, started, finished, meta, leg)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
@@ -246,8 +257,7 @@ impl Db {
         .bind(t.finished)
         .bind(serde_json::to_string(&t.meta)?)
         .bind(&t.meta.leg)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
@@ -370,7 +380,7 @@ impl Db {
         planned_host: Option<&MachineId>,
         r: &CommandResult,
     ) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT OR REPLACE INTO commands
                  (task_id, idx, attempt, name, suite, planned_host, ran_host, accel, rc, status, seconds,
                   prior_failures, detail, runs)
@@ -390,8 +400,7 @@ impl Db {
         .bind(r.prior_failures as i64)
         .bind(r.detail.as_deref())
         .bind(r.runs as i64)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
@@ -435,7 +444,7 @@ impl Db {
     // ----------------------------------------------------------- durations
 
     pub async fn add_duration(&self, d: &DurationRow, ts: Ts) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT INTO durations (name, class, accel, seconds, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(&d.name)
@@ -443,8 +452,7 @@ impl Db {
         .bind(d.accel.map(|a| wire_name(&a)))
         .bind(d.seconds)
         .bind(ts)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
@@ -469,17 +477,19 @@ impl Db {
 
     /// Keeps the newest `keep` samples per (name, class, accel).
     pub async fn prune_durations(&self, keep: u32) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM durations WHERE id IN (
+        crate::durable!(
+            self,
+            sqlx::query(
+                "DELETE FROM durations WHERE id IN (
                  SELECT id FROM (
                      SELECT id, ROW_NUMBER() OVER (
                          PARTITION BY name, class, IFNULL(accel, '') ORDER BY id DESC) AS n
                      FROM durations)
                  WHERE n > ?1)",
-        )
-        .bind(keep as i64)
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(keep as i64)
+            .execute(&self.pool)
+        )?;
         Ok(())
     }
 
@@ -494,19 +504,21 @@ impl Db {
         machine: Option<&MachineId>,
         (failures, tries): (u32, u32),
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO flakes (ts, job_id, command, arch, machine, failures, tries)
+        crate::durable!(
+            self,
+            sqlx::query(
+                "INSERT INTO flakes (ts, job_id, command, arch, machine, failures, tries)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
-        .bind(ts)
-        .bind(job.as_str())
-        .bind(command)
-        .bind(arch.as_str())
-        .bind(machine.map(|m| m.as_str()))
-        .bind(failures as i64)
-        .bind(tries as i64)
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(ts)
+            .bind(job.as_str())
+            .bind(command)
+            .bind(arch.as_str())
+            .bind(machine.map(|m| m.as_str()))
+            .bind(failures as i64)
+            .bind(tries as i64)
+            .execute(&self.pool)
+        )?;
         Ok(())
     }
 
@@ -570,15 +582,17 @@ impl Db {
 
     /// Records a key with its input list. The first list of a key stays.
     pub async fn save_build_key(&self, key: &BuildKey, inputs: &[KeyInput], ts: Ts) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO build_keys (key, inputs, created) VALUES (?1, ?2, ?3)
+        crate::durable!(
+            self,
+            sqlx::query(
+                "INSERT INTO build_keys (key, inputs, created) VALUES (?1, ?2, ?3)
              ON CONFLICT (key) DO UPDATE SET inputs = ?2 WHERE inputs = '[]' AND ?2 <> '[]'",
-        )
-        .bind(key.as_str())
-        .bind(serde_json::to_string(inputs)?)
-        .bind(ts)
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(key.as_str())
+            .bind(serde_json::to_string(inputs)?)
+            .bind(ts)
+            .execute(&self.pool)
+        )?;
         Ok(())
     }
 
@@ -601,21 +615,23 @@ impl Db {
         record: Option<&ArtifactRecord>,
         ts: Ts,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO host_artifacts (machine, key, arch, board, record, ts)
+        crate::durable!(
+            self,
+            sqlx::query(
+                "INSERT OR REPLACE INTO host_artifacts (machine, key, arch, board, record, ts)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .bind(machine.as_str())
-        .bind(key.as_str())
-        .bind(arch.as_str())
-        .bind(board.unwrap_or(""))
-        .bind(match record {
-            Some(r) => Some(serde_json::to_string(r)?),
-            None => None,
-        })
-        .bind(ts)
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(machine.as_str())
+            .bind(key.as_str())
+            .bind(arch.as_str())
+            .bind(board.unwrap_or(""))
+            .bind(match record {
+                Some(r) => Some(serde_json::to_string(r)?),
+                None => None,
+            })
+            .bind(ts)
+            .execute(&self.pool)
+        )?;
         Ok(())
     }
 
@@ -626,15 +642,14 @@ impl Db {
         arch: Arch,
         board: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "DELETE FROM host_artifacts WHERE machine = ?1 AND key = ?2 AND arch = ?3 AND board = ?4",
         )
         .bind(machine.as_str())
         .bind(key.as_str())
         .bind(arch.as_str())
         .bind(board.unwrap_or(""))
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
@@ -700,7 +715,7 @@ impl Db {
     pub async fn save_artifact(&self, rec: &ArtifactRecord, ts: Ts) -> Result<()> {
         self.save_build_key(&rec.key, &[], ts).await?;
         let size: u64 = rec.files.iter().map(|f| f.size).sum();
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT INTO artifacts (key, arch, board, kind, size, built_on, files, gc_state, created, last_used)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'live', ?8, ?8)
              ON CONFLICT (key, arch, board, kind) DO UPDATE SET size = ?5, built_on = ?6, files = ?7,
@@ -714,8 +729,7 @@ impl Db {
         .bind(rec.built_on.as_str())
         .bind(serde_json::to_string(rec)?)
         .bind(ts)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
@@ -768,16 +782,18 @@ impl Db {
         board: Option<&str>,
         gc_state: &str,
     ) -> Result<u64> {
-        let res = sqlx::query(
-            "UPDATE artifacts SET gc_state = ?4
+        let res = crate::durable!(
+            self,
+            sqlx::query(
+                "UPDATE artifacts SET gc_state = ?4
              WHERE key = ?1 AND (?2 IS NULL OR arch = ?2) AND (?3 IS NULL OR board = ?3)",
-        )
-        .bind(key.as_str())
-        .bind(arch.map(|a| a.as_str()))
-        .bind(board)
-        .bind(gc_state)
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(key.as_str())
+            .bind(arch.map(|a| a.as_str()))
+            .bind(board)
+            .bind(gc_state)
+            .execute(&self.pool)
+        )?;
         Ok(res.rows_affected())
     }
 
@@ -788,26 +804,30 @@ impl Db {
         board: &str,
         ts: Ts,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE artifacts SET last_used = ?4 WHERE key = ?1 AND arch = ?2 AND board = ?3",
-        )
-        .bind(key.as_str())
-        .bind(arch.as_str())
-        .bind(board)
-        .bind(ts)
-        .execute(&self.pool)
-        .await?;
+        crate::durable!(
+            self,
+            sqlx::query(
+                "UPDATE artifacts SET last_used = ?4 WHERE key = ?1 AND arch = ?2 AND board = ?3",
+            )
+            .bind(key.as_str())
+            .bind(arch.as_str())
+            .bind(board)
+            .bind(ts)
+            .execute(&self.pool)
+        )?;
         Ok(())
     }
 
     pub async fn add_main_key(&self, key: &BuildKey, arch: Arch, sha: &str, ts: Ts) -> Result<()> {
-        sqlx::query("INSERT INTO main_keys (key, arch, sha, ts) VALUES (?1, ?2, ?3, ?4)")
-            .bind(key.as_str())
-            .bind(arch.as_str())
-            .bind(sha)
-            .bind(ts)
-            .execute(&self.pool)
-            .await?;
+        crate::durable!(
+            self,
+            sqlx::query("INSERT INTO main_keys (key, arch, sha, ts) VALUES (?1, ?2, ?3, ?4)")
+                .bind(key.as_str())
+                .bind(arch.as_str())
+                .bind(sha)
+                .bind(ts)
+                .execute(&self.pool)
+        )?;
         Ok(())
     }
 
@@ -834,7 +854,7 @@ impl Db {
     // -------------------------------------------------------------- leases
 
     pub async fn save_lease(&self, l: &LeaseRow) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT INTO leases (resource, holder, machine, expires, renewals) VALUES (?1, ?2, ?3, ?4, 0)
              ON CONFLICT (resource) DO UPDATE SET holder = ?2, expires = ?4, renewals = renewals + 1",
         )
@@ -842,16 +862,17 @@ impl Db {
         .bind(l.holder.as_str())
         .bind(l.machine.as_str())
         .bind(l.expires)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
     pub async fn drop_lease(&self, resource: &str) -> Result<()> {
-        sqlx::query("DELETE FROM leases WHERE resource = ?1")
-            .bind(resource)
-            .execute(&self.pool)
-            .await?;
+        crate::durable!(
+            self,
+            sqlx::query("DELETE FROM leases WHERE resource = ?1")
+                .bind(resource)
+                .execute(&self.pool)
+        )?;
         Ok(())
     }
 
@@ -917,7 +938,7 @@ impl Db {
     }
 
     pub async fn save_log_row(&self, l: &LogRow, ts: Ts) -> Result<()> {
-        sqlx::query(
+        crate::durable!(self, sqlx::query(
             "INSERT INTO logs (task_id, attempt, path, bytes, lines, updated, closed)
              VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (task_id, attempt) DO UPDATE SET bytes = ?3, lines = ?4, updated = ?5, closed = ?6",
@@ -928,17 +949,18 @@ impl Db {
         .bind(l.lines as i64)
         .bind(ts)
         .bind(l.closed)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.pool))?;
         Ok(())
     }
 
     pub async fn close_log(&self, task: &TaskId, ts: Ts) -> Result<()> {
-        sqlx::query("UPDATE logs SET closed = 1, updated = ?2 WHERE task_id = ?1")
-            .bind(task.as_str())
-            .bind(ts)
-            .execute(&self.pool)
-            .await?;
+        crate::durable!(
+            self,
+            sqlx::query("UPDATE logs SET closed = 1, updated = ?2 WHERE task_id = ?1")
+                .bind(task.as_str())
+                .bind(ts)
+                .execute(&self.pool)
+        )?;
         Ok(())
     }
 }
