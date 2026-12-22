@@ -43,9 +43,11 @@ pub struct HeldLease {
     pub shards: bool,
 }
 
-/// A test shard that has to run while nothing else runs on its machine.
+/// A test shard, or a speed test, that has to run while nothing else runs on
+/// its machine.
 pub fn is_quiet_shard(spec: &TaskSpec) -> bool {
-    spec.kind == fleet_proto::TaskKind::TestShard && spec.requirements.exclusive == Exclusive::Quiet
+    use fleet_proto::TaskKind::{PerfRun, TestShard};
+    matches!(spec.kind, TestShard | PerfRun) && spec.requirements.exclusive == Exclusive::Quiet
 }
 
 /// An image set that is complete on a machine's own disk.

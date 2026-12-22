@@ -3,8 +3,8 @@
 use crate::{fmt_age, fmt_ts, kebab, Error};
 use askama::Template;
 use fleet_proto::{
-    CommandStatus, EvidenceInfo, Job, JobDetail, JobState, LedgerRow, LedgerSummary, TaskOutcome,
-    TaskState, TaskView, Ts, Verdict,
+    CommandStatus, EvidenceInfo, Job, JobDetail, JobState, LedgerRow, LedgerSummary, PerfRow,
+    PerfVerdict, TaskOutcome, TaskState, TaskView, Ts, Verdict,
 };
 
 /// How much of a finished or long log the log page starts with, in bytes.
@@ -69,6 +69,7 @@ fn verdict_pill(job: &Job) -> (String, &'static str) {
         (_, Some(Verdict::Pass)) => ("pass".into(), "ok"),
         (_, Some(Verdict::Fail)) => ("fail".into(), "bad"),
         (_, Some(Verdict::InfraError)) => ("infra error".into(), "warn"),
+        (_, Some(Verdict::Inconclusive)) => ("inconclusive".into(), "warn"),
         _ => ("cancelled".into(), ""),
     }
 }
@@ -286,6 +287,9 @@ struct JobBody {
     waits: String,
     links: Vec<(String, String)>,
     legs: Vec<LegVm>,
+    /// Speed tests: metric, base, commit, change, interval, control,
+    /// verdict, its class, why.
+    perf: Vec<[String; 9]>,
     tasks: Vec<TaskVm>,
     /// Failed, flaky and skipped commands, always shown.
     notable: Vec<CommandVm>,
@@ -403,6 +407,27 @@ fn command_vm(c: &LedgerRow) -> CommandVm {
     }
 }
 
+fn perf_vm(r: &PerfRow) -> [String; 9] {
+    let pc = |r: f64| format!("{:+.1} %", (r - 1.0) * 100.0);
+    let class = match r.verdict {
+        PerfVerdict::Pass => "ok",
+        PerfVerdict::Fail => "bad",
+        PerfVerdict::Inconclusive => "warn",
+    };
+    [
+        r.metric.clone(),
+        format!("{:.4}", r.base),
+        format!("{:.4}", r.commit),
+        pc(r.ratio),
+        r.interval
+            .map_or("–".into(), |(a, b)| format!("{} to {}", pc(a), pc(b))),
+        r.control.map_or("–".into(), pc),
+        r.verdict.as_str().to_lowercase(),
+        class.to_string(),
+        r.why.clone().unwrap_or_default(),
+    ]
+}
+
 pub fn job_fragment(input: &JobPageInput) -> Result<String, Error> {
     let d = &input.detail;
     let mut links = Vec::new();
@@ -434,7 +459,7 @@ pub fn job_fragment(input: &JobPageInput) -> Result<String, Error> {
                 class: match l.verdict {
                     Some(Verdict::Pass) => "ok",
                     Some(Verdict::Fail) => "bad",
-                    Some(Verdict::InfraError) => "warn",
+                    Some(Verdict::InfraError | Verdict::Inconclusive) => "warn",
                     Some(Verdict::Cancelled) => "",
                     None if l.state == "queued" => "queued",
                     None => "info",
@@ -443,6 +468,7 @@ pub fn job_fragment(input: &JobPageInput) -> Result<String, Error> {
                 note: l.note.clone().unwrap_or_default(),
             })
             .collect(),
+        perf: d.perf.iter().flat_map(|p| &p.rows).map(perf_vm).collect(),
         tasks: d.tasks.iter().map(|t| task_vm(t, input.now)).collect(),
         notable,
         rest,
@@ -642,6 +668,7 @@ mod tests {
         };
         let html = job_page(&JobPageInput {
             detail: JobDetail {
+                perf: None,
                 job: job("finished", Some("fail")),
                 legs: vec![],
                 tasks: vec![],

@@ -40,6 +40,7 @@ impl Core {
         self.lease_upkeep(eng, now).await?;
         self.base_upkeep(eng, now).await?;
         self.serve_waiting(eng, now).await?;
+        self.perf_upkeep(eng, now).await?;
         if !eng.has_work() {
             eng.idle.clear();
             eng.waiting.clear();
@@ -195,6 +196,8 @@ impl Core {
             if t.state == TaskState::Queued
                 && t.spec.kind == TaskKind::Build
                 && t.spec.upload
+                // Images of a speed test come from this builder or none.
+                && !t.spec.env.contains_key(fleet_proto::ENV_KEY_SALT)
                 && t.spec
                     .requirements
                     .pin
@@ -622,6 +625,8 @@ impl Core {
                 // Where the key failed to build it cannot come from.
                 if matches!(t.spec.kind, TaskKind::Build | TaskKind::TestShard)
                     && t.spec.board.is_none()
+                    // A speed test has no other machine: it fails there again.
+                    && t.meta.leg != super::perf::LEG
                 {
                     let r = &t.spec.requirements;
                     for m in eng.failed_on(t.spec.key.as_ref(), r.arch) {
@@ -1309,7 +1314,9 @@ impl Core {
     /// they have not been offered.
     async fn drop_orphans(&self, eng: &mut Engine, now: Ts) -> Result<()> {
         let mut orphans: Vec<TaskId> = Vec::new();
-        for j in eng.jobs.values() {
+        // A speed test asks for its images before the task that uses them.
+        let shards = |j: &&super::types::JobRec| j.legs.values().all(|l| l.perf.is_none());
+        for j in eng.jobs.values().filter(shards) {
             for t in j.tasks.values() {
                 if !matches!(t.spec.kind, TaskKind::Build | TaskKind::FetchArtifact)
                     || !matches!(t.state, TaskState::Queued | TaskState::Blocked)
@@ -1348,7 +1355,10 @@ impl Core {
             .flat_map(|j| {
                 j.legs
                     .values()
-                    .filter_map(|l| l.key.clone())
+                    .flat_map(|l| {
+                        let perf = l.perf.iter().flat_map(|p| p.keys.clone());
+                        l.key.clone().into_iter().chain(perf)
+                    })
                     .map(|k| (j.job.id.clone(), k))
             })
             .collect()

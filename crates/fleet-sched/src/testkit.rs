@@ -51,7 +51,7 @@ fn host(
                 os: "test".to_string(),
                 worker_version: "0".to_string(),
                 has_cargo,
-                capabilities: vec![],
+                capabilities: vec![fleet_proto::PERF_CAPABILITY.to_string()],
             }),
             snapshot: Some(Snapshot {
                 machine: id,
@@ -232,6 +232,7 @@ pub fn shard(id: &str, arch: Arch, names: &[&str]) -> QueuedTask {
             keep: false,
             attempt: 1,
             upload: false,
+            perf: None,
         },
         class: PriorityClass::Lane,
         priority: 0,

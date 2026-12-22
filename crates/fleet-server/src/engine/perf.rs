@@ -1,0 +1,679 @@
+//! Speed tests: a job of the kind `perf` compares a commit with its base on
+//! one machine with the role `perf-host`.
+//!
+//! Each scheduling pass takes every such job one step further; what is
+//! missing is read off its tasks:
+//!
+//! 1. a plan for each commit, for its build key;
+//! 2. both image sets on the machine, made by one builder. A machine that
+//!    receives no images builds both. For one that does, images in the store
+//!    are used when both come from the same builder; else one builder makes
+//!    both again, under keys of their own ([`fleet_perf::salted`]), so that
+//!    nothing is ever mixed;
+//! 3. only then the measuring task, which runs alone. It takes the machine as
+//!    the shards that run alone do: below the merge queue, and not for longer
+//!    than `[perf]` allows, neither while it empties nor while it measures.
+//!
+//! The task sends its samples; the verdict is made here
+//! ([`fleet_perf::judge`]).
+
+use super::types::{JobMeta, JobRec, LegState, TaskRow};
+use super::{builder_tag, Engine, EngineError};
+use crate::hub::Core;
+use anyhow::Result;
+use fleet_proto::{
+    Accel, BuildKey, Exclusive, ImagePolicy, JobId, JobKind, JobSpec, MachineId, MachineState,
+    MachineTag, PerfNote, PerfReport, PerfSide, PerfTask, PerfVerdict, Sha, TaskId, TaskKind,
+    TaskOutcome, TaskState, Ts, Verdict, ENV_KEY_ONLY, ENV_KEY_SALT, PERF_CAPABILITY,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+/// The only leg of such a job.
+pub const LEG: &str = "perf";
+/// In the environment of its plans, builds and transfers: `base` or `commit`.
+const ENV_SIDE: &str = "FLEET_PERF_SIDE";
+/// Tries of one step that end for reasons of the machine.
+const TRIES: usize = 3;
+/// A machine that could not be emptied in time is left alone for this long.
+const LEAVE_S: i64 = 1800;
+const MAX_PAIRS: u32 = 60;
+/// Steps in one scheduling pass, more than there are.
+const STEPS: usize = 8;
+
+/// `[perf]` of the server config.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PerfSettings {
+    /// A commit may be slower than its base by this much: 0.02 is 2 %.
+    pub limit: f64,
+    /// A measurement ends after this many seconds, with what it has.
+    pub max_s: u64,
+    /// A machine is kept from other work for at most this long before the
+    /// measurement starts.
+    pub drain_max_s: i64,
+}
+
+impl Default for PerfSettings {
+    fn default() -> Self {
+        Self {
+            limit: fleet_perf::LIMIT,
+            max_s: 3 * 3600,
+            drain_max_s: 2700,
+        }
+    }
+}
+
+/// What is settled about such a job so far.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerfLeg {
+    pub machine: Option<MachineId>,
+    /// Set when both image sets are built only for this test.
+    pub builder: Option<MachineId>,
+    /// The images it uses, base first: they stay in the store.
+    pub keys: Vec<BuildKey>,
+    /// Why nothing happens right now.
+    pub waits: Option<String>,
+    pub report: Option<PerfReport>,
+}
+
+/// The number of a task in its job: later ones have higher ones.
+fn number(t: &TaskId) -> u32 {
+    let n = t.as_str().rsplit(".t").next();
+    n.and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Where a step of one side stands.
+enum Step {
+    /// Never tried, or to be tried again.
+    Todo,
+    Open,
+    Done(Box<TaskRow>),
+    Failed(String),
+    GaveUp(String),
+}
+
+fn step(rec: &JobRec, kind: TaskKind, side: Option<&str>) -> Step {
+    let mut all: Vec<&TaskRow> = rec
+        .tasks
+        .values()
+        .filter(|t| t.spec.kind == kind)
+        .filter(|t| side.is_none_or(|s| t.spec.env.get(ENV_SIDE).map(String::as_str) == Some(s)))
+        .collect();
+    all.sort_by_key(|t| number(t.id()));
+    let Some(last) = all.last() else {
+        return Step::Todo;
+    };
+    if last.is_open() {
+        return Step::Open;
+    }
+    let Some(r) = &last.result else {
+        return if all.len() < TRIES {
+            Step::Todo
+        } else {
+            Step::GaveUp("cancelled".into())
+        };
+    };
+    match (&r.outcome, r.rc) {
+        (TaskOutcome::Completed, Some(0)) => Step::Done(Box::new((*last).clone())),
+        (TaskOutcome::Completed, Some(rc)) => {
+            Step::Failed(format!("{} ended with {rc}", last.id()))
+        }
+        (TaskOutcome::Completed, None) => Step::GaveUp(format!("{} ran out of time", last.id())),
+        _ if all.len() < TRIES => Step::Todo,
+        _ => Step::GaveUp(format!("{}: {}", last.id(), super::flow::outcome_text(r))),
+    }
+}
+
+/// Refuses a request that cannot give an answer.
+pub(super) fn check(core: &Core, spec: &JobSpec) -> std::result::Result<(), EngineError> {
+    let no = |m: String| Err(EngineError::Usage(m));
+    let Some(p) = &spec.perf else {
+        return no("a speed test needs its base and command".into());
+    };
+    if !p.base.is_full() {
+        return no("the base: a full 40-hex sha is needed".into());
+    }
+    if p.base == spec.sha {
+        return no("the base and the commit are the same".into());
+    }
+    let [arch] = spec.arches[..] else {
+        return no("a speed test is for one architecture: --arch x86_64 or aarch64".into());
+    };
+    if !(fleet_perf::MIN_PAIRS..=MAX_PAIRS).contains(&p.pairs) {
+        return no(format!(
+            "{} pairs: want {} to {MAX_PAIRS}",
+            p.pairs,
+            fleet_perf::MIN_PAIRS
+        ));
+    }
+    if !(3..=20).contains(&p.control_pairs) {
+        return no(format!("{} control pairs: want 3 to 20", p.control_pairs));
+    }
+    let c = p.command.trim();
+    if c.is_empty() || c.starts_with('-') || c.chars().any(char::is_control) {
+        return no(format!("not a guest command: {:?}", p.command));
+    }
+    if let Some(e) = p.lines.as_deref().and_then(fleet_perf::bad_pattern) {
+        return no(format!("--lines: {e}"));
+    }
+    let hosts: Vec<&str> = core
+        .config()
+        .machines
+        .iter()
+        .filter(|m| {
+            m.tags.contains(&MachineTag::PerfHost) && m.tags.contains(&super::tester_tag(arch))
+        })
+        .map(|m| m.name.as_str())
+        .collect();
+    let named = spec.machine.as_ref().map(MachineId::as_str);
+    if hosts.is_empty() || named.is_some_and(|m| !hosts.contains(&m)) {
+        return no(format!(
+            "no speed tests for {} {}: machines with the role perf-host: {}",
+            arch.as_str(),
+            named.map_or("here".into(), |m| format!("on {m}")),
+            if hosts.is_empty() {
+                "none".into()
+            } else {
+                hosts.join(", ")
+            }
+        ));
+    }
+    Ok(())
+}
+
+impl Core {
+    /// The lane a speed test is for, to be shown there.
+    pub(super) async fn name_perf_lane(&self, spec: &JobSpec, meta: &mut JobMeta) {
+        if spec.kind != JobKind::Perf || meta.lane.is_some() {
+            return;
+        }
+        meta.lane = spec.lane.clone().or_else(|| spec.card_key.clone());
+        if let (None, Ok(git)) = (&meta.lane, self.git()) {
+            let prefix = self.config().queue.lane_ref_prefix.clone();
+            let sha = spec.sha.clone();
+            let find = move || git.branch_of(&prefix, &sha);
+            meta.lane = tokio::task::spawn_blocking(find).await.unwrap_or(None);
+        }
+    }
+
+    /// Takes the speed tests further.
+    pub(super) async fn perf_upkeep(&self, eng: &mut Engine, now: Ts) -> Result<()> {
+        let jobs: Vec<JobId> = eng
+            .jobs
+            .values()
+            .filter(|j| j.job.spec.kind == JobKind::Perf && j.legs.contains_key(LEG))
+            .map(|j| j.job.id.clone())
+            .collect();
+        for id in jobs {
+            // Until there is nothing to do but wait.
+            for _ in 0..STEPS {
+                let before = eng.jobs[&id].legs[LEG].perf.clone().unwrap_or_default();
+                let tasks = eng.jobs[&id].tasks.len();
+                let mut leg = before.clone();
+                leg.waits = None;
+                let end = self.perf_step(eng, &id, &mut leg, now).await?;
+                let moved = leg != before || eng.jobs[&id].tasks.len() != tasks;
+                if let Some(l) = eng.jobs.get_mut(&id).and_then(|j| j.legs.get_mut(LEG)) {
+                    if leg != before {
+                        l.perf = Some(leg);
+                        self.save_l(eng, &id, LEG).await?;
+                    }
+                }
+                if let Some((verdict, note)) = end {
+                    self.finish_leg(eng, &id, LEG, verdict, Some(note), now)
+                        .await?;
+                    break;
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One step. The verdict when that was the last.
+    async fn perf_step(
+        &self,
+        eng: &mut Engine,
+        id: &JobId,
+        leg: &mut PerfLeg,
+        now: Ts,
+    ) -> Result<Option<(Verdict, String)>> {
+        let rec = eng.jobs[id].clone();
+        let arch = rec.legs[LEG].arch;
+        let spec = rec.job.spec.perf.clone().expect("checked at creation");
+        let sides = [("base", &spec.base), ("commit", &rec.job.spec.sha)];
+        let infra = |note: String| Ok(Some((Verdict::InfraError, note)));
+
+        // The keys.
+        let mut keys = Vec::new();
+        for (name, sha) in sides {
+            match step(&rec, TaskKind::Plan, Some(name)) {
+                Step::Todo => {
+                    let t = self.perf_task(eng, id, TaskKind::Plan, name, sha, now);
+                    self.add_task(eng, t).await?;
+                }
+                Step::Open => {}
+                Step::Done(t) => match t.result.and_then(|r| Some((r.key?, r.key_inputs))) {
+                    Some((k, inputs)) => {
+                        if self
+                            .db
+                            .build_key_inputs(&k)
+                            .await?
+                            .is_none_or(|i| i.is_empty())
+                        {
+                            self.db.save_build_key(&k, &inputs, now).await?;
+                        }
+                        keys.push(k);
+                    }
+                    None => return infra(format!("the plan of the {name} reported no build key")),
+                },
+                Step::Failed(why) | Step::GaveUp(why) => {
+                    return infra(format!("the plan of the {name}: {why}"))
+                }
+            }
+        }
+        let [a, b] = &keys[..] else {
+            return Ok(None);
+        };
+        if a == b {
+            let note = "both commits give the same images: there is nothing to compare";
+            return Ok(Some((Verdict::Pass, note.into())));
+        }
+
+        // The machine.
+        let states = self.machine_states().await;
+        let usable = |m: &MachineId| {
+            states.iter().any(|(v, connected)| {
+                let kvm = |i: &fleet_proto::MachineInfo| {
+                    i.capabilities.iter().any(|c| c == PERF_CAPABILITY)
+                        && i.guest_caps
+                            .iter()
+                            .any(|c| c.arch == arch && c.accel == Accel::Kvm)
+                };
+                &v.id == m
+                    && *connected
+                    && v.state == MachineState::Online
+                    && v.tags.contains(&MachineTag::PerfHost)
+                    && v.info.as_ref().is_some_and(kvm)
+            })
+        };
+        let running = matches!(step(&rec, TaskKind::PerfRun, None), Step::Open)
+            && rec
+                .tasks
+                .values()
+                .any(|t| t.spec.kind == TaskKind::PerfRun && t.is_active());
+        if !running && !leg.machine.as_ref().is_some_and(usable) {
+            let busy = |m: &MachineId| {
+                eng.all_tasks()
+                    .filter(|t| t.is_active() && t.machine.as_ref() == Some(m))
+                    .count()
+            };
+            let named = rec.job.spec.machine.as_ref();
+            let has = |m: &MachineId| keys.iter().all(|k| eng.has_artifact(m, k, arch, None));
+            let best = states
+                .iter()
+                .map(|(v, _)| &v.id)
+                .filter(|m| usable(m) && named.is_none_or(|n| n == *m))
+                .min_by_key(|m| (!has(m), busy(m)))
+                .cloned();
+            let Some(best) = best else {
+                leg.waits = Some(format!(
+                    "no machine can measure {} now: it must be online, have the role perf-host, KVM, and [runner.perf] in its worker.toml",
+                    arch.as_str()
+                ));
+                return Ok(None);
+            };
+            if leg.machine.as_ref() != Some(&best) {
+                // What was on its way to the other machine is of no use.
+                for t in rec
+                    .tasks
+                    .values()
+                    .filter(|t| t.is_open() && !matches!(t.spec.kind, TaskKind::Plan))
+                {
+                    self.cancel_task(eng, t.id(), "the speed test moves", now)
+                        .await?;
+                }
+                leg.machine = Some(best);
+                leg.builder = None;
+                return Ok(None);
+            }
+        }
+        let on = leg.machine.clone().expect("chosen above");
+        let receives = self
+            .config()
+            .machine(&on)
+            .is_some_and(|m| m.policy.receives_images);
+
+        // Whose images.
+        let mut stored = self.perf_stored(a, b, arch).await?;
+        if !receives {
+            leg.builder = None;
+        } else if leg.builder.is_none() && !stored.0 {
+            let tag = builder_tag(arch);
+            let load = |m: &MachineId| {
+                eng.all_tasks()
+                    .filter(|t| t.is_open() && t.spec.kind == TaskKind::Build)
+                    .filter(|t| {
+                        t.machine.as_ref() == Some(m) || t.spec.requirements.pin.as_ref() == Some(m)
+                    })
+                    .count()
+            };
+            leg.builder = states
+                .iter()
+                .filter(|(v, c)| *c && v.state == MachineState::Online && v.tags.contains(&tag))
+                .map(|(v, _)| &v.id)
+                .min_by_key(|m| load(m))
+                .cloned();
+            if leg.builder.is_none() {
+                leg.waits = Some(format!("no builder for {} is online", arch.as_str()));
+                return Ok(None);
+            }
+        }
+        if let Some(x) = &leg.builder {
+            keys = vec![
+                fleet_perf::salted(a, x.as_str()),
+                fleet_perf::salted(b, x.as_str()),
+            ];
+            stored = self.perf_stored(&keys[0], &keys[1], arch).await?;
+        }
+        leg.keys = keys.clone();
+
+        // The images on the machine.
+        let mut ready = true;
+        for (i, (name, sha)) in sides.into_iter().enumerate() {
+            let key = &keys[i];
+            if eng.has_artifact(&on, key, arch, None) {
+                continue;
+            }
+            ready = false;
+            let in_store = receives && stored.1[i];
+            let kind = if in_store {
+                TaskKind::FetchArtifact
+            } else {
+                TaskKind::Build
+            };
+            match step(&rec, kind, Some(name)) {
+                Step::Open => {}
+                // It was good, and the images are gone again.
+                Step::Todo | Step::Done(_) => {
+                    let n = rec.tasks.values().filter(|t| {
+                        t.spec.kind == kind && t.spec.env.get(ENV_SIDE).is_some_and(|s| s == name)
+                    });
+                    if n.count() >= 2 * TRIES {
+                        return infra(format!("the images of the {name} do not stay on {on}"));
+                    }
+                    let mut t = self.perf_task(eng, id, kind, name, sha, now);
+                    t.spec.key = Some(key.clone());
+                    let builds = kind == TaskKind::Build;
+                    let at = leg.builder.clone().filter(|_| builds).unwrap_or(on.clone());
+                    t.spec.requirements.pin = Some(at);
+                    t.spec.upload = builds && receives;
+                    if let Some(x) = &leg.builder {
+                        t.spec.env.insert(ENV_KEY_SALT.into(), x.to_string());
+                    }
+                    self.add_task(eng, t).await?;
+                }
+                Step::Failed(why) => {
+                    let verdict = match name {
+                        "commit" => Verdict::Fail,
+                        _ => Verdict::InfraError,
+                    };
+                    return Ok(Some((verdict, format!("the {name} does not build: {why}"))));
+                }
+                Step::GaveUp(why) => return infra(format!("the images of the {name}: {why}")),
+            }
+        }
+        if !ready {
+            return Ok(None);
+        }
+        self.perf_measure(eng, &rec, leg, &on, &keys, now).await
+    }
+
+    /// The measuring task, and what it found.
+    async fn perf_measure(
+        &self,
+        eng: &mut Engine,
+        rec: &JobRec,
+        leg: &mut PerfLeg,
+        on: &MachineId,
+        keys: &[BuildKey],
+        now: Ts,
+    ) -> Result<Option<(Verdict, String)>> {
+        let id = rec.id();
+        let spec = rec.job.spec.perf.clone().expect("checked at creation");
+        let set = self.config().perf.clone();
+        let done = match step(rec, TaskKind::PerfRun, None) {
+            Step::Open => {
+                self.perf_let_go(eng, rec, on, now).await?;
+                return Ok(None);
+            }
+            Step::Todo => {
+                let last = rec
+                    .tasks
+                    .values()
+                    .filter(|t| t.spec.kind == TaskKind::PerfRun && t.state == TaskState::Done)
+                    .max_by_key(|t| number(t.id()));
+                // Its images were gone, or not from one builder: get them
+                // again before the next try.
+                if let Some(t) = last.filter(|t| {
+                    t.result.as_ref().is_some_and(super::flow::images_gone)
+                        && !rec.tasks.values().any(|o| {
+                            matches!(o.spec.kind, TaskKind::Build | TaskKind::FetchArtifact)
+                                && number(o.id()) > number(t.id())
+                        })
+                }) {
+                    for k in keys {
+                        let mut gone = t.clone();
+                        gone.spec.key = Some(k.clone());
+                        self.forget_artifact(eng, &gone, on).await?;
+                    }
+                    return Ok(None);
+                }
+                let mut t =
+                    self.perf_task(eng, id, TaskKind::PerfRun, "both", &rec.job.spec.sha, now);
+                let td = &self.config().tasks;
+                t.spec.env.remove(ENV_SIDE);
+                t.spec.key = Some(keys[1].clone());
+                t.spec.timeout_s = set.max_s;
+                t.spec.perf = Some(PerfTask {
+                    a: PerfSide {
+                        sha: spec.base.clone(),
+                        key: keys[0].clone(),
+                    },
+                    b: PerfSide {
+                        sha: rec.job.spec.sha.clone(),
+                        key: keys[1].clone(),
+                    },
+                    spec,
+                    limit: set.limit,
+                });
+                let r = &mut t.spec.requirements;
+                r.pin = Some(on.clone());
+                r.accel = vec![Accel::Kvm];
+                r.guests = 1;
+                r.cpus = td.shard_cpus;
+                r.mem_mb = td.shard_mem_mb;
+                r.disk_mb = 2 * td.shard_disk_mb;
+                r.exclusive = Exclusive::Quiet;
+                r.image_policy = ImagePolicy::NoImages;
+                r.needs_cargo = false;
+                self.add_task(eng, t).await?;
+                if let Some(l) = eng.jobs.get_mut(id).and_then(|j| j.legs.get_mut(LEG)) {
+                    l.state = LegState::Testing;
+                }
+                self.save_l(eng, id, LEG).await?;
+                return Ok(None);
+            }
+            Step::Failed(why) | Step::GaveUp(why) => {
+                return Ok(Some((
+                    Verdict::InfraError,
+                    format!("the measurement: {why}"),
+                )))
+            }
+            Step::Done(t) => t,
+        };
+        let Some(samples) = done.result.and_then(|r| r.perf) else {
+            let note = "the measurement sent no samples".to_string();
+            return Ok(Some((Verdict::InfraError, note)));
+        };
+        let rows = fleet_perf::judge(&samples.boots, set.limit);
+        let verdict = fleet_perf::overall(&rows);
+        let mut note = format!("{}: {}", verdict.as_str(), fleet_perf::summary(&rows));
+        if let Some(why) = &samples.stopped {
+            note += &format!("; it ended early: {why}");
+        }
+        let dropped = samples.boots.iter().filter(|b| b.dropped.is_some()).count();
+        leg.report = Some(PerfReport {
+            base: spec.base.clone(),
+            commit: rec.job.spec.sha.clone(),
+            command: spec.command.clone(),
+            machine: on.clone(),
+            built_on: samples.built_on,
+            limit: set.limit,
+            verdict,
+            rows,
+            dropped: dropped as u32,
+            boots: samples.boots,
+        });
+        Ok(Some((
+            match verdict {
+                PerfVerdict::Pass => Verdict::Pass,
+                PerfVerdict::Fail => Verdict::Fail,
+                PerfVerdict::Inconclusive => Verdict::Inconclusive,
+            },
+            note,
+        )))
+    }
+
+    /// A machine that is emptied for a speed test and does not get empty is
+    /// given back to the others for a while.
+    async fn perf_let_go(
+        &self,
+        eng: &mut Engine,
+        rec: &JobRec,
+        on: &MachineId,
+        now: Ts,
+    ) -> Result<()> {
+        let waits = rec
+            .tasks
+            .values()
+            .find(|t| t.spec.kind == TaskKind::PerfRun && t.state == TaskState::Queued);
+        let (Some(t), Some(hold)) = (waits, eng.quiet.get(on)) else {
+            return Ok(());
+        };
+        let mine = self
+            .db
+            .leases()
+            .await?
+            .iter()
+            .any(|l| &l.machine == on && &l.holder == t.id());
+        // Until the next pass opens it, it is still held.
+        let told = t.meta.refused.iter().any(|(m, u)| m == on && *u > now);
+        if told || !mine || now - hold.since < self.config().perf.drain_max_s {
+            return Ok(());
+        }
+        let id: TaskId = t.id().clone();
+        if let Some(t) = eng.task_mut(&id) {
+            t.meta.refused.push((on.clone(), now + LEAVE_S));
+        }
+        self.save_t(eng, &id).await?;
+        self.emit_full(
+            "perf.let-go",
+            Some(on),
+            Some(rec.id()),
+            Some(&id),
+            "scheduler",
+            json!({"held_s": self.config().perf.drain_max_s, "again_in_s": LEAVE_S}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn perf_task(
+        &self,
+        eng: &mut Engine,
+        id: &JobId,
+        kind: TaskKind,
+        side: &str,
+        sha: &Sha,
+        now: Ts,
+    ) -> TaskRow {
+        let job = eng.jobs.get_mut(id).expect("the caller has it");
+        let mut t = self.new_task(job, kind, LEG, now);
+        t.spec.sha = sha.clone();
+        t.spec.key = None;
+        t.spec.env.remove("FLEET_MAIN");
+        t.spec.env.insert(ENV_SIDE.into(), side.into());
+        if kind == TaskKind::Plan {
+            t.spec.env.insert(ENV_KEY_ONLY.into(), "1".into());
+        }
+        t
+    }
+
+    /// Whether the store has both, from one builder; and each by itself.
+    async fn perf_stored(
+        &self,
+        a: &BuildKey,
+        b: &BuildKey,
+        arch: fleet_proto::Arch,
+    ) -> Result<(bool, [bool; 2])> {
+        let mut by = Vec::new();
+        for k in [a, b] {
+            let all = self
+                .db
+                .artifacts(Some(k.as_str()), Some(arch.as_str()))
+                .await?;
+            by.push(all.into_iter().find_map(|x| {
+                let ok = &x.view.key == k && x.view.board.is_none() && x.view.gc_state != "evicted";
+                x.record.filter(|_| ok).map(|r| r.built_on)
+            }));
+        }
+        let has = [by[0].is_some(), by[1].is_some()];
+        Ok((has[0] && by[0] == by[1], has))
+    }
+
+    /// The last speed test of each architecture for these lanes.
+    pub(crate) async fn perf_notes(
+        &self,
+        lanes: &[String],
+    ) -> Result<BTreeMap<String, Vec<PerfNote>>> {
+        let mut out: BTreeMap<String, Vec<PerfNote>> = BTreeMap::new();
+        if lanes.is_empty() {
+            return Ok(out);
+        }
+        for (job, meta) in self.db.perf_jobs().await? {
+            let Some(lane) = meta.lane.filter(|l| lanes.contains(l)) else {
+                continue;
+            };
+            let notes = out.entry(lane).or_default();
+            let arch = job.spec.effective_arches()[0];
+            if notes.iter().any(|n| n.arch == arch) {
+                continue;
+            }
+            let verdict = match job.verdict {
+                Some(Verdict::Pass) => Some(PerfVerdict::Pass),
+                Some(Verdict::Fail) => Some(PerfVerdict::Fail),
+                Some(Verdict::Inconclusive) => Some(PerfVerdict::Inconclusive),
+                _ => None,
+            };
+            let text = match (&job.verdict, job.note) {
+                (None, _) => "not finished".to_string(),
+                (_, Some(n)) => n.trim_start_matches("perf: ").to_string(),
+                (Some(v), None) => super::types::wire_name(v),
+            };
+            notes.push(PerfNote {
+                job: job.id,
+                commit: job.spec.sha,
+                arch,
+                verdict,
+                text,
+            });
+        }
+        Ok(out)
+    }
+}

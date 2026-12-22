@@ -11,8 +11,8 @@ use clap::Subcommand;
 use fleet_proto::{
     ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, EvidenceInfo, FlakeView,
     FlowReport, Job, JobDetail, JobResult, JobState, LedgerRow, LegView, LogChunk, LogInfo,
-    MachineFlakes, PushCheckReport, PushDone, QueueStatus, StageState, TrainStage, Ts, Verdict,
-    WaitResult,
+    MachineFlakes, PerfReport, PushCheckReport, PushDone, QueueStatus, StageState, TrainStage, Ts,
+    Verdict, WaitResult,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -162,6 +162,42 @@ pub enum WorkCmd {
         /// The host to check against all others; repeat to compare a set.
         #[arg(long = "host", value_name = "H", required = true)]
         hosts: Vec<String>,
+    },
+    /// Is a commit slower than its base? Builds both the same way, boots them
+    /// in turn on one machine that does nothing else, and compares the
+    /// numbers a guest command prints. Prints the job id; `fleet wait` and
+    /// `fleet result` then exit with 0 (pass), 1 (slower) or 3 (no answer).
+    Perf {
+        /// Full sha of the base.
+        #[arg(value_name = "BASE")]
+        base: String,
+        /// Full sha of the commit.
+        #[arg(value_name = "COMMIT")]
+        sha: String,
+        /// x86_64 or aarch64.
+        #[arg(long)]
+        arch: String,
+        /// Boots of each; before them the base is compared with itself.
+        #[arg(long, default_value_t = 15)]
+        pairs: u32,
+        #[arg(long, value_name = "NAME")]
+        machine: Option<String>,
+        /// Seconds the command may take.
+        #[arg(long, value_name = "S")]
+        timeout: Option<u64>,
+        /// Lines of the output that count, if not those of the usual tools
+        /// (`BENCH name=1.5`, `hotbench:`, `wrbench:`, `kallocab:`,
+        /// `forkbomb:`).
+        #[arg(long, value_name = "RE")]
+        lines: Option<String>,
+        /// The lane the test is for; found by its branch otherwise.
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(long = "card", value_name = "KEY")]
+        card: Option<String>,
+        /// The guest command.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
     },
     /// What is left of failed commands: serial log, state of the guest, output
     /// of the test. Lists it; with --out, fetches and unpacks it.
@@ -469,15 +505,71 @@ pub fn ledger_table(rows: &[LedgerRow]) -> String {
     )
 }
 
+/// Four digits are enough to compare two numbers.
+fn digits(v: f64) -> String {
+    let whole = (v.abs().log10().floor() as i32 + 1).max(0);
+    format!("{v:.*}", (4 - whole).max(0) as usize)
+}
+
+pub fn perf_text(p: &PerfReport) -> String {
+    let pc = |r: f64| format!("{:+.1}%", (r - 1.0) * 100.0);
+    let rows: Vec<Vec<String>> = p
+        .rows
+        .iter()
+        .map(|r| {
+            vec![
+                r.verdict.as_str().to_string(),
+                r.metric.clone(),
+                digits(r.base),
+                digits(r.commit),
+                pc(r.ratio),
+                r.interval
+                    .map_or("-".into(), |(a, b)| format!("{} to {}", pc(a), pc(b))),
+                r.control.map_or("-".into(), pc),
+                r.pairs.to_string(),
+                r.why.clone().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    let head = [
+        "VERDICT",
+        "METRIC",
+        "BASE",
+        "COMMIT",
+        "CHANGE",
+        "95%",
+        "BASE/BASE",
+        "PAIRS",
+        "",
+    ];
+    format!(
+        "{} against {} on {} (images of {}): {}\nlower is better, limit {}%, {} boots{}\n\n{}",
+        short(p.commit.as_str()),
+        short(p.base.as_str()),
+        p.machine,
+        p.built_on,
+        p.command,
+        p.limit * 100.0,
+        p.boots.len(),
+        match p.dropped {
+            0 => String::new(),
+            n => format!(", {n} of them did not count"),
+        },
+        table(&head, &rows)
+    )
+}
+
 pub fn result_text(r: &JobResult, bad_only: bool) -> String {
     let j = &r.job;
     let mut s = format!(
-        "job {}  {}  {}\n{}\n",
+        "job {}  {}  {}\n",
         j.id,
         short(j.spec.sha.as_str()),
-        verdict_text(j),
-        r.ledger.text()
+        verdict_text(j)
     );
+    if j.spec.perf.is_none() {
+        s += &format!("{}\n", r.ledger.text());
+    }
     if let Some(n) = &j.note {
         s += &format!("note: {n}\n");
     }
@@ -492,6 +584,10 @@ pub fn result_text(r: &JobResult, bad_only: bool) -> String {
         .collect();
     if !on_main.is_empty() {
         s += &format!("\nFAILED COMMANDS, RUN ON MAIN:\n{}", on_main.concat());
+    }
+    if let Some(p) = &r.perf {
+        s += &format!("\n{}", perf_text(p));
+        return s;
     }
     if !bad_only {
         s += "\n";
@@ -611,6 +707,20 @@ pub fn queue_text(q: &QueueStatus) -> String {
             ],
             &rows,
         );
+    }
+    if !q.perf.is_empty() {
+        s += "speed tests (for information):\n";
+    }
+    for (lane, notes) in &q.perf {
+        for n in notes {
+            s += &format!(
+                "  {lane}  {}  {}  {}  {}\n",
+                n.arch.as_str(),
+                n.job,
+                short(n.commit.as_str()),
+                n.text
+            );
+        }
     }
     s
 }
@@ -1304,6 +1414,47 @@ pub async fn run(
             } else {
                 exit::FAIL
             })
+        }
+        WorkCmd::Perf {
+            base,
+            sha,
+            arch,
+            pairs,
+            machine,
+            timeout,
+            lines,
+            lane,
+            card,
+            command,
+        } => {
+            let arch = match arch.as_str() {
+                "x86_64" | "x86" | "amd64" => "x86_64",
+                "aarch64" | "arm64" | "a64" => "aarch64",
+                other => {
+                    return Err(CliError::usage(format!(
+                        "--arch {other:?}: want x86_64 or aarch64"
+                    )))
+                }
+            };
+            let mut perf = json!({"base": base, "command": command.join(" "), "pairs": pairs});
+            if let Some(t) = timeout {
+                perf["timeout_s"] = json!(t);
+            }
+            if let Some(l) = lines {
+                perf["lines"] = json!(l);
+            }
+            let mut body = json!({"kind": "perf", "ref": sha, "arches": [arch],
+                "machine": machine, "card_key": card, "perf": perf});
+            if let Some(l) = lane {
+                body["lane"] = json!(l);
+            }
+            let job: Job = client.post("/jobs", &body).await?;
+            if json_out {
+                put_json(out, &job)?;
+            } else {
+                w(out, format!("{}\n", job.id))?;
+            }
+            Ok(exit::OK)
         }
         WorkCmd::Evidence { id, out: dir } => {
             let id = seg("task or job id", id)?;

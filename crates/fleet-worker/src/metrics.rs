@@ -323,6 +323,55 @@ mod imp {
         }
         caps
     }
+
+    /// What a speed test notes of the machine around each boot.
+    pub fn perf_reading() -> fleet_proto::PerfReading {
+        let sys = |p: &str| {
+            std::fs::read_to_string(p)
+                .ok()
+                .map(|s| s.trim().to_string())
+        };
+        let cpus = || {
+            let rd = std::fs::read_dir("/sys/devices/system/cpu").into_iter();
+            rd.flatten().flatten().map(|e| e.path())
+        };
+        let each = |rel: &str| -> Vec<u64> {
+            cpus()
+                .filter_map(|p| {
+                    std::fs::read_to_string(p.join(rel))
+                        .ok()?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+                .collect()
+        };
+        let zones = std::fs::read_dir("/sys/class/thermal").into_iter();
+        let temp = zones
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("thermal_zone"))
+            .filter_map(|e| {
+                let t = std::fs::read_to_string(e.path().join("temp")).ok()?;
+                t.trim().parse::<f32>().ok()
+            })
+            .fold(None, |m: Option<f32>, t| Some(m.map_or(t, |m| m.max(t))));
+        let khz = each("cpufreq/scaling_cur_freq");
+        let mut counts = each("thermal_throttle/core_throttle_count");
+        counts.extend(each("thermal_throttle/package_throttle_count"));
+        fleet_proto::PerfReading {
+            temp_c: temp.map(|t| t / 1000.0),
+            mhz: (!khz.is_empty())
+                .then(|| (khz.iter().sum::<u64>() / khz.len() as u64 / 1000) as u32),
+            load1: sys("/proc/loadavg")
+                .and_then(|l| l.split(' ').next()?.parse().ok())
+                .unwrap_or(0.0),
+            throttles: (!counts.is_empty()).then(|| counts.iter().sum()),
+            pi_throttled: pi_throttled(),
+            on_ac: on_ac(),
+            governor: sys("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -441,6 +490,15 @@ mod imp {
 }
 
 pub use imp::Sampler;
+
+#[cfg(target_os = "linux")]
+pub use imp::perf_reading;
+
+/// Speed tests run on Linux only; the numbers do not depend on it.
+#[cfg(not(target_os = "linux"))]
+pub fn perf_reading() -> fleet_proto::PerfReading {
+    Default::default()
+}
 
 impl Default for Sampler {
     fn default() -> Self {

@@ -505,6 +505,7 @@ impl LineObserver for LedgerObserver {
                 result.artifact = rep.artifact;
                 result.how = rep.how;
                 result.copy_failed = rep.copy_failed;
+                result.perf = rep.perf;
                 result.final_lines_seen = self.ledger
                     && rep.invocations > 0
                     && self.parser.footers == rep.invocations

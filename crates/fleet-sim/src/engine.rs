@@ -1388,6 +1388,7 @@ impl Sim {
             keep: false,
             attempt,
             upload: kind == TaskKind::Build,
+            perf: None,
         };
         self.tasks.push(Task {
             spec,
@@ -2086,6 +2087,7 @@ impl Sim {
             artifact: None,
             how: None,
             copy_failed: None,
+            perf: None,
         };
         let report = ShardReport::from_task(&spec, &result);
         let attempt = Attempt::from(&result);
@@ -2329,6 +2331,7 @@ impl Sim {
                 keep: false,
                 attempt: 1,
                 upload: false,
+                perf: None,
             },
             class: job.input.kind.priority_class(),
             priority: job.input.priority,

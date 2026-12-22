@@ -1,0 +1,11 @@
+[package]
+name = "fleet-perf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fleet-proto.workspace = true
+regex = "1.12"
+sha2 = "0.10"

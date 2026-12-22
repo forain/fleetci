@@ -22,6 +22,7 @@ tls = ["dep:rustls", "dep:tokio-rustls"]
 [dependencies]
 fleet-proto.workspace = true
 fleet-delta.workspace = true
+fleet-perf.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

@@ -33,6 +33,11 @@ fn legs_of(rec: &JobRec) -> (Vec<LegView>, LedgerSummary) {
     (legs, total)
 }
 
+fn perf_of(rec: &JobRec) -> Option<fleet_proto::PerfReport> {
+    let mut legs = rec.legs.values();
+    legs.find_map(|l| l.perf.as_ref()?.report.clone())
+}
+
 impl Core {
     pub async fn job_detail(&self, id: &JobId) -> Result<JobDetail, EngineError> {
         let rec = self.job_rec(id).await?;
@@ -83,6 +88,11 @@ impl Core {
             retry_of: rec.meta.retry_of.clone(),
             only_commands: rec.meta.only.values().flatten().cloned().collect(),
             age_s: self.now() - rec.job.created,
+            // The boots are in the result.
+            perf: perf_of(&rec).map(|r| fleet_proto::PerfReport {
+                boots: Vec::new(),
+                ..r
+            }),
             job: rec.job,
         })
     }
@@ -266,6 +276,7 @@ impl Core {
             skipped: with(&["skipped"]),
             not_applicable: with(&["not-applicable"]),
             commands,
+            perf: perf_of(&rec),
             job: rec.job,
         })
     }

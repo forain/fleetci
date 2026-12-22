@@ -19,6 +19,7 @@ pub mod extra;
 pub mod flow;
 pub mod flow_report;
 pub mod lanes;
+pub mod perf;
 pub mod same;
 pub mod sched;
 pub mod shown;
@@ -423,6 +424,7 @@ impl Core {
                 keep: spec.keep,
                 attempt: 1,
                 upload: false,
+                perf: None,
             },
             state: TaskState::Queued,
             machine: None,
@@ -472,6 +474,7 @@ impl Core {
     ) -> std::result::Result<Job, EngineError> {
         let mut meta = meta;
         self.name_lane(&spec, &mut meta).await;
+        self.name_perf_lane(&spec, &mut meta).await;
         let mut eng = self.engine.lock().await;
         let job = self.create_job_locked(&mut eng, spec, actor, meta).await?;
         self.schedule_locked(&mut eng).await?;
@@ -499,6 +502,7 @@ impl Core {
             // The daily comparison of a warm and a cold build.
             JobKind::Build if compares(&spec) && spec.machine.is_some() => {}
             JobKind::CargoCheck if !spec.checks.is_empty() => {}
+            JobKind::Perf => perf::check(self, &spec)?,
             other => {
                 return Err(EngineError::Usage(format!(
                     "job kind {} is not available through this call",
@@ -564,6 +568,11 @@ impl Core {
             if spec.board.as_deref() == Some("rpi5") {
                 leg.leg = LEG_RPI5_BUILD.to_string();
             }
+            if spec.kind == JobKind::Perf {
+                leg.leg = perf::LEG.to_string();
+                leg.state = types::LegState::Building;
+                leg.perf = Some(Default::default());
+            }
             rec.legs.insert(leg.leg.clone(), leg);
         }
         let checks = spec.checks.iter().map(|c| format!("{c}{CHECK_LEG_SUFFIX}"));
@@ -597,7 +606,9 @@ impl Core {
         let legs: Vec<String> = rec.legs.keys().cloned().collect();
         let mut plans = Vec::new();
         for leg in &legs {
-            if rec.legs[leg].state != types::LegState::Done {
+            // A speed test makes its tasks step by step.
+            let own = rec.legs[leg].perf.is_some();
+            if rec.legs[leg].state != types::LegState::Done && !own {
                 let kind = match rec.legs[leg].check {
                     Some(_) => TaskKind::Check,
                     None => TaskKind::Plan,

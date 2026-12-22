@@ -121,7 +121,10 @@ pub fn fake_info(id: &str) -> MachineInfo {
                 "check:rpi5".into(),
                 "board:rpi5".into(),
                 "warm-builds".into(),
+                "perf".into(),
             ]
+        } else if id == "pi1" {
+            vec!["perf".into()]
         } else {
             vec![]
         },
@@ -195,6 +198,7 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
         artifact: None,
         how: None,
         copy_failed: None,
+        perf: None,
     };
     match spec.kind {
         TaskKind::Plan => {

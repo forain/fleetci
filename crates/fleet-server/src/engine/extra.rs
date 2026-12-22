@@ -466,6 +466,7 @@ impl Core {
                     full: false,
                     fresh: false,
                     keep: false,
+                    perf: None,
                 };
                 self.create_job(spec, NIGHTLY_ACTOR, JobMeta::default())
                     .await
@@ -526,7 +527,7 @@ impl Core {
                     c.differs = Some(why);
                 }
                 // Nothing is known; the next one says more.
-                Verdict::InfraError | Verdict::Cancelled => {}
+                Verdict::InfraError | Verdict::Cancelled | Verdict::Inconclusive => {}
             }
         }
         let machines = self.machine_states().await;
@@ -559,6 +560,7 @@ impl Core {
                 full: false,
                 fresh: false,
                 keep: false,
+                perf: None,
             };
             let job = self
                 .create_job(spec, NIGHTLY_ACTOR, JobMeta::default())

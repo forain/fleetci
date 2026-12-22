@@ -274,6 +274,9 @@ pub struct JobDetail {
     /// A task of it runs longer than expected.
     #[serde(default)]
     pub late: bool,
+    /// Speed tests: the verdict for each metric, without the boots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<crate::PerfReport>,
 }
 
 /// One run of one command.
@@ -404,6 +407,9 @@ pub struct JobResult {
     pub not_applicable: Vec<LedgerRow>,
     /// The whole ledger.
     pub commands: Vec<LedgerRow>,
+    /// Speed tests: every metric, and every boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<crate::PerfReport>,
 }
 
 /// `GET /jobs/{id}/wait`.
@@ -547,6 +553,10 @@ pub struct QueueStatus {
     /// The sha recorded by the last `push-done`.
     #[serde(default)]
     pub last_push: Option<Sha>,
+    /// The last speed tests of the lanes in the queue, by lane. For
+    /// information: nothing waits for them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub perf: std::collections::BTreeMap<String, Vec<crate::PerfNote>>,
 }
 
 /// One check of the push gate (design 12.6).

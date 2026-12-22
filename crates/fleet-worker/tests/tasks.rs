@@ -105,14 +105,27 @@ exit 0
 const HARNESS_SH: &str = r#"#!/bin/sh
 # Fake test harness: the argument and output format of the real one.
 arch=$1; tag=$2; shift 2
-suites=; only=; list=
+suites=; only=; list=; raw=
 while [ $# -gt 0 ]; do case $1 in
   --suite) suites="$suites $2"; shift 2;;
   --only) only=$2; shift 2;;
   --list) list=1; shift;;
   --cmdline) shift 2;;
-  *) echo "bad argument $1"; exit 2;;
+  --timeout) shift 2;;
+  --*) echo "bad argument $1"; exit 2;;
+  *) raw=$1; shift;;
 esac; done
+if [ -n "$raw" ]; then
+  # a guest command: its output is in results.txt, as fast as the commit says
+  [ -s disk-$arch.img ] || exit 1
+  echo "$tag $(cat disk-$arch.img | tr '\n' ' ')" >> "$FAKE_BOOTLOG"; echo used >> disk-$arch.img
+  case "$tag" in *"$FAKE_BAD_TAG") [ -n "$FAKE_BAD_TAG" ] && [ ! -e "$FAKE_BOOTLOG.bad" ] && { touch "$FAKE_BOOTLOG.bad"; echo "boot failed"; exit 1; };; esac
+  [ "$FAKE_FAULT" = hangperf ] && sleep 60
+  n=$(sed -n 's/.*speed \([0-9]*\).*/\1/p' kernel/main.rs); k=$(wc -l < "$FAKE_BOOTLOG")
+  mkdir -p "$FFSESSION_OUT/tests-$tag"
+  { echo "=== $raw: RC=0 [ok, 0.1s]"; echo "login ok"; [ -n "$n" ] && echo "BENCH op_ns=$n noise_ns=$((k * k * 100))"; } > "$FFSESSION_OUT/tests-$tag/results.txt"
+  exit 0
+fi
 [ -n "$suites" ] || suites=regress
 cmds=$(mktemp)
 for s in $suites; do case $s in
@@ -640,6 +653,7 @@ impl Host {
             keep: false,
             attempt: 1,
             upload: false,
+            perf: None,
         }
     }
 
@@ -2144,7 +2158,7 @@ async fn low_disk_collects_the_cache_but_not_pinned_keys() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kinds_without_a_runner_still_need_an_argv() {
     let mut h = Host::desk().await;
-    let s = h.spec(TaskKind::PerfRun);
+    let s = h.spec(TaskKind::DeviceStep);
     let id = s.id.clone();
     h.offer(s).await;
     loop {
@@ -2328,4 +2342,149 @@ fn a_worker_reports_the_checks_and_boards_of_its_config() {
     c.checks.insert("rpi5".into(), CheckCfg::default());
     let hooks = RunnerHooks::new(c, PathBuf::from(EXE), "desk", "/s".into(), None);
     assert_eq!(hooks.capabilities(), ["board:rpi5", "check:rpi5"]);
+}
+
+// ---- speed tests
+
+/// A host that measures, with commands that write down what they do.
+async fn perf_host() -> Host {
+    Host::new("perf1", false, None, |c, base| {
+        let log = |w: &str| {
+            let to = base.join("controls.log");
+            vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo {w} >> {}", to.display()),
+            ]
+        };
+        c.perf = Some(fleet_worker::tasks::PerfHostCfg {
+            start: log("on"),
+            stop: log("off"),
+            settle_s: 0,
+            boot_limit_s: 20,
+        });
+    })
+    .await
+}
+
+fn controls(h: &Host) -> String {
+    std::fs::read_to_string(h.base.join("controls.log")).unwrap_or_default()
+}
+
+/// Builds the base and a commit, each with its speed, and asks to compare
+/// them.
+async fn perf_task(h: &mut Host, base: &str, commit_: &str) -> TaskSpec {
+    let mut sides = Vec::new();
+    for speed in [base, commit_] {
+        let m = h.mirror();
+        write(
+            &m.join("kernel/main.rs"),
+            &format!("// speed {speed}\n"),
+            false,
+        );
+        h.sha = commit(&m, speed);
+        let key = h.build().await;
+        sides.push(PerfSide {
+            sha: Sha::new(h.sha.clone()),
+            key,
+        });
+    }
+    let mut s = h.spec(TaskKind::PerfRun);
+    let b = sides.pop().unwrap();
+    s.key = Some(b.key.clone());
+    s.perf = Some(PerfTask {
+        a: sides.pop().unwrap(),
+        b,
+        spec: PerfSpec {
+            base: Sha::new(""),
+            command: "/bin/bench all".into(),
+            pairs: 6,
+            control_pairs: 3,
+            timeout_s: None,
+            lines: None,
+        },
+        limit: 0.02,
+    });
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_speed_test_boots_pairs_and_puts_the_machine_back() {
+    let mut h = perf_host().await;
+    let mut s = perf_task(&mut h, "1000", "1100").await;
+    // The second boot of pair 3 fails once.
+    s.env.insert("FAKE_BAD_TAG".into(), "-p3b".into());
+    let d = h.run(s).await;
+    d.completed();
+    let p = d.result.perf.clone().expect("samples");
+    assert_eq!((p.stopped.as_deref(), p.built_on.as_str()), (None, "perf1"));
+    let good: Vec<&PerfBoot> = p.boots.iter().filter(|b| b.dropped.is_none()).collect();
+    assert_eq!(good.len(), 2 * (3 + 6), "{}", d.log);
+    // The failed boot, and its partner if that had run.
+    assert!((19..=20).contains(&p.boots.len()), "{}", d.log);
+    let bad = |b: &&PerfBoot| b.dropped.is_some();
+    assert!(p.boots.iter().filter(bad).all(|b| b.pair == 3));
+    // Every other pair the other way round.
+    let order: Vec<bool> = good.iter().take(6).map(|b| b.second).collect();
+    assert_eq!(order, [false, true, true, false, false, true]);
+    let rows = fleet_perf::judge(&p.boots, 0.02);
+    let of = |m: &str| rows.iter().find(|r| r.metric == m).unwrap().clone();
+    assert_eq!(of("BENCH op_ns").verdict, PerfVerdict::Fail);
+    assert!((of("BENCH op_ns").ratio - 1.1).abs() < 1e-9);
+    // It grows from boot to boot: the control says that it means nothing.
+    assert_eq!(of("BENCH noise_ns").verdict, PerfVerdict::Inconclusive);
+    // Each boot had fresh images.
+    let log = std::fs::read_to_string(h.base.join("boots.log")).unwrap();
+    assert!(!log.contains("used"), "{log}");
+    assert_eq!(controls(&h), "on\noff\n");
+    assert!(!h.state.join("perf-controls.json").exists());
+    assert!(d.rows.is_empty(), "no test results: {:?}", d.rows);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_speed_test_that_is_stopped_leaves_no_changed_settings() {
+    let mut h = perf_host().await;
+    let mut s = perf_task(&mut h, "1000", "1001").await;
+    s.env.insert("FAKE_FAULT".into(), "hangperf".into());
+    let id = s.id.clone();
+    h.offer(s).await;
+    let marker = h.state.join("perf-controls.json");
+    eventually("it measures", || controls(&h) == "on\n").await;
+    let cancel = ServerMsg::Cancel {
+        task: id.clone(),
+        reason: "test".into(),
+    };
+    h.peer.tx.send(cancel).await.unwrap();
+    let d = h.finish(&id).await;
+    assert_eq!(d.result.outcome, TaskOutcome::Cancelled);
+    eventually("the worker puts them back", || controls(&h) == "on\noff\n").await;
+    eventually("and forgets them", || !marker.exists()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_speed_test_that_cannot_answer_says_so_early() {
+    let mut h = perf_host().await;
+    // A command without numbers.
+    let s = perf_task(&mut h, "x", "y").await;
+    let d = h.run(s).await;
+    assert!(d.infra().1.contains("printed no line"), "{}", d.log);
+    assert_eq!(controls(&h), "on\noff\n");
+    // Images that are gone.
+    let mut s = perf_task(&mut h, "10", "11").await;
+    s.perf.as_mut().unwrap().a.key = BuildKey::new("ab".repeat(32));
+    let d = h.run(s).await;
+    assert_eq!(d.infra().0, InfraCause::ImageMismatch);
+    assert_eq!(controls(&h), "on\noff\n", "nothing was changed for it");
+    // A build for a speed test only has a key of its own.
+    let mut b = h.spec(TaskKind::Build);
+    let plain = h.build().await;
+    b.env.insert(ENV_KEY_SALT.into(), "perf1".into());
+    b.key = Some(fleet_perf::salted(&plain, "perf1"));
+    let d = h.run(b).await;
+    assert_eq!(d.result.rc, Some(0), "{}", d.log);
+    assert_ne!(d.result.key.unwrap(), plain);
+    let mut p = h.spec(TaskKind::Plan);
+    p.env.insert(ENV_KEY_ONLY.into(), "1".into());
+    let d = h.run(p).await;
+    assert_eq!((d.result.key, d.result.planned.len()), (Some(plain), 0));
 }

@@ -58,6 +58,7 @@ fn infra_result(
         artifact: None,
         how: None,
         copy_failed: None,
+        perf: None,
     }
 }
 
@@ -99,7 +100,7 @@ pub fn key_input_diff(plan: &[KeyInput], build: &[KeyInput]) -> Vec<String> {
 /// How often a shard may find its images gone before that ends its leg.
 const GONE_MAX: usize = 5;
 
-fn images_gone(r: &TaskResult) -> bool {
+pub(super) fn images_gone(r: &TaskResult) -> bool {
     matches!(
         &r.outcome,
         TaskOutcome::Infra { cause: InfraCause::ImageMismatch, detail }
@@ -507,6 +508,8 @@ impl Core {
         }
         self.learn_disk(eng, &t, now).await?;
         match t.spec.kind {
+            // Speed tests look at their tasks themselves ([`super::perf`]).
+            TaskKind::Plan if t.meta.leg == super::perf::LEG => Ok(()),
             TaskKind::Plan => self.on_plan_done(eng, &t, &result, now).await,
             TaskKind::Build | TaskKind::FetchArtifact => {
                 self.on_prep_done(eng, &t, &result, now).await
@@ -1475,7 +1478,7 @@ impl Core {
         Ok(())
     }
 
-    async fn forget_artifact(
+    pub(super) async fn forget_artifact(
         &self,
         eng: &mut Engine,
         t: &TaskRow,
@@ -2151,6 +2154,8 @@ impl Core {
                 Verdict::Fail
             } else if any(Verdict::InfraError) || legs.is_empty() {
                 Verdict::InfraError
+            } else if any(Verdict::Inconclusive) {
+                Verdict::Inconclusive
             } else {
                 Verdict::Pass
             };

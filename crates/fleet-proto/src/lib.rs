@@ -8,6 +8,7 @@
 pub mod api;
 pub mod job;
 pub mod machine;
+pub mod perf;
 pub mod queue;
 pub mod quiet;
 pub mod wire;
@@ -15,6 +16,7 @@ pub mod wire;
 pub use api::*;
 pub use job::*;
 pub use machine::*;
+pub use perf::*;
 pub use queue::*;
 pub use wire::*;
 

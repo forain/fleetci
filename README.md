@@ -36,6 +36,7 @@ fleet logs $J --task $J.t3 --follow
 fleet logs $J --task $J.t3 --raw               # with the compiler warnings it leaves out
 fleet evidence $J.t3 --out DIR                 # serial log and more of its failed commands
 fleet run <full-sha> --suite vfs --fresh       # also what passed for the same images before
+fleet perf <base> <commit> --arch x86_64 -- /bin/bench   # slower than its base?
 fleet flow                                   # merges, waiting times, what the machines did
 fleet queue add <lane> <full-sha> "message"
 ```
@@ -73,6 +74,15 @@ cargo build --release
    It runs when the disk still lacks room for a task after old images were
    removed, at most once an hour.
 
+**Speed tests:** `fleet perf` builds both commits with one builder, compares the
+base with itself, then boots base and commit in turn on a machine that does
+nothing else. Each metric is PASS (at most 2 % slower), FAIL, or INCONCLUSIVE
+when the machine was too noisy to tell. To use a Linux machine with KVM for it:
+give it the role `perf-host` in `server.toml`, install
+`deploy/fleet-perf-host.example.sh` with `deploy/fleet-perf.sudoers.example`,
+and add the `[runner.perf]` table shown there to its `worker.toml`. A machine
+with `receives_images = false` must be a builder too.
+
 Before a worker removes a task's work directory it sends the evidence of failed
 commands (serial log, state of the guest, output; no images) to the server.
 `[disk] evidence_gb` limits it, the oldest goes first. It can hold private data
@@ -93,6 +103,7 @@ a network you trust.
 | `fleet-web` | The web pages |
 | `fleet-sched`, `fleet-queue` | Scheduling and merge-queue rules, without I/O |
 | `fleet-delta` | Block-level image differences |
+| `fleet-perf` | Numbers of speed tests: reading them, statistics, the gate |
 | `fleet-proto` | Types shared by all of them |
 | `fleet-sim` | Replays recorded history against the scheduler |
 

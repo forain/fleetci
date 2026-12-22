@@ -190,6 +190,10 @@ pub trait TaskHooks: Send + Sync + 'static {
         None
     }
 
+    /// Called often while no speed test runs here: whatever one changed on
+    /// this machine is undone ([`crate::controls`]). Must return at once.
+    fn restore_host(&self) {}
+
     /// Whether there is a server that takes evidence ([`crate::evidence`]).
     fn takes_evidence(&self) -> bool {
         false

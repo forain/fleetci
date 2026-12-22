@@ -498,6 +498,7 @@ impl Worker {
                         artifact: None,
                         how: None,
                         copy_failed: None,
+                        perf: None,
                     };
                     self.outbox
                         .push(|seq| WorkerMsg::TaskDone { seq, result })?;
@@ -844,6 +845,7 @@ impl Worker {
                     a.rec.bad = bad;
                     a.rec.save(&a.dir, true)?;
                     self.finished.push(Finished::new(a.rec, a.dir));
+                    self.restore_host();
                 }
             }
         }
@@ -911,6 +913,13 @@ impl Worker {
                     tracing::warn!(task = %f.task, "task state not removed: {e}");
                 }
             });
+        }
+    }
+
+    fn restore_host(&self) {
+        let measures = |a: &Active| a.rec.spec.kind == fleet_proto::TaskKind::PerfRun;
+        if !self.active.values().any(measures) {
+            self.opts.hooks.restore_host();
         }
     }
 
@@ -1084,6 +1093,7 @@ impl Worker {
         mut shutdown: Shutdown,
     ) -> anyhow::Result<()> {
         self.collect_orphans();
+        self.restore_host();
         let mut backoff = Backoff::new(self.opts.backoff_min, self.opts.backoff_max);
         let mut link = Link::Down {
             connector,
@@ -1122,6 +1132,7 @@ impl Worker {
                         });
                     }
                     self.collect_garbage();
+                    self.restore_host();
                     self.collect_kept();
                     self.evidence.retry();
                     self.collect_cache_if_low();

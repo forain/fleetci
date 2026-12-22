@@ -405,6 +405,16 @@ impl Db {
         Ok(out)
     }
 
+    /// The last speed tests, newest first.
+    pub async fn perf_jobs(&self) -> Result<Vec<(Job, JobMeta)>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {JOB_COLS} FROM jobs WHERE kind = 'perf' ORDER BY created DESC, id DESC LIMIT 200"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(job_from_row).collect()
+    }
+
     /// Jobs that ran tests of a build key since `since`, newest first.
     pub async fn jobs_with_key(&self, key: &BuildKey, since: Ts) -> Result<Vec<JobId>> {
         let rows = sqlx::query(

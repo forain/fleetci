@@ -226,6 +226,7 @@ fn spec(id: &str, argv: &[&str]) -> TaskSpec {
         keep: false,
         attempt: 1,
         upload: false,
+        perf: None,
     }
 }
 

@@ -264,7 +264,7 @@ impl Sim {
                         });
                     }
                 }
-                Some(Verdict::InfraError) => r.infra_error += 1,
+                Some(Verdict::InfraError | Verdict::Inconclusive) => r.infra_error += 1,
                 Some(Verdict::Cancelled) => r.cancelled += 1,
                 None => r.unfinished += 1,
             }

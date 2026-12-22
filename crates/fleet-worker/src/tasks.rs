@@ -18,6 +18,9 @@
 //! [`LedgerObserver`](crate::ledger::LedgerObserver) that turns harness
 //! output into ledger rows and merges the report into the task result.
 
+mod measure;
+pub use measure::PerfHostCfg;
+
 use crate::buildkey::{self, KeyRequest};
 use crate::cache::{ArtifactId, Cache, CacheError, Short12};
 use crate::guard::{expand_home, FsGuard};
@@ -286,6 +289,9 @@ pub struct RunnerConfig {
     /// end stands for anything.
     #[serde(default)]
     pub warm_check_ignore: Vec<String>,
+    /// This host measures speed ([`fleet_proto::TaskKind::PerfRun`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<PerfHostCfg>,
     /// Commands (substring match) that need a Rust toolchain on the host.
     #[serde(default)]
     pub cargo_commands: Vec<String>,
@@ -361,6 +367,7 @@ impl RunnerConfig {
             warm_places: d_places(),
             warm_wait_s: d_place_wait(),
             warm_check_ignore: Vec::new(),
+            perf: None,
             cargo_commands: Vec::new(),
             lock3: true,
             lock3_dir: None,
@@ -415,6 +422,7 @@ pub fn is_derived(spec: &TaskSpec) -> bool {
                 | TaskKind::FetchArtifact
                 | TaskKind::Manifest
                 | TaskKind::Check
+                | TaskKind::PerfRun
         )
 }
 
@@ -431,6 +439,10 @@ pub struct TaskFile {
     pub receives_images: bool,
     pub cfg: RunnerConfig,
     pub store: Option<HttpStoreCfg>,
+    /// Says that a speed test changed the machine's settings
+    /// ([`crate::controls`]).
+    #[serde(default)]
+    pub perf_marker: Option<PathBuf>,
 }
 
 /// What the task runner leaves for the worker core.
@@ -456,6 +468,9 @@ pub struct RunnerReport {
     /// Builds: why the tree of an earlier one could not be copied.
     #[serde(default)]
     pub copy_failed: Option<String>,
+    /// Speed tests: the boots.
+    #[serde(default)]
+    pub perf: Option<fleet_proto::PerfSamples>,
 }
 
 impl RunnerReport {
@@ -482,6 +497,7 @@ pub struct RunnerHooks {
     state_dir: PathBuf,
     store: Option<HttpStoreCfg>,
     policy: Mutex<Option<MachinePolicy>>,
+    controls: crate::controls::Keeper,
 }
 
 impl RunnerHooks {
@@ -499,6 +515,7 @@ impl RunnerHooks {
             state_dir,
             store,
             policy: Mutex::new(None),
+            controls: Default::default(),
         }
     }
 
@@ -559,6 +576,7 @@ impl TaskHooks for RunnerHooks {
             receives_images: policy.as_ref().map(|p| p.receives_images).unwrap_or(false),
             cfg: self.cfg.clone(),
             store: self.store.clone(),
+            perf_marker: Some(self.state_dir.join(crate::controls::MARKER)),
         };
         std::fs::write(
             dir.join(TASK_FILE),
@@ -599,7 +617,14 @@ impl TaskHooks for RunnerHooks {
             .map(|c| fleet_proto::check_capability(c));
         let warm = self.cfg.warm_builds.is_some();
         let warm = warm.then(|| fleet_proto::WARM_CAPABILITY.to_string());
-        boards.chain(checks).chain(warm).collect()
+        let perf = self.cfg.perf.is_some();
+        let perf = perf.then(|| fleet_proto::PERF_CAPABILITY.to_string());
+        boards.chain(checks).chain(warm).chain(perf).collect()
+    }
+
+    fn restore_host(&self) {
+        let marker = self.state_dir.join(crate::controls::MARKER);
+        self.controls.restore(marker);
     }
 
     fn takes_evidence(&self) -> bool {
@@ -975,6 +1000,23 @@ fn self_boots(harness_dir: &Path, command: &str) -> bool {
 }
 
 impl Runner {
+    fn new(tf: TaskFile, store: Option<Box<dyn ArtifactStore>>) -> Self {
+        Runner {
+            cache: tf.cfg.cache(),
+            guard: FsGuard::new(&tf.farm_roots, &tf.protected_paths),
+            tf,
+            report: RunnerReport::default(),
+            store_override: store,
+            tree_lock: None,
+            place: None,
+            why_cold: None,
+            copied: false,
+            start: String::new(),
+            from_nothing: false,
+            made: None,
+        }
+    }
+
     fn spec(&self) -> &TaskSpec {
         &self.tf.spec
     }
@@ -1415,7 +1457,11 @@ impl Runner {
             env_file: env_file.as_deref(),
             base_image: base.as_deref(),
         };
-        let (key, inputs) = buildkey::compute(&req).map_err(|e| other(e.to_string()))?;
+        let (mut key, inputs) = buildkey::compute(&req).map_err(|e| other(e.to_string()))?;
+        if let Some(salt) = self.tf.spec.env.get(fleet_proto::ENV_KEY_SALT) {
+            // Images of a speed test's own.
+            key = fleet_perf::salted(&key, salt);
+        }
         say(format!(
             "build key {} ({} inputs)",
             key.short12(),
@@ -1531,6 +1577,9 @@ impl Runner {
     fn plan(&mut self) -> Result<i32, Fail> {
         let tree = self.checkout()?;
         self.key(&tree)?;
+        if self.tf.spec.env.contains_key(fleet_proto::ENV_KEY_ONLY) {
+            return Ok(0);
+        }
         let asked: Vec<String> = self
             .tf
             .spec
@@ -2918,23 +2967,9 @@ pub fn run_with_store(task_file: &Path, store: Option<Box<dyn ArtifactStore>>) -
             return RC_INFRA;
         }
     };
-    let guard = FsGuard::new(&tf.farm_roots, &tf.protected_paths);
     let report_file = tf.report.clone();
     let kind = tf.spec.kind;
-    let mut r = Runner {
-        cache: tf.cfg.cache(),
-        tf,
-        guard,
-        report: RunnerReport::default(),
-        store_override: store,
-        tree_lock: None,
-        place: None,
-        why_cold: None,
-        copied: false,
-        start: String::new(),
-        from_nothing: false,
-        made: None,
-    };
+    let mut r = Runner::new(tf, store);
     say(format!(
         "{kind:?} task {} attempt {} at {} for {}",
         r.tf.spec.id,
@@ -2948,6 +2983,7 @@ pub fn run_with_store(task_file: &Path, store: Option<Box<dyn ArtifactStore>>) -
         TaskKind::FetchArtifact => r.fetch(),
         TaskKind::Manifest => r.manifest(),
         TaskKind::Check => r.check(),
+        TaskKind::PerfRun => r.measure(),
         TaskKind::TestShard | TaskKind::HostTest => r.test(),
         other_ => Err(other(format!("{other_:?} tasks need an argv"))),
     };
@@ -3082,10 +3118,12 @@ mod tests {
             keep: false,
             attempt: 1,
             upload: false,
+            perf: None,
         };
         assert!(is_derived(&spec(TaskKind::Plan, &[])));
         assert!(is_derived(&spec(TaskKind::TestShard, &[])));
         assert!(!is_derived(&spec(TaskKind::Build, &["true"])));
-        assert!(!is_derived(&spec(TaskKind::PerfRun, &[])));
+        assert!(is_derived(&spec(TaskKind::PerfRun, &[])));
+        assert!(!is_derived(&spec(TaskKind::DeviceStep, &[])));
     }
 }

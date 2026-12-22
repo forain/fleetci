@@ -298,6 +298,7 @@ impl Core {
             artifact: None,
             how: None,
             copy_failed: None,
+            perf: None,
         });
         t.machine = Some(machine);
         let row = t.clone();

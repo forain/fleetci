@@ -72,6 +72,9 @@ pub struct ServerConfig {
     /// Resource needs and timeouts of the tasks the engine creates.
     #[serde(default)]
     pub tasks: TaskDefaults,
+    /// Speed tests (`fleet perf`).
+    #[serde(default)]
+    pub perf: crate::engine::perf::PerfSettings,
     /// The merge queue (design 12).
     #[serde(default)]
     pub queue: QueueSettings,
@@ -503,6 +506,7 @@ impl ServerConfig {
             state_dir: None,
             skip: Vec::new(),
             tasks: TaskDefaults::default(),
+            perf: Default::default(),
             queue: QueueSettings::default(),
             hygiene: HygieneConfig::default(),
             artifacts: ArtifactConfig::default(),
@@ -654,6 +658,10 @@ impl ServerConfig {
                 "queue.mode = {:?} needs queue.git_dir",
                 self.queue.mode.as_str()
             );
+        }
+        let p = &self.perf;
+        if !(p.limit > 0.0 && p.limit < 1.0 && p.max_s >= 600 && p.drain_max_s >= 60) {
+            bail!("[perf]: want 0 < limit < 1, max_s >= 600 and drain_max_s >= 60");
         }
         let d = &self.disk;
         if !(d.stop_gb >= 0.0 && d.warn_gb >= d.stop_gb) {

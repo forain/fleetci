@@ -1109,7 +1109,7 @@ impl Queue {
                 // Later stages were built on this tip: void whatever they say.
                 self.discard_from(idx + 1, "the parent stage failed", out);
             }
-            Verdict::InfraError => {
+            Verdict::InfraError | Verdict::Inconclusive => {
                 let why = match &self.stages[idx].summary {
                     Some(s) => format!("infrastructure error ({s})"),
                     None => "infrastructure error".to_string(),

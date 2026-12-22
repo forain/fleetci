@@ -2414,9 +2414,10 @@ mod tests {
 
     #[test]
     fn quiet_lease_excludes_host() {
-        // A perf job pinned to the desktop, which runs a lane task and a soak task.
+        // A task that wants the desktop for itself and is no shard; the desktop
+        // runs a lane task and a soak task.
         let mut perf = with_class(task("perf", Arch::X86_64, 1), PriorityClass::Device);
-        perf.spec.kind = TaskKind::PerfRun;
+        perf.spec.kind = TaskKind::HostTest;
         perf.spec.requirements.exclusive = Exclusive::Quiet;
         perf.spec.requirements.pin = Some("desktop".into());
         let other = task("other", Arch::X86_64, 1);
@@ -2523,6 +2524,44 @@ mod tests {
                 reason: Inadmissible::ThermalNoPerf
             }
         );
+    }
+
+    #[test]
+    fn a_speed_test_empties_its_machine_and_lets_the_queue_go_first() {
+        let mut perf = with_class(task("perf", Arch::X86_64, 1), PriorityClass::Device);
+        perf.spec.kind = TaskKind::PerfRun;
+        perf.spec.requirements.exclusive = Exclusive::Quiet;
+        perf.spec.requirements.image_policy = fleet_proto::ImagePolicy::NoImages;
+        perf.spec.requirements.pin = Some("desktop".into());
+        perf.spec.commands.clear();
+        let lane = task("lane", Arch::X86_64, 50);
+        let mut leg = with_class(task("leg", Arch::X86_64, 50), PriorityClass::Queue);
+        leg.spec.key = Some("e".repeat(64).as_str().into());
+        let mut d = desktop();
+        have_key(&mut d, &lane);
+        have_key(&mut d, &leg);
+        // Busy: the machine is held, and lane work that takes long stays out.
+        let mut busy = d.clone();
+        run_on(&mut busy, &task("running", Arch::X86_64, 5), 0);
+        let p = plan(&state(vec![busy.clone()], vec![perf.clone(), lane.clone()]));
+        assert!(
+            matches!(&p.decisions[..], [Decision::Lease { task, .. }] if task.as_str() == "perf"),
+            "{:?}",
+            p.decisions
+        );
+        // The merge queue does not wait for that, held or not.
+        busy.leases.push(window("perf"));
+        let p = plan(&state(
+            vec![busy],
+            vec![perf.clone(), lane.clone(), leg.clone()],
+        ));
+        assert_eq!(places(&p), [("leg", "desktop")]);
+        // Empty: it starts, and then nothing does beside it.
+        let p = plan(&state(vec![d.clone()], vec![perf.clone(), lane.clone()]));
+        assert_eq!(places(&p), [("perf", "desktop")]);
+        run_on(&mut d, &perf, 10);
+        let p = plan(&state(vec![d], vec![lane, leg]));
+        assert!(p.decisions.is_empty(), "{:?}", p.decisions);
     }
 
     #[test]

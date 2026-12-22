@@ -37,6 +37,7 @@ fn purpose(job: &Job, meta: &JobMeta) -> &'static str {
         (JobKind::LaneRun, _) => "lanes: chosen suites",
         (JobKind::CargoCheck, _) => "compile checks",
         (JobKind::Build, _) => "image builds",
+        (JobKind::Perf, _) => "speed tests",
         _ => "other",
     }
 }

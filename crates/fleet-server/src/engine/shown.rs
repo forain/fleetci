@@ -106,6 +106,13 @@ impl Core {
             let what = behind.map_or(machine.to_string(), |t| format!("{t} on {machine}"));
             return Some(format!("waits for {what}{when}"));
         }
+        if let Some(why) = rec
+            .legs
+            .values()
+            .find_map(|l| l.perf.as_ref()?.waits.clone())
+        {
+            return Some(format!("waits: {why}"));
+        }
         // Its own tasks wait for one of another job.
         if let Some((on, prep)) =
             open().find_map(|t| t.meta.bound.as_ref().zip(t.meta.wait_for.as_ref()))

@@ -25,6 +25,16 @@
 <h3>Failed, flaky or skipped</h3>
 {% call command_table(notable, job.id) %}
 {% endif %}
+{% if !perf.is_empty() %}
+<h3>Speed</h3>
+<div class="scroll"><table class="events">
+  <thead><tr><th>Metric (lower is better)</th><th>Base</th><th>Commit</th><th>Change</th><th>95 %</th><th>Base against itself</th><th>Verdict</th></tr></thead>
+  <tbody>{% for r in perf %}<tr>
+    <td class="mono">{{ r[0] }}</td><td class="num">{{ r[1] }}</td><td class="num">{{ r[2] }}</td><td class="num">{{ r[3] }}</td><td class="num">{{ r[4] }}</td><td class="num">{{ r[5] }}</td>
+    <td><span class="pill {{ r[7] }}">{{ r[6] }}</span>{% if !r[8].is_empty() %} <span class="dim small">{{ r[8] }}</span>{% endif %}</td>
+  </tr>{% endfor %}</tbody>
+</table></div>
+{% endif %}
 <h3>Tasks</h3>
 <div class="scroll"><table class="events">
   <thead><tr><th>Task</th><th>Kind</th><th>Machine</th><th>State</th><th>Tests</th><th>Elapsed</th><th>Left</th></tr></thead>

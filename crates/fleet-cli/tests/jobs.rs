@@ -108,7 +108,7 @@ async fn worker(core: Arc<Core>, script: Arc<Mutex<Script>>) {
             os: "linux".into(),
             worker_version: "0.1.0-test".into(),
             has_cargo: true,
-            capabilities: vec!["check:rpi5".into()],
+            capabilities: vec!["check:rpi5".into(), PERF_CAPABILITY.into()],
         },
         running: vec![],
         last_seq: 0,
@@ -176,6 +176,31 @@ async fn worker(core: Arc<Core>, script: Arc<Mutex<Script>>) {
     }
 }
 
+/// Boots of a commit that is `ratio` times slower than its base.
+fn slower(ratio: f64) -> PerfSamples {
+    let mut boots = Vec::new();
+    for (phase, pairs, r) in [(PerfPhase::Control, 5, 1.0), (PerfPhase::Compare, 8, ratio)] {
+        for (pair, second) in (1..=pairs).flat_map(|p| [(p, false), (p, true)]) {
+            let v = (1000.0 + f64::from(pair)) * if second { r } else { 1.0 };
+            boots.push(PerfBoot {
+                phase,
+                pair,
+                second,
+                seconds: 9.0,
+                before: Default::default(),
+                after: Default::default(),
+                dropped: None,
+                metrics: BTreeMap::from([("BENCH op_ns".to_string(), v)]),
+            });
+        }
+    }
+    PerfSamples {
+        built_on: "desktop".into(),
+        boots,
+        stopped: None,
+    }
+}
+
 fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
     let done = outcome == TaskOutcome::Completed;
     let key = BuildKey::new(format!("{}8686", &spec.sha.as_str()[..12]));
@@ -195,8 +220,13 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
         artifact: None,
         how: None,
         copy_failed: None,
+        perf: None,
     };
     if !done {
+        return r;
+    }
+    if spec.kind == TaskKind::PerfRun {
+        r.perf = Some(slower(1.05));
         return r;
     }
     match spec.kind {
@@ -962,4 +992,52 @@ async fn evidence_has_a_limit_and_respects_the_disk() {
         .await
         .unwrap_err();
     assert!(matches!(e, StoreError::Status(507, _)), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_speed_test_from_the_request_to_the_queue_entry() {
+    let r = rig_with(|c| c.machines[0].tags.push(MachineTag::PerfHost)).await;
+    let x = r.repo.commit(Some(&r.base), &[("x", b"x\n")], "x");
+    r.repo.set_ref("refs/heads/lane/fast", &x);
+    let (base, x) = (r.base.as_str(), x.as_str());
+    let args = |pairs| {
+        [
+            "perf",
+            base,
+            x,
+            "--arch",
+            "x86_64",
+            "--pairs",
+            pairs,
+            "--",
+            "/bin/bench all",
+        ]
+    };
+    let (code, _, e) = fleet(&r.url, Some(TOKEN), &args("2")).await;
+    assert_eq!(
+        (code, e.unwrap().message.contains("want 6 to 60")),
+        (2, true)
+    );
+    let job = r.ok(&args("8")).await.trim().to_string();
+    let (code, out, _) = fleet(&r.url, None, &["wait", &job]).await;
+    assert_eq!(code, 1, "{out}");
+    let (code, out, _) = fleet(&r.url, None, &["result", &job]).await;
+    assert_eq!(code, 1);
+    for want in [
+        "/bin/bench all",
+        "FAIL     BENCH op_ns  1004  1055    +5.0%   +5.0% to +5.0%  +0.0%      8",
+        "limit 2%, 26 boots",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    let (_, out, _) = fleet(&r.url, None, &["result", &job, "--json"]).await;
+    let v: JobResult = serde_json::from_str(&out).unwrap();
+    assert_eq!(v.perf.unwrap().boots.len(), 26);
+    // Its lane was found by the branch, and its queue entry shows it.
+    let out = r.ok(&["queue", "add", "fast", x, "fast: x"]).await;
+    let line = out.lines().find(|l| l.contains(&job)).unwrap();
+    assert!(
+        line.contains("fast  x86_64") && line.contains("1 slower"),
+        "{out}"
+    );
 }

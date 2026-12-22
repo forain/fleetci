@@ -102,6 +102,13 @@ mac    = ["mac", "maclane"]
 pi1    = ["pi"]
 pi2    = ["pi2"]
 
+# Speed tests (`fleet perf`), on machines with the role perf-host whose
+# worker.toml has [runner.perf] (see fleet-perf-host.example.sh).
+[perf]
+limit       = 0.02     # a commit may be this much slower than its base
+max_s       = 10800    # a measurement ends after this long
+drain_max_s = 2700     # and its machine is not kept empty for longer than this before
+
 # Resource needs and timeouts of the tasks the engine creates.
 [tasks]
 default_suites      = ["boot"]

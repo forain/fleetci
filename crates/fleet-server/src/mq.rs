@@ -573,6 +573,7 @@ impl Core {
                             full: false,
                             fresh: false,
                             keep: false,
+                            perf: None,
                         };
                         let queue = st.queue.as_ref().expect("loaded");
                         let lane_shas = queue
@@ -1069,7 +1070,14 @@ impl Core {
                 stage.job_state = self.job_rec(job).await.ok().map(|r| r.job.state);
             }
         }
+        let lanes: Vec<String> = view
+            .entries
+            .iter()
+            .filter(|e| matches!(e.state, EntryState::Waiting | EntryState::Testing))
+            .map(|e| e.lane.clone())
+            .collect();
         Ok(QueueStatus {
+            perf: self.perf_notes(&lanes).await?,
             view,
             mode: self.cfg.queue.mode.as_str().to_string(),
             pause_reason: q.pause_reason().map(str::to_string),

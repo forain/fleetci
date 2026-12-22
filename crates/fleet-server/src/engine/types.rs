@@ -121,6 +121,9 @@ pub struct Leg {
     /// This leg was not run: that leg of an earlier job stands for it.
     #[serde(default)]
     pub same_as: Option<(JobId, String)>,
+    /// Speed tests: what is settled, and the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<super::perf::PerfLeg>,
     /// Lanes that could merge in spite of all of `on_base`.
     #[serde(default)]
     pub mergeable: Vec<String>,
@@ -151,6 +154,7 @@ impl Leg {
             mergeable: Vec::new(),
             awaits: BTreeMap::new(),
             same_as: None,
+            perf: None,
         }
     }
 }

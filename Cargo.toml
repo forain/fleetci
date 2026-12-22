@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.17"
+version = "0.2.18"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false
@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 fleet-proto = { path = "crates/fleet-proto" }
 fleet-delta = { path = "crates/fleet-delta" }
+fleet-perf = { path = "crates/fleet-perf" }
 fleet-sched = { path = "crates/fleet-sched" }
 fleet-queue = { path = "crates/fleet-queue" }
 fleet-web = { path = "crates/fleet-web" }

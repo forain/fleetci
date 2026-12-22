@@ -85,6 +85,9 @@ pub struct JobSpec {
     /// Keep workspaces after the job (design 10.5).
     #[serde(default)]
     pub keep: bool,
+    /// What a job of the kind `perf` measures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<crate::PerfSpec>,
 }
 
 impl JobSpec {
@@ -133,6 +136,8 @@ pub enum Verdict {
     /// The infrastructure failed; says nothing about the commit (design 8.5).
     InfraError,
     Cancelled,
+    /// A speed test whose machine was too noisy for an answer.
+    Inconclusive,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,6 +186,14 @@ pub const ENV_BASE: &str = "FLEET_BASE";
 pub const ENV_COMPARE: &str = "FLEET_BUILD_COMPARE";
 /// The capability of a worker that builds in copies of earlier trees.
 pub const WARM_CAPABILITY: &str = "warm-builds";
+
+/// The capability of a worker with a `[runner.perf]` table.
+pub const PERF_CAPABILITY: &str = "perf";
+/// Environment variable of a build that is only for a speed test: its images
+/// get a key of their own, made with this value (the builder's name).
+pub const ENV_KEY_SALT: &str = "FLEET_KEY_SALT";
+/// Environment variable of a plan that only has to tell the build key.
+pub const ENV_KEY_ONLY: &str = "FLEET_KEY_ONLY";
 
 /// The capability a worker reports for a configured check.
 pub fn check_capability(name: &str) -> String {
@@ -322,6 +335,9 @@ pub struct TaskSpec {
     /// because a Pi will fetch it. Never set for hosts' own test images.
     #[serde(default)]
     pub upload: bool,
+    /// `PerfRun` tasks: what is measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<crate::PerfTask>,
 }
 
 impl TaskSpec {
@@ -336,6 +352,7 @@ impl TaskSpec {
                 Some(WARM_CAPABILITY.to_string())
             }
             TaskKind::Build => self.board.as_deref().map(board_capability),
+            TaskKind::PerfRun => Some(PERF_CAPABILITY.to_string()),
             _ => None,
         }
     }
@@ -480,6 +497,9 @@ pub struct TaskResult {
     /// though there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_failed: Option<String>,
+    /// `PerfRun` tasks: every boot with its numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<crate::PerfSamples>,
 }
 
 /// One pinned input of a build key (design 8.1).

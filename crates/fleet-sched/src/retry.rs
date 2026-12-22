@@ -303,6 +303,7 @@ mod tests {
             artifact: None,
             how: None,
             copy_failed: None,
+            perf: None,
         };
         assert_eq!(
             Attempt::from(&r).outcome,

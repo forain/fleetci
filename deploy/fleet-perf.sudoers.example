@@ -1,0 +1,4 @@
+# Lets the worker of a machine that measures speed set it up and put it back
+# (fleet-perf-host.example.sh), and nothing else. The script must belong to
+# root and be writable by nobody else.
+FARMUSER ALL=(root) NOPASSWD: /usr/local/sbin/fleet-perf-host start [0-9]*, /usr/local/sbin/fleet-perf-host stop
