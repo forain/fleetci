@@ -36,6 +36,9 @@ const INDEX: &str = "index";
 const MANIFEST: &str = ".manifest.json";
 const PINS: &str = ".pins";
 const PARTIAL: &str = ".partial";
+const KEEP: &str = ".keep.json";
+/// A wish to keep images that nobody repeats for so long is void.
+const KEEP_S: u64 = 12 * 3600;
 
 /// Names one artifact: the rpi5 board image is a different artifact than
 /// the QEMU image of the same key (design 8.2).
@@ -367,6 +370,46 @@ impl Cache {
         Ok(Pin(file))
     }
 
+    /// Keeps these image sets, whatever else needs room, until told otherwise.
+    pub fn keep(&self, guard: &FsGuard, keys: &[BuildKey]) -> Result<(), CacheError> {
+        if keys.is_empty() && self.kept().is_empty() {
+            return Ok(());
+        }
+        self.ensure_root(guard)?;
+        let to = guard.check_write(&self.root.join(KEEP))?;
+        let tmp = to.with_extension("new");
+        let text = serde_json::to_vec(keys).expect("keys serialise");
+        std::fs::write(&tmp, text).map_err(|e| CacheError::Io("write keep list", e))?;
+        std::fs::rename(&tmp, &to).map_err(|e| CacheError::Io("rename keep list", e))
+    }
+
+    /// See [`Cache::keep`].
+    pub fn kept(&self) -> Vec<BuildKey> {
+        let file = self.root.join(KEEP);
+        let fresh = std::fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().map_or(true, |e| e.as_secs() < KEEP_S));
+        let text = fresh.then(|| std::fs::read(&file).ok()).flatten();
+        text.and_then(|t| serde_json::from_slice(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// Whether the images to be kept fit in here, as large as the one of
+    /// `id` is. `Err`: what is wrong.
+    pub fn room_for_kept(&self, id: &ArtifactId) -> Result<(), String> {
+        let kept = self.kept();
+        let need = dir_size(&self.entry_dir(id)) * kept.len() as u64;
+        if !kept.contains(&id.key) || need <= self.limit_bytes {
+            return Ok(());
+        }
+        let gb = |b: u64| b as f64 / f64::from(1 << 30);
+        Err(fleet_proto::cache_too_small(gb(self.limit_bytes), gb(need)))
+    }
+
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
     fn live_pins(&self) -> Vec<String> {
         let Ok(rd) = std::fs::read_dir(self.root.join(PINS)) else {
             return Vec::new();
@@ -603,6 +646,7 @@ impl Cache {
                             key: BuildKey::new(k.file_name().to_string_lossy().into_owned()),
                             arch,
                             board: (board != "-").then(|| board.clone()),
+                            mb: Some(dir_size(&k.path()) >> 20),
                         });
                     }
                 }
@@ -642,7 +686,8 @@ impl Cache {
     }
 
     /// Evicts least recently used entries until the cache holds at most
-    /// `target` bytes (`None`: the configured limit). Pinned entries stay,
+    /// `target` bytes (`None`: the configured limit). Pinned entries and
+    /// those of [`Cache::keep`] stay,
     /// whatever the size. Staging directories of dead tasks are removed.
     pub fn evict(
         &self,
@@ -680,6 +725,7 @@ impl Cache {
         }
         let target = target.unwrap_or(self.limit_bytes);
         let live = self.live_pins();
+        let kept = self.kept();
         // Downloads nobody works on go before complete artifacts.
         let mut victims: Vec<Entry> = Vec::new();
         for arch in Arch::ALL {
@@ -714,7 +760,7 @@ impl Cache {
             if total <= target {
                 break;
             }
-            if pinned.contains(&key) || live.contains(&prefix) {
+            if pinned.contains(&key) || kept.contains(&key) || live.contains(&prefix) {
                 continue;
             }
             match guard.remove_tree(&dir, &m) {
@@ -885,6 +931,36 @@ mod tests {
         cache.evict(&guard, &[key('b')], Some(0)).unwrap();
         assert!(cache.lookup(&ids[0]).is_none());
         assert!(cache.lookup(&ids[1]).is_some());
+    }
+
+    #[test]
+    fn images_of_a_planned_speed_test_stay() {
+        let (_t, guard, mut cache) = setup();
+        let ids: Vec<ArtifactId> = ['a', 'b', 'c']
+            .iter()
+            .map(|c| ArtifactId::new(&key(*c), Arch::Aarch64, None).unwrap())
+            .collect();
+        for id in &ids {
+            put(&cache, &guard, id, &vec![b'x'; 100_000]);
+        }
+        cache.keep(&guard, &[key('a'), key('b')]).unwrap();
+        cache.evict(&guard, &[], Some(0)).unwrap();
+        let here = |c: &Cache| {
+            ids.iter()
+                .map(|i| c.lookup(i).is_some())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(here(&cache), [true, true, false]);
+        assert!(cache.room_for_kept(&ids[0]).is_ok());
+        cache.limit_bytes = 150_000;
+        let e = cache.room_for_kept(&ids[0]).unwrap_err();
+        assert!(e.contains("artifact_cache_gb"), "{e}");
+        assert!(e.contains(fleet_proto::BAD_SETUP), "{e}");
+        assert!(cache.room_for_kept(&ids[2]).is_ok(), "not one of them");
+        // The test is over.
+        cache.keep(&guard, &[]).unwrap();
+        cache.evict(&guard, &[], Some(0)).unwrap();
+        assert_eq!(here(&cache), [false, false, false]);
     }
 
     #[test]

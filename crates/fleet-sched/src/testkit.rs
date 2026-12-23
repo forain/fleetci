@@ -40,6 +40,7 @@ fn host(
                 never_reboot: name == "mac",
             },
             info: Some(MachineInfo {
+                image_cache_mb: None,
                 id: id.clone(),
                 arch,
                 guest_caps: caps
@@ -90,6 +91,8 @@ fn host(
         local_artifacts: vec![],
         transfer_s: None,
         last_drain: None,
+        last_measured: None,
+        measures_planned: false,
     }
 }
 
@@ -241,6 +244,7 @@ pub fn shard(id: &str, arch: Arch, names: &[&str]) -> QueuedTask {
         avoid_hosts: vec![],
         only_quiet_since: None,
         waiting_since: None,
+        needed_since: None,
         lane: None,
     }
 }

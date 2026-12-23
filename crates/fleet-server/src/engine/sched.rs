@@ -343,8 +343,8 @@ impl Core {
     ///
     /// - A shard bound to a machine whose build or transfer no machine can
     ///   start (the machine ran out of disk since, say) is placed again,
-    ///   and stays away from that machine for a while. Transient trouble
-    ///   gets [`PREP_GRACE_S`] first.
+    ///   and stays away from that machine for a while, unless that is only
+    ///   busy. All of it gets [`PREP_GRACE_S`] first.
     /// - A shard of a job for one machine that this machine may never run
     ///   ends its leg: that was asked for and cannot be done.
     ///
@@ -372,14 +372,20 @@ impl Core {
         for (id, on, prep) in &free {
             let why = eng.waiting.get(prep).and_then(|w| {
                 let (_, why) = w.why.iter().find(|(m, _)| m == on)?;
-                Some(why.to_string())
+                Some(why.clone())
             });
+            let passing = matches!(&why, Some(fleet_sched::placement::WhyNot::Inadmissible { reason }) if reason.passes());
+            let why = why.map(|w| w.to_string());
             let Some(t) = eng.task_mut(id) else { continue };
             t.meta.bound = None;
             t.meta.wait_for = None;
             t.spec.depends_on.clear();
             t.meta.refused.retain(|(m, _)| m != on);
-            t.meta.refused.push((on.clone(), now + DEAD_END_S));
+            // A busy machine is free again in a moment, and is looked at
+            // again in every pass.
+            if !passing {
+                t.meta.refused.push((on.clone(), now + DEAD_END_S));
+            }
             let job = t.spec.job.clone();
             self.save_t(eng, id).await?;
             self.emit_full(
@@ -573,6 +579,14 @@ impl Core {
                     .iter()
                     .filter(|l| l.machine == view.id)
                     .map(|l| HeldLease {
+                        class: eng
+                            .task_job
+                            .get(&l.holder)
+                            .and_then(|j| eng.jobs.get(j))
+                            .map(super::base::class_of),
+                        measures: eng
+                            .task(&l.holder)
+                            .is_some_and(|t| t.spec.kind == TaskKind::PerfRun),
                         kind: l.kind,
                         holder: l.holder.clone(),
                         expires: l.expires,
@@ -592,6 +606,8 @@ impl Core {
                     .collect(),
                 transfer_s: mc.transfer_s,
                 last_drain: eng.last_drain.get(&view.id).copied(),
+                last_measured: eng.last_measured.get(&view.id).copied(),
+                measures_planned: eng.measure_planned(&view.id),
                 view,
             });
         }
@@ -656,6 +672,11 @@ impl Core {
                 }
                 queued.push(QueuedTask {
                     waiting_since: Some(t.created),
+                    needed_since: eng
+                        .waiters(t.id())
+                        .iter()
+                        .filter_map(|w| Some(eng.task(w)?.created))
+                        .min(),
                     lane: lane.clone(),
                     spec: by_measure(eng, t),
                     class: needed_by(eng, j, t),
@@ -1033,6 +1054,7 @@ impl Core {
                 ServerMsg::Offer {
                     task: Box::new(spec.clone()),
                     lease_expires: now + LEASE_S,
+                    keep_images: Self::perf_images(eng, machine),
                 },
             )
             .await;
@@ -1273,7 +1295,11 @@ impl Core {
             let full = est.task(&w.spec, &wm, class, None).seconds;
             // One that has not begun waits itself.
             if w.state == TaskState::Queued {
-                let start = eng.waiting.get(w.id()).and_then(|x| x.est_start_s);
+                let start = eng.waiting.get(w.id()).map(|x| {
+                    // No machine can say when: as long again as until now.
+                    let nobody_knows = || (now - w.created) as f64;
+                    x.est_start_s.unwrap_or_else(nobody_knows)
+                });
                 wait_s += start.unwrap_or(0.0);
             }
             wait_s += match (w.state, w.started) {

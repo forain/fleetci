@@ -126,8 +126,12 @@ impl Runner {
         let marker = self.tf.perf_marker.clone().unwrap_or_default();
         self.wait_for_lock3()?;
         let left = end.saturating_duration_since(Instant::now()).as_secs();
-        crate::controls::start(&marker, &cfg.start, &cfg.stop, left + 300)
-            .map_err(|e| other(format!("the machine cannot be set up: {e}")))?;
+        crate::controls::start(&marker, &cfg.start, &cfg.stop, left + 300).map_err(|e| {
+            let bad = fleet_proto::BAD_SETUP;
+            other(format!(
+                "the start command of [runner.perf] in worker.toml failed: {e}; {bad}"
+            ))
+        })?;
         let out = self.all_pairs(&task, &cfg, &lines, &mut sides, end);
         match crate::controls::restore(&marker) {
             Ok(true) => say("the machine's settings are back"),

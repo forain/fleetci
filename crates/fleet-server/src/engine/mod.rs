@@ -12,6 +12,7 @@
 //! Open jobs live in memory under one mutex and are written through to the
 //! database before any answer leaves; a restart reloads them.
 
+mod alone;
 pub mod base;
 pub mod builders;
 pub(crate) mod eta;
@@ -116,6 +117,10 @@ pub struct Engine {
     pub(crate) quiet: BTreeMap<MachineId, QuietHold>,
     /// When each machine was last opened after such a hold had emptied it.
     pub(crate) last_drain: BTreeMap<MachineId, Ts>,
+    /// What the largest image set of a worker takes on its disk.
+    pub(crate) image_mb: BTreeMap<(MachineId, fleet_proto::Arch), u64>,
+    /// When the last speed test on each machine ended.
+    pub(crate) last_measured: BTreeMap<MachineId, Ts>,
     /// Waiting tasks an alert event has been written for: no machine that
     /// is online can run them.
     pub(crate) stuck_told: std::collections::BTreeSet<TaskId>,
@@ -180,6 +185,22 @@ impl Engine {
             })
             .map(|t| t.id().clone())
             .collect()
+    }
+
+    /// Whether a speed test is to run on `m` that does not yet.
+    pub(crate) fn measure_planned(&self, m: &MachineId) -> bool {
+        self.jobs.values().any(|j| {
+            let on = |l: &Leg| {
+                l.perf
+                    .as_ref()
+                    .is_some_and(|p| p.machine.as_ref() == Some(m))
+            };
+            j.legs.values().any(on)
+                && !j
+                    .tasks
+                    .values()
+                    .any(|t| t.is_active() && t.spec.kind == TaskKind::PerfRun)
+        })
     }
 
     pub(crate) fn has_artifact(
@@ -248,6 +269,11 @@ impl Core {
             if let Some(t) = self.db.kv_get(&format!("last_drain:{}", m.name)).await? {
                 if let Ok(t) = t.parse() {
                     eng.last_drain.insert(m.name.clone(), t);
+                }
+            }
+            if let Some(t) = self.db.kv_get(&format!("last_measured:{}", m.name)).await? {
+                if let Ok(t) = t.parse() {
+                    eng.last_measured.insert(m.name.clone(), t);
                 }
             }
         }

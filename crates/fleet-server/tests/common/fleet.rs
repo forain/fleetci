@@ -39,8 +39,20 @@ pub type Disks = Arc<Mutex<BTreeMap<String, u64>>>;
 /// What machines say their cache holds; the others do not say.
 pub type Held = Arc<Mutex<BTreeMap<String, Vec<HeldImages>>>>;
 
+/// Disk pressure per machine, percent.
+pub type Pressure = Arc<Mutex<BTreeMap<String, f32>>>;
+
+/// How much image caches may hold; the others do not say.
+pub type CacheMb = Arc<Mutex<BTreeMap<String, u64>>>;
+
+/// The images each offer said to keep.
+pub type Kept = Arc<Mutex<BTreeMap<TaskId, Vec<BuildKey>>>>;
+
 pub struct Fleet {
+    pub cache_mb: CacheMb,
+    pub kept: Kept,
     pub disks: Disks,
+    pub pressure: Pressure,
     pub held: Held,
     pub core: Arc<Core>,
     pub clock: Arc<ManualClock>,
@@ -101,9 +113,11 @@ pub fn fake_info(id: &str) -> MachineInfo {
             true,
         ),
         "mac" => (Arch::Aarch64, vec![(Arch::Aarch64, Accel::Hvf)], true),
+        "laptop" => (Arch::X86_64, vec![(Arch::X86_64, Accel::Kvm)], true),
         _ => (Arch::Aarch64, vec![(Arch::Aarch64, Accel::Kvm)], false),
     };
     MachineInfo {
+        image_cache_mb: None,
         id: id.into(),
         arch,
         guest_caps: caps
@@ -123,7 +137,7 @@ pub fn fake_info(id: &str) -> MachineInfo {
                 "warm-builds".into(),
                 "perf".into(),
             ]
-        } else if id == "pi1" {
+        } else if id == "pi1" || id == "laptop" {
             vec!["perf".into()]
         } else {
             vec![]
@@ -131,8 +145,12 @@ pub fn fake_info(id: &str) -> MachineInfo {
     }
 }
 
-fn fake_snapshot(id: &str, now: Ts, disks: &Disks) -> Snapshot {
+fn fake_snapshot(id: &str, now: Ts, disks: &Disks, pressure: &Pressure) -> Snapshot {
     let mut s = snapshot(id, 5.0, vec![]);
+    if let Some(p) = pressure.lock().unwrap().get(id) {
+        s.psi.available = true;
+        s.psi.io_full_avg10 = *p;
+    }
     s.ts = now;
     s.mem_used_mb = 4_000;
     s.mem_free_mb = 60_000;
@@ -243,7 +261,10 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
 }
 
 struct Worker {
+    cache_mb: CacheMb,
+    kept: Kept,
     disks: Disks,
+    pressure: Pressure,
     held: Held,
     id: String,
     core: Arc<Core>,
@@ -279,6 +300,7 @@ impl Worker {
     ) {
         // A machine with the overflow role has cargo and a kept build tree.
         let mut info = fake_info(&self.id);
+        info.image_cache_mb = self.cache_mb.lock().unwrap().get(&self.id).copied();
         info.has_cargo |= self.core.config().machines.iter().any(|m| {
             m.name.as_str() == self.id
                 && m.tags
@@ -305,7 +327,7 @@ impl Worker {
         }
         w.send(WorkerMsg::Heartbeat {
             held: None,
-            snapshot: fake_snapshot(&self.id, self.clock.now(), &self.disks),
+            snapshot: fake_snapshot(&self.id, self.clock.now(), &self.disks, &self.pressure),
         });
         let _ = ready.send(());
         let mut held: BTreeMap<TaskId, (TaskSpec, TaskResult)> = BTreeMap::new();
@@ -314,8 +336,9 @@ impl Worker {
             tokio::select! {
                 m = w.rx.recv() => match m {
                     None => break,
-                    Some(ServerMsg::Offer { task, .. }) => {
+                    Some(ServerMsg::Offer { task, keep_images, .. }) => {
                         let spec = *task;
+                        self.kept.lock().unwrap().insert(spec.id.clone(), keep_images);
                         self.seen.lock().unwrap().offers.push((self.id.clone(), spec.clone()));
                         let plan = self.plan.lock().unwrap().clone();
                         let mut result = default_result(&self.id, &spec, &plan, self.clock.now());
@@ -367,7 +390,7 @@ impl Worker {
                         break;
                     }
                     Some(Ctl::Beat) => {
-                        let mut snapshot = fake_snapshot(&self.id, self.clock.now(), &self.disks);
+                        let mut snapshot = fake_snapshot(&self.id, self.clock.now(), &self.disks, &self.pressure);
                         snapshot.running_tasks = held.keys().cloned().collect();
                         w.send(WorkerMsg::Heartbeat { snapshot, held: self.held.lock().unwrap().get(&self.id).cloned() });
                     }
@@ -414,6 +437,9 @@ impl Fleet {
         let core = Core::open(cfg, clock.clone()).await.unwrap();
         let mut f = Fleet {
             disks: Disks::default(),
+            cache_mb: CacheMb::default(),
+            kept: Kept::default(),
+            pressure: Pressure::default(),
             held: Held::default(),
             core,
             clock,
@@ -445,6 +471,9 @@ impl Fleet {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let w = Worker {
             disks: self.disks.clone(),
+            cache_mb: self.cache_mb.clone(),
+            kept: self.kept.clone(),
+            pressure: self.pressure.clone(),
             held: self.held.clone(),
             id: name.to_string(),
             core: self.core.clone(),

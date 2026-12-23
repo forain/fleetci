@@ -192,6 +192,9 @@ pub const PERF_CAPABILITY: &str = "perf";
 /// Environment variable of a build that is only for a speed test: its images
 /// get a key of their own, made with this value (the builder's name).
 pub const ENV_KEY_SALT: &str = "FLEET_KEY_SALT";
+/// Environment variable of the plans, builds and transfers of a speed test:
+/// which side they are for, `base` or `commit`.
+pub const ENV_PERF_SIDE: &str = "FLEET_PERF_SIDE";
 /// Environment variable of a plan that only has to tell the build key.
 pub const ENV_KEY_ONLY: &str = "FLEET_KEY_ONLY";
 
@@ -424,6 +427,18 @@ impl CommandResult {
 /// dropped from the host's cache since the server heard of it. Nothing
 /// failed; the images have to be made or sent again.
 pub const IMAGES_GONE: &str = "it must be built or fetched here first";
+
+/// Why a machine cannot hold what a speed test needs, in GB.
+pub fn cache_too_small(limit: f64, need: f64) -> String {
+    format!(
+        "the image cache may hold {limit:.1} GB, and the two images of a speed test need {need:.1} GB: \
+         raise artifact_cache_gb in worker.toml; {BAD_SETUP}"
+    )
+}
+
+/// In the detail of an infra error that comes from the machine's
+/// configuration: another try gives the same.
+pub const BAD_SETUP: &str = "somebody has to change that, it is not tried again";
 
 /// Why a task failed, classified by the worker (design 8.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

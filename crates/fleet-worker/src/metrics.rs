@@ -531,6 +531,7 @@ pub fn host_arch() -> Arch {
 pub fn machine_info(name: &str) -> MachineInfo {
     let arch = host_arch();
     MachineInfo {
+        image_cache_mb: None,
         id: MachineId::new(name),
         arch,
         guest_caps: imp::guest_caps(arch),

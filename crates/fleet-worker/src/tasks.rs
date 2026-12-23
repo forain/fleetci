@@ -674,6 +674,16 @@ impl TaskHooks for RunnerHooks {
         self.cfg.cache().held()
     }
 
+    fn image_cache_mb(&self) -> Option<u64> {
+        Some(self.cfg.cache().limit_bytes() >> 20)
+    }
+
+    fn keep_images(&self, guard: &FsGuard, keys: &[BuildKey]) {
+        if let Err(e) = self.cfg.cache().keep(guard, keys) {
+            tracing::warn!("the images of a speed test may be dropped: {e}");
+        }
+    }
+
     fn gc(&self, guard: &FsGuard, pinned: &[BuildKey], need: CacheNeed) {
         let cache = self.cfg.cache();
         let mut pinned = pinned.to_vec();
@@ -685,7 +695,14 @@ impl TaskHooks for RunnerHooks {
                 Some(cache.size().saturating_sub(bytes))
             }
         };
-        match cache.evict(guard, &pinned, target) {
+        let mut done = cache.evict(guard, &pinned, target);
+        let short = |ev: &crate::cache::Evicted| target.is_some_and(|t| ev.bytes_after > t);
+        if matches!(need, CacheNeed::LowDisk) && done.as_ref().is_ok_and(short) {
+            // A full disk stops everything here, a speed test as well.
+            let _ = cache.keep(guard, &[]);
+            done = cache.evict(guard, &pinned, target);
+        }
+        match done {
             Ok(ev) if !ev.removed.is_empty() => tracing::info!(
                 removed = ev.removed.len(),
                 before_mb = ev.bytes_before >> 20,
@@ -2307,7 +2324,15 @@ impl Runner {
         {
             say(format!("note: cache not collected: {e}"));
         }
+        self.room_for_a_speed_test(&id)?;
         r
+    }
+
+    fn room_for_a_speed_test(&self, id: &ArtifactId) -> Result<(), Fail> {
+        match self.tf.spec.env.contains_key(fleet_proto::ENV_PERF_SIDE) {
+            true => self.cache.room_for_kept(id).map_err(other),
+            false => Ok(()),
+        }
     }
 
     fn built(&mut self, id: &ArtifactId, rec: ArtifactRecord) -> Result<i32, Fail> {
@@ -2390,6 +2415,7 @@ impl Runner {
         {
             say(format!("note: cache not collected: {e}"));
         }
+        self.room_for_a_speed_test(&id)?;
         Ok(0)
     }
 

@@ -304,6 +304,12 @@ impl Core {
     /// a heartbeat can be composed just before a build or transfer ends.
     pub(crate) async fn note_held(&self, machine: &MachineId, held: &[HeldImages]) -> Result<()> {
         let mut eng = self.engine.lock().await;
+        for h in held.iter().filter(|h| h.board.is_none()) {
+            if let Some(mb) = h.mb {
+                let known = eng.image_mb.entry((machine.clone(), h.arch)).or_default();
+                *known = mb.max(*known);
+            }
+        }
         let missing: Vec<fleet_sched::LocalArtifact> = eng
             .host_arts
             .iter()
@@ -507,6 +513,11 @@ impl Core {
             self.record_durations(eng, &t, &result, now).await?;
         }
         self.learn_disk(eng, &t, now).await?;
+        if let (TaskKind::PerfRun, Some(m)) = (t.spec.kind, &t.machine) {
+            eng.last_measured.insert(m.clone(), now);
+            let key = format!("last_measured:{m}");
+            self.db.kv_set(&key, &now.to_string()).await?;
+        }
         match t.spec.kind {
             // Speed tests look at their tasks themselves ([`super::perf`]).
             TaskKind::Plan if t.meta.leg == super::perf::LEG => Ok(()),
@@ -648,8 +659,10 @@ impl Core {
             };
             let class = class_of(&r.machine);
             let speed = SpeedClass::of(&t.spec, None);
-            if let (None, Some(reference)) = (
-                overflow,
+            // How long a speed test takes is up to its command.
+            let own = overflow.is_some() || t.spec.kind == TaskKind::PerfRun;
+            if let (false, Some(reference)) = (
+                own,
                 median(&eng.history.all_hosts(&name, cfg.history_window)),
             ) {
                 eng.speeds
@@ -818,6 +831,9 @@ impl Core {
                 .await;
         };
         self.db.save_build_key(&key, &r.key_inputs, now).await?;
+        let mut planned = r.planned.clone();
+        self.new_ones_alone(eng, &job_id, &leg_name, &mut planned)
+            .await?;
         let Some(job) = eng.jobs.get_mut(&job_id) else {
             return Ok(());
         };
@@ -845,7 +861,6 @@ impl Core {
             self.add_task(eng, b).await?;
             return self.save_l(eng, &job_id, &leg_name).await;
         }
-        let mut planned = r.planned.clone();
         let mut note = None;
         if let Some(only) = only.filter(|o| !o.iter().any(|c| c == "*")) {
             let missing: Vec<&String> = only
@@ -1878,6 +1893,8 @@ impl Core {
             ),
         };
         let mut notes: Vec<String> = note.into_iter().collect();
+        let leg = eng.jobs.get(job_id).and_then(|j| j.legs.get(leg_name));
+        notes.extend(leg.and_then(|l| super::alone::note(&l.planned, &l.failed)));
         if !unexpected.is_empty() {
             notes.push(format!("skipped everywhere, unexpected: {unexpected}"));
         }

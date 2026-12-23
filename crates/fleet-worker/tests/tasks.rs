@@ -669,6 +669,7 @@ impl Host {
         self.peer
             .tx
             .send(ServerMsg::Offer {
+                keep_images: vec![],
                 task: Box::new(spec),
                 lease_expires: fleet_worker::now_ts() + 600,
             })
@@ -2521,4 +2522,30 @@ async fn a_speed_test_that_cannot_answer_says_so_early() {
     p.env.insert(ENV_KEY_ONLY.into(), "1".into());
     let d = h.run(p).await;
     assert_eq!((d.result.key, d.result.planned.len()), (Some(plain), 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_command_that_fails_says_that_the_setup_is_wrong() {
+    let mut h = Host::new("perf2", false, None, |c, _| {
+        c.perf = Some(fleet_worker::tasks::PerfHostCfg {
+            start: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo no rights >&2; exit 1".into(),
+            ],
+            settle_s: 0,
+            ..Default::default()
+        });
+    })
+    .await;
+    let s = perf_task(&mut h, "1000", "1100").await;
+    let d = h.run(s).await;
+    match &d.result.outcome {
+        TaskOutcome::Infra { detail, .. } => {
+            assert!(detail.contains("start command"), "{detail}");
+            assert!(detail.contains("no rights"), "{detail}");
+            assert!(detail.contains(fleet_proto::BAD_SETUP), "{detail}");
+        }
+        o => panic!("{o:?}"),
+    }
 }

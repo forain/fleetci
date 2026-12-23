@@ -1844,3 +1844,122 @@ async fn a_host_that_cannot_copy_its_last_tree_is_told_until_it_can() {
     build("cccccccccccccccccccccccccccccccccccccccc").await;
     assert!(alerts().await.is_empty());
 }
+
+#[tokio::test]
+async fn new_and_changed_guest_commands_run_alone_in_a_lane_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut f, repo, _) = sharing(tmp.path()).await;
+    let files: [(&str, &[u8]); 2] = [
+        (
+            "harness/run.py",
+            b"X = ['/bin/old', '/bin/prog -x', 'host:h.py']\n",
+        ),
+        ("userland/prog/src/main.rs", b"1\n"),
+    ];
+    let main = repo.commit(None, &files, "main");
+    repo.set_ref("refs/heads/main", &main);
+    let changed: [(&str, &[u8]); 2] = [
+        (
+            "harness/run.py",
+            b"X = ['/bin/old', '/bin/prog -x', '/bin/new /tmp/dir', 'host:h.py', 'host:n.py']\n",
+        ),
+        ("userland/prog/src/main.rs", b"2\n"),
+    ];
+    let lane = repo.commit(Some(&main), &changed, "lane");
+    f.set_plan(&[
+        "/bin/old",
+        "/bin/prog -x",
+        "/bin/new /tmp/dir",
+        "/bin/put-together",
+        "host:h.py",
+        "host:n.py",
+    ]);
+    let hook = |_: &str, s: &TaskSpec, r: &mut TaskResult| {
+        if s.kind == TaskKind::Plan {
+            for c in r.planned.iter_mut().filter(|c| c.name.starts_with('/')) {
+                c.self_boots = false;
+                c.boot_group = "suite".into();
+            }
+        }
+        let mut groups: Vec<&str> = s
+            .commands
+            .iter()
+            .filter(|c| !c.self_boots)
+            .map(|c| c.boot_group.as_str())
+            .collect();
+        groups.sort();
+        groups.dedup();
+        r.boots_seen = (!groups.is_empty()).then_some(groups.len() as u32);
+        // It needs what /bin/old leaves behind.
+        for c in &mut r.commands {
+            let with = s.commands.iter().find(|x| x.name == c.name).unwrap();
+            let old = |x: &&PlannedCommand| x.name == "/bin/old" && x.boot_group == with.boot_group;
+            if c.name.starts_with("/bin/new") && !s.commands.iter().any(|x| old(&x)) {
+                c.status = CommandStatus::Fail;
+            }
+        }
+        Do::Send
+    };
+    f.set_hook(hook);
+    let groups = |f: &Fleet, job: &JobId| -> std::collections::BTreeMap<String, String> {
+        let shards = f.offers_of(job, TaskKind::TestShard);
+        let all = shards.iter().flat_map(|(_, s)| s.commands.clone());
+        all.map(|c| (c.name, c.boot_group)).collect()
+    };
+    // The queue has passed one that no file of main shows.
+    let spec: JobSpec = serde_json::from_value(
+        serde_json::json!({"kind": "queue-batch", "ref": main, "arches": ["x86_64"]}),
+    )
+    .unwrap();
+    f.set_plan(&["/bin/put-together"]);
+    let batch = f
+        .core
+        .create_job(spec, "queue", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(f.finished(&batch.id).await.verdict, Some(Verdict::Pass));
+    assert_eq!(groups(&f, &batch.id)["/bin/put-together"], "suite");
+    f.set_plan(&[
+        "/bin/old",
+        "/bin/prog -x",
+        "/bin/new /tmp/dir",
+        "/bin/put-together",
+        "host:h.py",
+        "host:n.py",
+    ]);
+
+    let job = f.lane_run(lane.as_str(), &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail));
+    let note = done.note.unwrap();
+    assert!(note.contains("ran alone in a fresh guest"), "{note}");
+    assert!(
+        note.contains("/bin/new /tmp/dir") && !note.contains("/bin/prog"),
+        "{note}"
+    );
+    let g = groups(&f, &job.id);
+    assert_eq!(
+        (g["/bin/old"].as_str(), g["/bin/put-together"].as_str()),
+        ("suite", "suite")
+    );
+    let (new, prog) = (&g["/bin/new /tmp/dir"], &g["/bin/prog -x"]);
+    assert!(new.starts_with("alone-") && prog.starts_with("alone-") && new != prog);
+    assert_eq!(g["host:n.py"], "", "it has a VM of its own");
+
+    // The commit main has: nothing is new. And without the setting.
+    let job = f.lane_run(main.as_str(), &["x86_64"]).await;
+    f.finished(&job.id).await;
+    assert_eq!(groups(&f, &job.id)["/bin/prog -x"], "suite");
+    let mut cfg = f.core.config().clone();
+    cfg.tasks.new_commands_alone = 1;
+    cfg.lanes.share_results = false;
+    f.kill("desktop").await;
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop"], T0 + 60).await;
+    f.set_plan(&["/bin/old", "/bin/prog -x", "/bin/new /tmp/dir"]);
+    f.set_hook(hook);
+    let job = f.lane_run(lane.as_str(), &["x86_64"]).await;
+    assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+    let g = groups(&f, &job.id);
+    assert!(g["/bin/prog -x"].starts_with("alone-"), "the first one");
+    assert_eq!(g["/bin/new /tmp/dir"], "suite", "no more than that");
+}

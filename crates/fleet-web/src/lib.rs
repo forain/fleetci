@@ -692,6 +692,7 @@ mod tests {
                 tags: vec![MachineTag::TesterA64, MachineTag::DevicePi],
                 policy: policy(),
                 info: with_data.then(|| MachineInfo {
+                    image_cache_mb: None,
                     id: id.into(),
                     arch: Arch::Aarch64,
                     guest_caps: vec![GuestCap {

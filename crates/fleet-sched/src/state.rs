@@ -41,6 +41,12 @@ pub struct HeldLease {
     /// after the other, and `holder` is only the next in line.
     #[serde(default)]
     pub shards: bool,
+    /// The class of the holder's job.
+    #[serde(default)]
+    pub class: Option<PriorityClass>,
+    /// Held for a speed test.
+    #[serde(default)]
+    pub measures: bool,
 }
 
 /// A test shard, or a speed test, that has to run while nothing else runs on
@@ -48,6 +54,11 @@ pub struct HeldLease {
 pub fn is_quiet_shard(spec: &TaskSpec) -> bool {
     use fleet_proto::TaskKind::{PerfRun, TestShard};
     matches!(spec.kind, TestShard | PerfRun) && spec.requirements.exclusive == Exclusive::Quiet
+}
+
+/// A speed test.
+pub fn is_measurement(spec: &TaskSpec) -> bool {
+    spec.kind == fleet_proto::TaskKind::PerfRun
 }
 
 /// An image set that is complete on a machine's own disk.
@@ -80,6 +91,12 @@ pub struct HostState {
     /// shards that run alone.
     #[serde(default)]
     pub last_drain: Option<Ts>,
+    /// When the last speed test on the machine ended.
+    #[serde(default)]
+    pub last_measured: Option<Ts>,
+    /// Speed tests are planned for the machine that do not run yet.
+    #[serde(default)]
+    pub measures_planned: bool,
 }
 
 impl HostState {
@@ -115,12 +132,17 @@ impl HostState {
             .any(|a| &a.key == key && a.arch == arch && a.board.as_deref() == board)
     }
 
-    /// Leases that have not expired at `now`.
+    /// A speed test runs on the machine, or is about to.
+    pub fn measures(&self) -> bool {
+        self.active.iter().any(|t| is_measurement(&t.spec))
+    }
+
     /// The machine is held for shards that run alone.
     pub fn shard_lease(&self, now: Ts) -> Option<&HeldLease> {
         self.live_leases(now).find(|l| l.shards)
     }
 
+    /// Leases that have not expired at `now`.
     pub fn live_leases(&self, now: Ts) -> impl Iterator<Item = &HeldLease> {
         self.leases.iter().filter(move |l| l.expires > now)
     }
@@ -150,6 +172,9 @@ pub struct QueuedTask {
     /// Since when this task itself waits.
     #[serde(default)]
     pub waiting_since: Option<Ts>,
+    /// A build or a transfer: since when the oldest task waits that needs it.
+    #[serde(default)]
+    pub needed_since: Option<Ts>,
     /// The lane the job is for, and how many more of its shards may start.
     #[serde(default)]
     pub lane: Option<LaneRoom>,

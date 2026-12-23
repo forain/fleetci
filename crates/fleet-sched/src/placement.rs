@@ -11,7 +11,7 @@ use crate::admission::{admit, free_mem_mb, guest_limit, guests_in_use, Adjust, I
 use crate::eligibility::{
     check_image_transfer, eligible, eligible_beside_drain, ImageSource, Ineligible,
 };
-use crate::state::{is_quiet_shard, ActiveTask, HostState, QueuedTask, SchedState};
+use crate::state::{is_measurement, is_quiet_shard, ActiveTask, HostState, QueuedTask, SchedState};
 use crate::SchedError;
 use fleet_proto::{
     Accel, Exclusive, MachineId, MachineState, PriorityClass, TaskId, TaskKind, TaskSpec, TaskState,
@@ -444,7 +444,14 @@ fn artifact_ready<'a>(state: &'a SchedState, spec: &TaskSpec) -> (f64, Option<&'
         .hosts
         .iter()
         .filter(|h| building(h) || (up(h) && h.has_tag(builder)))
-        .map(|h| (own_build_s(state, h, spec), h))
+        .map(|h| {
+            let wait_s = if building(h) {
+                0.0
+            } else {
+                measure_left_s(state, h)
+            };
+            (wait_s + own_build_s(state, h, spec), h)
+        })
         .min_by(|a, b| a.0.total_cmp(&b.0));
     let regular_idle = state.hosts.iter().any(|h| {
         up(h) && h.has_tag(builder) && !h.active.iter().any(|t| t.spec.kind == TaskKind::Build)
@@ -566,10 +573,12 @@ fn drains_for_queue(state: &SchedState, w: &Work<'_>) -> bool {
     state.config.quiet_queue_first
         && (w.queue_drain
             || w.host.shard_lease(state.now).is_some_and(|l| {
-                state
-                    .queued
-                    .iter()
-                    .any(|q| q.spec.id == l.holder && q.class == PriorityClass::Queue)
+                // The holder is not in every snapshot.
+                l.class == Some(PriorityClass::Queue)
+                    || state
+                        .queued
+                        .iter()
+                        .any(|q| q.spec.id == l.holder && q.class == PriorityClass::Queue)
             }))
 }
 
@@ -668,6 +677,42 @@ fn is_urgent(state: &SchedState, task: &QueuedTask) -> bool {
         && is_quiet_shard(&task.spec)
 }
 
+/// After a speed test, for how long what waited meanwhile goes before the
+/// next one.
+const TURN_S: i64 = 900;
+
+/// Speed tests in a row leave their machine open in between: `task` waited
+/// while the last one ran, so it is its turn now. Otherwise the next one would
+/// find the machine empty and start at once, for as long as there are any.
+fn has_turn(state: &SchedState, task: &QueuedTask, host: &HostState) -> bool {
+    let since = [task.waiting_since, task.needed_since];
+    let since = since.into_iter().flatten().min().unwrap_or(task.created);
+    !is_quiet_shard(&task.spec)
+        && host
+            .last_measured
+            .is_some_and(|end| since <= end && state.now - end <= TURN_S)
+        && host.shard_lease(state.now).is_none_or(|l| l.measures)
+}
+
+/// A speed test, or a build or transfer for one, comes after all other work
+/// of this tick: one runs on its machine, or other work has its turn there.
+fn yields(state: &SchedState, task: &QueuedTask) -> bool {
+    let spec = &task.spec;
+    let on = spec.requirements.pin.as_ref();
+    (is_measurement(spec) || spec.env.contains_key(fleet_proto::ENV_PERF_SIDE))
+        && on
+            .and_then(|m| state.host(m))
+            .is_some_and(|h| h.measures() || state.queued.iter().any(|q| has_turn(state, q, h)))
+}
+
+/// Seconds until the speed test that runs on `host` ends.
+fn measure_left_s(state: &SchedState, host: &HostState) -> f64 {
+    let running = host.active.iter().filter(|t| is_measurement(&t.spec));
+    running
+        .map(|t| remaining_s(state, host, t))
+        .fold(0.0, f64::max)
+}
+
 /// Which hosts a shard that runs alone may consider, of those that could
 /// take it:
 /// 1. a host that is empty now, whatever the others promise: it costs
@@ -691,6 +736,29 @@ fn quiet_choice(works: &[Work<'_>], spec: &TaskSpec, urgent: bool, cands: &mut V
             .any(|t| t.spec.kind == TaskKind::Build && same_artifact(&t.spec, spec))
     };
     let ready = |c: &Candidate| c.image == ImageSource::Local;
+    // Unless all of those measure speed, which takes long, and an empty
+    // builder is done before.
+    let measures = |c: &Candidate| {
+        let h = works[c.idx].host;
+        h.measures() || h.leases.iter().any(|l| l.measures)
+    };
+    let stuck = cands.iter().any(ready) && cands.iter().filter(|c| ready(c)).all(measures);
+    if stuck {
+        let there_s = cands.iter().filter(|c| ready(c)).map(|c| c.finish_s);
+        let there_s = there_s.fold(f64::INFINITY, f64::min);
+        let free = |c: &Candidate| {
+            let w = &works[c.idx];
+            c.now
+                && c.image == ImageSource::BuildHere
+                && w.host.active.is_empty()
+                && w.placed.is_empty()
+                && c.finish_s + CHANGE_OVER_S < there_s
+        };
+        if cands.iter().any(free) && !cands.iter().any(|c| c.now && ready(c)) {
+            cands.retain(free);
+            return;
+        }
+    }
     if cands.iter().any(ready) {
         cands.retain(|c| c.image != ImageSource::BuildHere || builds_key(c));
     }
@@ -827,7 +895,8 @@ fn evaluate(
     let quiet = is_quiet_shard(spec);
     // On a host that empties for a shard that runs alone, other work may
     // still start if it ends before the host is empty anyway.
-    let own = part_of_queue(state, task, host);
+    let turn = w.draining.is_none() && has_turn(state, task, host);
+    let own = turn || part_of_queue(state, task, host);
     let closing = !quiet
         && (w.quiet_placed
             || (w.draining.is_some() && !own)
@@ -859,7 +928,20 @@ fn evaluate(
             .task(spec, host.id(), &host.class, el.accel)
             .seconds
     };
-    let prep_s = prepare_s(state, task, host, el.image);
+    let mut prep_s = prepare_s(state, task, host, el.image);
+    if host.measures_planned
+        && !turn
+        && spec.kind == TaskKind::TestShard
+        && matches!(el.image, ImageSource::BuildHere | ImageSource::Transfer)
+    {
+        // The speed test starts as soon as nothing else runs: before the
+        // shard gets its images.
+        let arch = spec.requirements.arch;
+        prep_s += state
+            .estimator()
+            .measurement(arch, host.id(), &host.class)
+            .seconds;
+    }
     let avoided = task.avoid_hosts.contains(host.id());
     let cand = |delay_s: f64, now: bool, preempt: Vec<TaskId>, drain: bool| Candidate {
         idx,
@@ -1096,6 +1178,9 @@ fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
 /// still starts there if it ends before the host is empty ([`backfill`]).
 /// Afterwards the host is not emptied again for `quiet_pause_s`.
 ///
+/// Speed tests run alone as well, and for long. When one ends, the work that
+/// waited for its machine meanwhile goes before the next one ([`has_turn`]).
+///
 /// Work of a higher class is not held up by a drain, and no drain begins
 /// while it waits, until the shard's job is `quiet_patience_s` old. The
 /// merge queue is never held up by a drain for a lane run.
@@ -1153,10 +1238,16 @@ pub fn plan(state: &SchedState) -> Plan {
     let mut queue: Vec<&QueuedTask> = state.queued.iter().collect();
     // Within a class, shards that run alone come first: they are short, they
     // start only on an empty host, and whatever starts there before them
-    // makes them wait.
+    // makes them wait. A speed test is long: see [`yields`].
+    let last: BTreeSet<&TaskId> = queue
+        .iter()
+        .filter(|t| yields(state, t))
+        .map(|t| &t.spec.id)
+        .collect();
     queue.sort_by(|a, b| {
-        b.class
-            .cmp(&a.class)
+        last.contains(&a.spec.id)
+            .cmp(&last.contains(&b.spec.id))
+            .then_with(|| b.class.cmp(&a.class))
             .then_with(|| is_quiet_shard(&b.spec).cmp(&is_quiet_shard(&a.spec)))
             .then_with(|| queue_order(a, b))
     });
@@ -1313,6 +1404,10 @@ pub fn plan(state: &SchedState) -> Plan {
             let w = &mut works[c.idx];
             w.adjust.take(spec);
             w.placed.push((c.run_s, spec));
+            if c.image == ImageSource::BuildHere && has_turn(state, task, w.host) {
+                // Its build goes before that of the next speed test.
+                w.adjust.builds += 1;
+            }
             if let Some(l) = lane {
                 *started.entry(l.name.as_str()).or_default() += 1;
             }
@@ -2174,6 +2269,8 @@ mod tests {
             expires: NOW + 600,
             since: NOW - 60,
             shards: true,
+            class: None,
+            measures: false,
         });
         let mut soon = laptop();
         have_key(&mut soon, &q);
@@ -2233,6 +2330,8 @@ mod tests {
             expires: NOW + 600,
             since: NOW - 60,
             shards: true,
+            class: None,
+            measures: false,
         }
     }
 
@@ -2470,6 +2569,8 @@ mod tests {
             expires: NOW + 600,
             since: 0,
             shards: false,
+            class: None,
+            measures: false,
         });
         let leg = with_class(task("leg", Arch::X86_64, 1), PriorityClass::Queue);
         let t2 = plan(&state(
@@ -2561,6 +2662,122 @@ mod tests {
         assert_eq!(places(&p), [("perf", "desktop")]);
         run_on(&mut d, &perf, 10);
         let p = plan(&state(vec![d], vec![lane, leg]));
+        assert!(p.decisions.is_empty(), "{:?}", p.decisions);
+    }
+
+    fn measurement(id: &str, on: &str) -> QueuedTask {
+        let mut t = with_class(quiet(id, Arch::X86_64), PriorityClass::Device);
+        t.spec.kind = TaskKind::PerfRun;
+        t.spec.requirements.image_policy = fleet_proto::ImagePolicy::NoImages;
+        t.spec.requirements.pin = Some(on.into());
+        t.spec.commands.clear();
+        t
+    }
+
+    fn perf_laptop() -> HostState {
+        let mut l = laptop();
+        l.view.tags.push(fleet_proto::MachineTag::PerfHost);
+        l
+    }
+
+    #[test]
+    fn a_shard_goes_to_a_free_builder_instead_of_the_machine_that_measures() {
+        let on = |s: &SchedState| {
+            let p = plan(s);
+            places(&p)
+                .into_iter()
+                .map(|(t, m)| (t.to_string(), m.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let mut alone = quiet("s", Arch::X86_64);
+        alone.spec.requirements.accel = vec![Accel::Kvm];
+        for t in [task("s", Arch::X86_64, 1), alone] {
+            let mut l = perf_laptop();
+            have_key(&mut l, &t);
+            run_on(&mut l, &measurement("perf", "laptop"), 60);
+            let mut s = state(vec![desktop(), l], vec![t.clone()]);
+            s.history
+                .record("task:build:x86_64", &desktop().class, None, 90.0);
+            // Nobody knows how long that takes, so it takes long.
+            assert_eq!(on(&s), [("s".to_string(), "desktop".to_string())]);
+            // It is nearly over: that is sooner than a build.
+            s.history
+                .record("task:perf-run:x86_64", &laptop().class, None, 80.0);
+            assert_eq!(on(&s), [], "{:?}", t.spec.requirements.exclusive);
+            assert_eq!(plan(&s).waiting[0].intended, Some("laptop".into()));
+            // It takes longer than it was thought: look again.
+            s.hosts[1].active[0].started = Some(NOW - 600);
+            assert_eq!(on(&s), [("s".to_string(), "desktop".to_string())]);
+        }
+    }
+
+    #[test]
+    fn a_build_behind_a_planned_speed_test_is_a_long_way_off() {
+        // The desktop is full for ten minutes; the laptop only seems free.
+        let mut d = desktop();
+        fill(&mut d, 10);
+        let t = task("s", Arch::X86_64, 1);
+        have_key(&mut d, &t);
+        let mut l = perf_laptop();
+        let mut s = state(vec![d, l.clone()], vec![t.clone()]);
+        s.history
+            .record("task:build:x86_64", &laptop().class, None, 90.0);
+        assert_eq!(places(&plan(&s)), [("s", "laptop")]);
+        l.measures_planned = true;
+        s.hosts[1] = l;
+        assert!(places(&plan(&s)).is_empty());
+    }
+
+    #[test]
+    fn work_that_waited_for_a_speed_test_goes_before_the_next_one() {
+        let next = measurement("next", "laptop");
+        let mut old = task("old", Arch::X86_64, 1);
+        old.waiting_since = Some(NOW - 500);
+        let mut new = task("new", Arch::X86_64, 1);
+        new.waiting_since = Some(NOW - 5);
+        let mut l = perf_laptop();
+        have_key(&mut l, &old);
+        let queue = vec![next.clone(), new, old];
+        let run = |l: &HostState| plan(&state(vec![l.clone()], queue.clone()));
+        assert_eq!(places(&run(&l)), [("next", "laptop")], "none ran before");
+        l.last_measured = Some(NOW - 10);
+        assert!(places(&run(&l)).contains(&("old", "laptop")));
+        assert!(!places(&run(&l)).contains(&("next", "laptop")));
+        // Also when the machine is kept for the next one.
+        l.leases.push(HeldLease {
+            measures: true,
+            ..window("next")
+        });
+        assert_eq!(places(&run(&l)), [("old", "laptop")]);
+        // Not for ever.
+        l.last_measured = Some(NOW - 2 * TURN_S);
+        assert_eq!(places(&run(&l)), [("next", "laptop")]);
+        // Its build goes before the next one's as well.
+        let mut l = perf_laptop();
+        l.last_measured = Some(NOW - 10);
+        let mut theirs = task("theirs", Arch::X86_64, 1);
+        theirs.spec.kind = TaskKind::Build;
+        theirs.class = PriorityClass::Device;
+        theirs.spec.requirements.pin = Some("laptop".into());
+        let side = fleet_proto::ENV_PERF_SIDE;
+        theirs.spec.env.insert(side.into(), "base".into());
+        let mut old = task("old", Arch::X86_64, 1);
+        old.waiting_since = Some(NOW - 500);
+        let p = plan(&state(vec![l], vec![theirs, old]));
+        assert_eq!(places(&p), [("old", "laptop")]);
+    }
+
+    #[test]
+    fn a_drain_for_the_queue_is_seen_without_its_shard() {
+        // Shards that wait for a build are looked at in a pass of their own.
+        let t = task("bound", Arch::X86_64, 1);
+        let mut d = desktop();
+        run_on(&mut d, &task("long", Arch::X86_64, 60), 0);
+        d.leases.push(HeldLease {
+            class: Some(PriorityClass::Queue),
+            ..window("elsewhere")
+        });
+        let p = plan(&state(vec![d], vec![t]));
         assert!(p.decisions.is_empty(), "{:?}", p.decisions);
     }
 
@@ -2991,6 +3208,8 @@ mod tests {
                 expires: NOW + 600,
                 since: 0,
                 shards: false,
+                class: None,
+                measures: false,
             });
             h
         };
@@ -3343,6 +3562,8 @@ mod tests {
             expires: NOW + 60,
             since: NOW - 100,
             shards: true,
+            class: None,
+            measures: false,
         });
         let out = plan(&state(vec![d, l], vec![t]));
         assert_eq!(leased(&out), [("q", "laptop")]);
@@ -3512,6 +3733,8 @@ mod tests {
             expires: NOW + 60,
             since: NOW - 7200,
             shards: true,
+            class: None,
+            measures: false,
         });
         let build = |class: PriorityClass| {
             let mut b = with_class(task("build", Arch::X86_64, 0), class);

@@ -238,6 +238,11 @@ pub struct TaskDefaults {
     /// there differs. Any other test, and all of them without this list, may
     /// read any file: for those the whole tree has to be the same.
     pub guest_test_paths: Vec<String>,
+    /// In a lane run, so many guest commands that are new or changed against
+    /// main get a boot of their own: one that needs what another leaves
+    /// behind fails there, and not only in the merge queue. 0: none. Needs
+    /// `guest_test_paths` and `queue.git_dir`.
+    pub new_commands_alone: u32,
 }
 
 /// One entry of [`TaskDefaults::accepted_skips`].
@@ -308,6 +313,7 @@ impl Default for TaskDefaults {
             accepted_skips: Vec::new(),
             exclusive_commands: Vec::new(),
             guest_test_paths: Vec::new(),
+            new_commands_alone: 12,
             check_cpus: 2,
             check_mem_mb: 4096,
             check_disk_mb: 4096,

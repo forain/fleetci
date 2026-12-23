@@ -257,6 +257,9 @@ impl SpeedFactors {
     }
 }
 
+/// A speed test nobody has timed yet.
+const DEFAULT_MEASURE_S: f64 = 1200.0;
+
 /// Where an estimate came from, best first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -357,6 +360,9 @@ impl<'a> Estimator<'a> {
         accel: Option<Accel>,
     ) -> Estimate {
         let speed_class = SpeedClass::of(spec, accel);
+        if spec.kind == TaskKind::PerfRun {
+            return self.measurement(spec.requirements.arch, machine, class);
+        }
         if spec.commands.is_empty() {
             let default_s = match spec.kind {
                 TaskKind::Build => self.config.default_build_s,
@@ -383,7 +389,13 @@ impl<'a> Estimator<'a> {
         total
     }
 
-    /// Estimate for building `arch` images on a host.
+    /// Estimate for one speed test on a host.
+    pub fn measurement(&self, arch: Arch, machine: &MachineId, class: &HostClass) -> Estimate {
+        let name = format!("task:perf-run:{}", arch.as_str());
+        let speed = SpeedClass::Host;
+        self.lookup(&name, machine, class, None, speed, DEFAULT_MEASURE_S)
+    }
+
     /// What builds of `kind` took on `machine`: its own history, else the
     /// configured seed. `None` when neither exists: there is no honest
     /// number, and no default stands in for one.
@@ -404,6 +416,7 @@ impl<'a> Estimator<'a> {
         })
     }
 
+    /// Estimate for building `arch` images on a host.
     pub fn build(&self, arch: Arch, machine: &MachineId, class: &HostClass) -> Estimate {
         self.lookup(
             &build_history_name(arch),

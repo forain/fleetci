@@ -22,9 +22,10 @@ use super::{builder_tag, Engine, EngineError};
 use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{
-    Accel, BuildKey, Exclusive, ImagePolicy, JobId, JobKind, JobSpec, MachineId, MachineState,
-    MachineTag, PerfNote, PerfReport, PerfSide, PerfTask, PerfVerdict, Sha, TaskId, TaskKind,
-    TaskOutcome, TaskState, Ts, Verdict, ENV_KEY_ONLY, ENV_KEY_SALT, PERF_CAPABILITY,
+    Accel, Arch, BuildKey, Exclusive, ImagePolicy, JobId, JobKind, JobSpec, MachineId,
+    MachineState, MachineTag, PerfNote, PerfReport, PerfSide, PerfTask, PerfVerdict, Sha, TaskId,
+    TaskKind, TaskOutcome, TaskState, Ts, Verdict, BAD_SETUP, ENV_KEY_ONLY, ENV_KEY_SALT,
+    ENV_PERF_SIDE, PERF_CAPABILITY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -32,8 +33,6 @@ use std::collections::BTreeMap;
 
 /// The only leg of such a job.
 pub const LEG: &str = "perf";
-/// In the environment of its plans, builds and transfers: `base` or `commit`.
-const ENV_SIDE: &str = "FLEET_PERF_SIDE";
 /// Tries of one step that end for reasons of the machine.
 const TRIES: usize = 3;
 /// A machine that could not be emptied in time is left alone for this long.
@@ -100,7 +99,9 @@ fn step(rec: &JobRec, kind: TaskKind, side: Option<&str>) -> Step {
         .tasks
         .values()
         .filter(|t| t.spec.kind == kind)
-        .filter(|t| side.is_none_or(|s| t.spec.env.get(ENV_SIDE).map(String::as_str) == Some(s)))
+        .filter(|t| {
+            side.is_none_or(|s| t.spec.env.get(ENV_PERF_SIDE).map(String::as_str) == Some(s))
+        })
         .collect();
     all.sort_by_key(|t| number(t.id()));
     let Some(last) = all.last() else {
@@ -122,6 +123,9 @@ fn step(rec: &JobRec, kind: TaskKind, side: Option<&str>) -> Step {
             Step::Failed(format!("{} ended with {rc}", last.id()))
         }
         (TaskOutcome::Completed, None) => Step::GaveUp(format!("{} ran out of time", last.id())),
+        (TaskOutcome::Infra { detail, .. }, _) if detail.contains(BAD_SETUP) => {
+            Step::GaveUp(format!("{} on {}: {detail}", last.id(), r.machine))
+        }
         _ if all.len() < TRIES => Step::Todo,
         _ => Step::GaveUp(format!("{}: {}", last.id(), super::flow::outcome_text(r))),
     }
@@ -248,6 +252,10 @@ impl Core {
         let spec = rec.job.spec.perf.clone().expect("checked at creation");
         let sides = [("base", &spec.base), ("commit", &rec.job.spec.sha)];
         let infra = |note: String| Ok(Some((Verdict::InfraError, note)));
+
+        if let Some(why) = self.perf_cache_too_small(eng, &rec, arch).await {
+            return infra(why);
+        }
 
         // The keys.
         let mut keys = Vec::new();
@@ -383,7 +391,19 @@ impl Core {
         }
         leg.keys = keys.clone();
 
-        // The images on the machine.
+        // The images on the machine. One test after the other: the images of
+        // all of them might not have room there, and nothing can be made or
+        // sent while one runs.
+        let before = eng.jobs.values().find(|j| {
+            j.id() < id
+                && j.legs
+                    .get(LEG)
+                    .and_then(|l| l.perf.as_ref())
+                    .is_some_and(|p| {
+                        p.machine.as_ref() == Some(&on) && p.waits.is_none() && p.report.is_none()
+                    })
+        });
+        let before = before.map(|j| j.id().clone());
         let mut ready = true;
         for (i, (name, sha)) in sides.into_iter().enumerate() {
             let key = &keys[i];
@@ -397,12 +417,18 @@ impl Core {
             } else {
                 TaskKind::Build
             };
+            let there = !(receives && kind == TaskKind::Build);
             match step(&rec, kind, Some(name)) {
                 Step::Open => {}
+                Step::Todo | Step::Done(_) if there && before.is_some() => {
+                    let first = before.as_ref().expect("just checked");
+                    leg.waits = Some(format!("{first} measures on {on} first"));
+                }
                 // It was good, and the images are gone again.
                 Step::Todo | Step::Done(_) => {
                     let n = rec.tasks.values().filter(|t| {
-                        t.spec.kind == kind && t.spec.env.get(ENV_SIDE).is_some_and(|s| s == name)
+                        t.spec.kind == kind
+                            && t.spec.env.get(ENV_PERF_SIDE).is_some_and(|s| s == name)
                     });
                     if n.count() >= 2 * TRIES {
                         return infra(format!("the images of the {name} do not stay on {on}"));
@@ -432,6 +458,44 @@ impl Core {
             return Ok(None);
         }
         self.perf_measure(eng, &rec, leg, &on, &keys, now).await
+    }
+
+    /// Why no machine this test may use can hold both images, if that is
+    /// known.
+    async fn perf_cache_too_small(&self, eng: &Engine, rec: &JobRec, arch: Arch) -> Option<String> {
+        // What they take on the machine itself, else at least elsewhere.
+        let need_on = |m: &MachineId| {
+            let all = eng.image_mb.iter().filter(|((_, a), _)| *a == arch);
+            let own = eng.image_mb.get(&(m.clone(), arch));
+            own.or(all.map(|(_, mb)| mb).min()).map(|mb| 2 * mb)
+        };
+        let named = rec.job.spec.machine.as_ref();
+        let mut why = None;
+        for m in self.machines().await {
+            if !m.tags.contains(&MachineTag::PerfHost)
+                || !m.tags.contains(&super::tester_tag(arch))
+                || named.is_some_and(|n| n != &m.id)
+            {
+                continue;
+            }
+            let limit = m.info.as_ref()?.image_cache_mb?;
+            let need = need_on(&m.id)?;
+            if limit >= need {
+                return None;
+            }
+            let gb = |mb: u64| mb as f64 / 1024.0;
+            let text = fleet_proto::cache_too_small(gb(limit), gb(need));
+            why = Some(format!("{}: {text}", m.id));
+        }
+        why
+    }
+
+    /// The images on `m` that the next speed test there needs.
+    pub(super) fn perf_images(eng: &Engine, m: &MachineId) -> Vec<BuildKey> {
+        let legs = eng.jobs.values().filter_map(|j| j.legs.get(LEG));
+        legs.filter_map(|l| l.perf.as_ref())
+            .find(|p| p.machine.as_ref() == Some(m) && !p.keys.is_empty() && p.report.is_none())
+            .map_or(vec![], |p| p.keys.clone())
     }
 
     /// The measuring task, and what it found.
@@ -477,7 +541,7 @@ impl Core {
                 let mut t =
                     self.perf_task(eng, id, TaskKind::PerfRun, "both", &rec.job.spec.sha, now);
                 let td = &self.config().tasks;
-                t.spec.env.remove(ENV_SIDE);
+                t.spec.env.remove(ENV_PERF_SIDE);
                 t.spec.key = Some(keys[1].clone());
                 t.spec.timeout_s = set.max_s;
                 t.spec.perf = Some(PerfTask {
@@ -608,7 +672,7 @@ impl Core {
         t.spec.sha = sha.clone();
         t.spec.key = None;
         t.spec.env.remove("FLEET_MAIN");
-        t.spec.env.insert(ENV_SIDE.into(), side.into());
+        t.spec.env.insert(ENV_PERF_SIDE.into(), side.into());
         if kind == TaskKind::Plan {
             t.spec.env.insert(ENV_KEY_ONLY.into(), "1".into());
         }
@@ -620,7 +684,7 @@ impl Core {
         &self,
         a: &BuildKey,
         b: &BuildKey,
-        arch: fleet_proto::Arch,
+        arch: Arch,
     ) -> Result<(bool, [bool; 2])> {
         let mut by = Vec::new();
         for k in [a, b] {

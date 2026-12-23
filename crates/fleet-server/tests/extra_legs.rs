@@ -503,7 +503,8 @@ async fn warm_builds_are_compared_with_cold_ones_once_a_day() {
     })
     .await;
     let bad = std::sync::Arc::new(AtomicBool::new(false));
-    let b = bad.clone();
+    let hold = std::sync::Arc::new(AtomicBool::new(false));
+    let (b, h) = (bad.clone(), hold.clone());
     r.f.set_hook(move |_, s, res| {
         if s.env.contains_key(ENV_COMPARE) && s.kind == TaskKind::Build {
             assert_eq!(s.key, None, "nobody may wait for its images");
@@ -511,6 +512,9 @@ async fn warm_builds_are_compared_with_cold_ones_once_a_day() {
             if b.load(Ordering::SeqCst) && s.requirements.arch == Arch::X86_64 {
                 res.rc = Some(98);
                 res.how = Some("warm and cold differ in 1 files: /bin/x".into());
+            }
+            if h.load(Ordering::SeqCst) {
+                return Do::Hold;
             }
         }
         Do::Send
@@ -545,8 +549,43 @@ async fn warm_builds_are_compared_with_cold_ones_once_a_day() {
         shown[0].contains("desktop x86_64") && shown[0].contains("/bin/x"),
         "{shown:?}"
     );
+    // While the next one runs, and may be of a newer commit, the message
+    // still names the job it comes from.
+    let told = events_of(&r.f.core, "alert.warm-build").await;
+    let from = told[0].job.clone().unwrap();
+    assert!(shown[0].contains(&format!("({from})")), "{shown:?}");
     bad.store(false, Ordering::SeqCst);
+    hold.store(true, Ordering::SeqCst);
     r.f.advance(24 * H).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        r.f.advance(5).await;
+        let seen: Vec<TaskId> = held
+            .iter()
+            .map(|(_, s): &(String, TaskSpec)| s.id.clone())
+            .collect();
+        let next = |_: &str, s: &TaskSpec| {
+            s.kind == TaskKind::Build && s.job > from && !seen.contains(&s.id)
+        };
+        held.push(r.f.offer_where("the next check", next).await);
+        let shown = r.alerts().await;
+        let it = shown.iter().find(|a| a.contains("/bin/x"));
+        assert!(
+            it.is_none_or(|a| a.contains(&format!("({from})"))),
+            "{shown:?}"
+        );
+        let (m, s) = held.last().unwrap();
+        if s.requirements.arch == Arch::X86_64 {
+            assert!(
+                it.unwrap().contains(&format!("({}) runs", s.job)),
+                "{shown:?}"
+            );
+        }
+        let (m, id) = (m.clone(), s.id.clone());
+        r.f.release(&m, &id);
+        r.f.finished(&s.job).await;
+    }
+    hold.store(false, Ordering::SeqCst);
     day().await;
     assert!(r.alerts().await.is_empty());
 }

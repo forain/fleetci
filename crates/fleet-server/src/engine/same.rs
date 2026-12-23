@@ -256,6 +256,11 @@ impl Core {
             if let (true, Some(r)) = (clean, mine.iter().find(|r| here(&r.ran_host))) {
                 // Where it ran, not where it was taken over before.
                 let row = old.rec.tasks.get(&r.task);
+                // In company it does not say what it would do alone.
+                let as_here = |t: &TaskRow| t.spec.commands.iter().any(|c| c == command);
+                if super::alone::runs_alone(command) && !row.is_some_and(as_here) {
+                    continue;
+                }
                 let ran = row.and_then(|t| t.meta.taken_from.clone());
                 return Some(Found::Passed(ran.unwrap_or(r.task.clone()), r.clone()));
             }

@@ -399,6 +399,7 @@ impl Worker {
         let mut w = Self {
             info: MachineInfo {
                 capabilities: opts.hooks.capabilities(),
+                image_cache_mb: opts.hooks.image_cache_mb(),
                 ..crate::metrics::machine_info(&opts.name)
             },
             disk_floor_gb: opts.disk_floor_gb,
@@ -752,7 +753,11 @@ impl Worker {
             ServerMsg::Offer {
                 task,
                 lease_expires,
-            } => self.on_offer(*task, lease_expires)?,
+                keep_images,
+            } => {
+                self.opts.hooks.keep_images(&self.guard, &keep_images);
+                self.on_offer(*task, lease_expires)?
+            }
             ServerMsg::Renew {
                 tasks,
                 lease_expires,

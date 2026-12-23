@@ -232,6 +232,7 @@ fn spec(id: &str, argv: &[&str]) -> TaskSpec {
 
 fn offer(spec: TaskSpec) -> ServerMsg {
     ServerMsg::Offer {
+        keep_images: vec![],
         task: Box::new(spec),
         lease_expires: fleet_worker::now_ts() + 300,
     }
@@ -754,6 +755,7 @@ async fn offers_are_refused_without_lease_while_draining_or_by_the_guard() {
 
     // No valid lease, no work.
     let expired = ServerMsg::Offer {
+        keep_images: vec![],
         task: Box::new(spec("j-7.t1", &["true"])),
         lease_expires: fleet_worker::now_ts() - 1,
     };

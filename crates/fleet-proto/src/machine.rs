@@ -129,6 +129,9 @@ pub struct MachineInfo {
     /// such tasks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// How much the worker's image cache may hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_cache_mb: Option<u64>,
 }
 
 /// Linux pressure-stall numbers, percent. Zero where unavailable (macOS).

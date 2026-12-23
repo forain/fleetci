@@ -72,6 +72,7 @@ pub async fn open(dir: &Path, machines: &[(&str, Arch)]) -> (Arc<Core>, Arc<Manu
 
 pub fn info(id: &str) -> MachineInfo {
     MachineInfo {
+        image_cache_mb: None,
         id: id.into(),
         arch: Arch::Aarch64,
         guest_caps: vec![GuestCap {

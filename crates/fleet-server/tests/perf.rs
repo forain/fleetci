@@ -325,3 +325,251 @@ async fn requests_that_cannot_give_an_answer_are_refused() {
         assert!(r.text.contains(want), "{want}: {}", r.text);
     }
 }
+
+/// The desktop builds and tests x86_64, and so does the laptop, which also
+/// measures speed.
+async fn with_laptop(dir: &Path, names: &[&str]) -> Fleet {
+    let cfg = config_with(dir, |c| {
+        let mut l = c.machines[0].clone();
+        l.name = "laptop".into();
+        l.tags = vec![
+            MachineTag::BuilderX86,
+            MachineTag::TesterX86,
+            MachineTag::PerfHost,
+        ];
+        l.policy.max_guests = 2;
+        l.policy.max_parallel_builds = 1;
+        for m in &mut c.machines {
+            m.tags.retain(|t| *t != MachineTag::PerfHost);
+        }
+        c.machines.push(l);
+    });
+    Fleet::start_with(dir, cfg, names, T0).await
+}
+
+/// Measurements run until they are released.
+fn holds_measurements(_: &str, s: &TaskSpec, r: &mut TaskResult) -> Do {
+    if s.kind == TaskKind::PerfRun {
+        r.perf = Some(samples(1.0, 1.0));
+        return Do::Hold;
+    }
+    Do::Send
+}
+
+fn measures(m: &str, s: &TaskSpec) -> bool {
+    m == "laptop" && s.kind == TaskKind::PerfRun
+}
+
+#[tokio::test]
+async fn a_shard_does_not_wait_for_the_machine_that_measures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = with_laptop(tmp.path(), &["desktop", "laptop"]).await;
+    f.set_hook(holds_measurements);
+    f.submit(request("x86_64")).await;
+    f.offer_where("the measurement", measures).await;
+    f.advance(10).await;
+    // The desktop's disk is busy for a moment, just as it should build.
+    f.pressure.lock().unwrap().insert("desktop".into(), 0.0);
+    f.advance(10).await;
+    f.set_hook(|m, s, r| match s.kind {
+        TaskKind::Plan => Do::Hold,
+        _ => holds_measurements(m, s, r),
+    });
+    // The commit whose images the laptop has.
+    let run = f.lane_run(SHA_B, &["x86_64"]).await;
+    let plan = |_: &str, s: &TaskSpec| s.kind == TaskKind::Plan && s.job == run.id;
+    let (on, plan) = f.offer_where("the plan", plan).await;
+    f.pressure.lock().unwrap().insert("desktop".into(), 18.0);
+    f.advance(10).await;
+    f.release(&on, &plan.id);
+    for _ in 0..6 {
+        f.advance(10).await;
+    }
+    assert!(of(&f, &run.id, TaskKind::TestShard).is_empty());
+    f.pressure.lock().unwrap().insert("desktop".into(), 0.0);
+    f.advance(10).await;
+    let done = f.finished(&run.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    for kind in [TaskKind::Build, TaskKind::TestShard] {
+        assert!(of(&f, &run.id, kind).iter().all(|(m, _)| m == "desktop"));
+    }
+}
+
+#[tokio::test]
+async fn a_build_that_waits_for_a_busy_disk_is_not_kept_from_the_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = with_laptop(tmp.path(), &["desktop"]).await;
+    // One build runs and holds both slots of the desktop with another.
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::Build if !s.sha.as_str().starts_with('c') => Do::Hold,
+        _ => Do::Send,
+    });
+    f.lane_run(SHA_A, &["x86_64"]).await;
+    f.lane_run(SHA_B, &["x86_64"]).await;
+    let build = |c: char| {
+        move |_: &str, s: &TaskSpec| s.kind == TaskKind::Build && s.sha.as_str().starts_with(c)
+    };
+    let (_, first) = f.offer_where("a build", build('a')).await;
+    f.offer_where("a build", build('b')).await;
+    let run = f.lane_run(&"c".repeat(40), &["x86_64"]).await;
+    eventually("it waits for its build", || async {
+        !events_of(&f.core, "task.bound")
+            .await
+            .iter()
+            .all(|e| e.job.as_ref() != Some(&run.id))
+    })
+    .await;
+    f.pressure.lock().unwrap().insert("desktop".into(), 18.0);
+    f.advance(10).await;
+    f.release("desktop", &first.id);
+    for _ in 0..6 {
+        f.advance(10).await;
+    }
+    let unbound = events_of(&f.core, "task.unbound").await;
+    assert!(unbound.iter().any(|e| e.job.as_ref() == Some(&run.id)));
+    // As soon as the disk is quiet, not ten minutes later.
+    f.pressure.lock().unwrap().insert("desktop".into(), 0.0);
+    f.advance(10).await;
+    let done = f.finished(&run.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+}
+
+#[tokio::test]
+async fn speed_tests_in_a_row_let_other_work_in_between() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = with_laptop(tmp.path(), &["laptop"]).await;
+    f.set_hook(holds_measurements);
+    let first = f.submit(request("x86_64")).await;
+    let (_, m1) = f.offer_where("the measurement", measures).await;
+    let mut others = Vec::new();
+    for c in ["c", "d"] {
+        let mut body = request("x86_64");
+        body["ref"] = c.repeat(40).into();
+        others.push(f.submit(body).await);
+    }
+    // No other machine is there for it.
+    let run = f.lane_run(&"e".repeat(40), &["x86_64"]).await;
+    f.advance(10).await;
+    f.release("laptop", &m1.id);
+    f.finished(&first.id).await;
+    let done = f.finished(&run.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let second = |m: &str, s: &TaskSpec| measures(m, s) && s.id != m1.id;
+    let (_, m2) = f.offer_where("the next one", second).await;
+    let log = f.offers();
+    let at = |id: &TaskId| log.iter().position(|(_, s)| &s.id == id).unwrap();
+    for (_, s) in of(&f, &run.id, TaskKind::TestShard) {
+        assert!(at(&s.id) < at(&m2.id), "{:?}", f.offer_log());
+    }
+    // One after the other: the last one's images are not even made.
+    assert_eq!(m2.job, others[0].id);
+    assert!(of(&f, &others[1].id, TaskKind::Build).is_empty());
+    f.release("laptop", &m2.id);
+    let third = |m: &str, s: &TaskSpec| measures(m, s) && s.job == others[1].id;
+    f.offer_where("the last one", third).await;
+}
+
+#[tokio::test]
+async fn a_machine_without_cargo_can_be_set_up_for_speed_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path()).await;
+    f.set_hook(|m, s, r| match s.kind {
+        TaskKind::TestShard => Do::Hold,
+        _ => holds_measurements(m, s, r),
+    });
+    for s in [SHA_A, SHA_B] {
+        put(&f, &fake_key(&Sha::new(s), Arch::Aarch64), "mac").await;
+    }
+    // The Pi is busy, and is emptied.
+    let mut body = serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["aarch64"]});
+    body["machine"] = "pi1".into();
+    f.submit(body).await;
+    f.offer_where("a shard", |m, s| {
+        m == "pi1" && s.kind == TaskKind::TestShard
+    })
+    .await;
+    let job = f.submit(request("aarch64")).await;
+    for _ in 0..12 {
+        f.advance(10).await;
+    }
+    assert_eq!(f.core.db().leases().await.unwrap().len(), 1);
+    assert!(of(&f, &job.id, TaskKind::PerfRun).is_empty());
+    let told = events_of(&f.core, "alert.leg-waits").await;
+    assert!(told.is_empty(), "{told:?}");
+}
+
+#[tokio::test]
+async fn a_machine_whose_cache_is_too_small_is_refused_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = fleet(tmp.path()).await;
+    f.set_hook(measured(1.0));
+    let held = |mb| {
+        vec![HeldImages {
+            key: BuildKey::new("e".repeat(64)),
+            arch: Arch::Aarch64,
+            board: None,
+            mb: Some(mb),
+        }]
+    };
+    f.cache_mb.lock().unwrap().insert("pi1".into(), 3 * 1024);
+    f.kill("pi1").await;
+    f.connect("pi1").await;
+    f.held.lock().unwrap().insert("mac".into(), held(2048));
+    f.advance(10).await;
+    f.advance(10).await;
+    let mut body = request("aarch64");
+    body["machine"] = "pi1".into();
+    let job = f.submit(body.clone()).await;
+    let done = f.finished(&job.id).await;
+    let note = done.note.unwrap();
+    assert_eq!(done.verdict, Some(Verdict::InfraError));
+    let want =
+        "pi1: the image cache may hold 3.0 GB, and the two images of a speed test need 4.0 GB";
+    assert!(note.contains(want), "{note}");
+    assert!(
+        of(&f, &job.id, TaskKind::Plan).is_empty(),
+        "nothing is done"
+    );
+    // Its own are smaller: it has room.
+    f.held.lock().unwrap().insert("pi1".into(), held(1500));
+    f.advance(10).await;
+    f.advance(10).await;
+    body["pairs"] = 9.into();
+    let job = f.submit(body).await;
+    assert_eq!(finished(&f, &job.id).await.verdict, Some(Verdict::Pass));
+    // What the machine is sent for it comes with the images to keep.
+    let kept = f.kept.lock().unwrap().clone();
+    let run = &of(&f, &job.id, TaskKind::PerfRun)[0].1;
+    let p = run.perf.as_ref().unwrap();
+    assert_eq!(kept[&run.id], [p.a.key.clone(), p.b.key.clone()]);
+    for (_, t) in of(&f, &job.id, TaskKind::FetchArtifact) {
+        assert_eq!(kept[&t.id], kept[&run.id]);
+    }
+    let build = &of(&f, &job.id, TaskKind::Build)[0].1;
+    assert!(kept[&build.id].is_empty(), "not on the builder");
+}
+
+#[tokio::test]
+async fn a_machine_that_is_set_up_wrong_is_told_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path()).await;
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::PerfRun {
+            r.rc = Some(70);
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::Other,
+                detail: format!("the start command failed: no rights; {BAD_SETUP}"),
+            };
+        }
+        Do::Send
+    });
+    let job = f.submit(request("x86_64")).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError));
+    let note = done.note.unwrap();
+    assert!(
+        note.contains("on desktop: ") && note.contains("no rights"),
+        "{note}"
+    );
+    assert_eq!(of(&f, &job.id, TaskKind::PerfRun).len(), 1);
+}

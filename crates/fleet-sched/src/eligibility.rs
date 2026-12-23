@@ -587,6 +587,8 @@ mod tests {
                 expires: NOW + 600,
                 since: 0,
                 shards: false,
+                class: None,
+                measures: false,
             });
             // Everything else is shut out, whatever its priority.
             for class in [

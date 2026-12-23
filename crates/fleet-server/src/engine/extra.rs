@@ -13,7 +13,7 @@ use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{
     board_capability, Arch, JobId, JobKind, JobSpec, MachineId, MachineState, MachineView, TaskId,
-    TaskKind, TaskOutcome, TaskResult, TaskSpec, TaskState, Ts, Verdict,
+    TaskKind, TaskOutcome, TaskResult, TaskSpec, TaskState, Ts, Verdict, PERF_CAPABILITY,
 };
 use fleet_web::{Alert, AlertLevel};
 use serde::{Deserialize, Serialize};
@@ -36,9 +36,20 @@ struct WarmCheck {
     sha: String,
     job: JobId,
     judged: bool,
-    /// What differed in the last one that said anything.
+    /// What the last one that said anything found, if they differed.
     #[serde(default)]
+    found: Option<WarmFinding>,
+    /// Up to 0.2.20: only the text, whichever check it came from.
+    #[serde(default, skip_serializing)]
     differs: Option<String>,
+}
+
+/// A warm and a cold build of this commit differed, seen in this job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct WarmFinding {
+    sha: String,
+    job: JobId,
+    why: String,
 }
 
 /// A task no online machine can run.
@@ -82,9 +93,11 @@ fn builder_arch(spec: &TaskSpec) -> Option<Arch> {
 
 fn can(m: &MachineView, capability: &str, builds: Option<Arch>) -> bool {
     builds.is_none_or(|a| m.tags.contains(&builder_tag(a)))
-        && m.info
-            .as_ref()
-            .is_some_and(|i| i.has_cargo && i.capabilities.iter().any(|c| c == capability))
+        && m.info.as_ref().is_some_and(|i| {
+            // Only what compiles needs cargo.
+            (i.has_cargo || capability == PERF_CAPABILITY)
+                && i.capabilities.iter().any(|c| c == capability)
+        })
 }
 
 fn state_name(m: &MachineView, connected: bool) -> String {
@@ -333,9 +346,19 @@ impl Core {
             .collect();
         if self.cfg.queue.warm_check_hours > 0 {
             for (what, c) in self.warm_checks().await.unwrap_or_default() {
-                if let Some(d) = c.differs {
-                    let sha = &c.sha[..c.sha.len().min(10)];
-                    let text = format!("warm build on {what} at {sha}: {d} ({})", c.job);
+                if let Some(d) = c.found {
+                    let short = |s: &str| s[..s.len().min(10)].to_string();
+                    let mut text = format!(
+                        "warm build on {what} at {} ({}): {}",
+                        short(&d.sha),
+                        d.job,
+                        d.why
+                    );
+                    if d.job != c.job {
+                        let state = if c.judged { "gave no answer" } else { "runs" };
+                        let (at, job) = (short(&c.sha), &c.job);
+                        text += &format!("; the check of {at} ({job}) {state}");
+                    }
                     out.push(alert(AlertLevel::Bad, text));
                 }
             }
@@ -512,7 +535,7 @@ impl Core {
             };
             c.judged = true;
             match v {
-                Verdict::Pass => c.differs = None,
+                Verdict::Pass => c.found = None,
                 Verdict::Fail => {
                     let why = how.unwrap_or_else(|| "see its log".to_string());
                     self.emit_full(
@@ -524,7 +547,11 @@ impl Core {
                         json!({"builder": what, "sha": c.sha, "why": why}),
                     )
                     .await?;
-                    c.differs = Some(why);
+                    c.found = Some(WarmFinding {
+                        sha: c.sha.clone(),
+                        job: c.job.clone(),
+                        why,
+                    });
                 }
                 // Nothing is known; the next one says more.
                 Verdict::InfraError | Verdict::Cancelled | Verdict::Inconclusive => {}
@@ -567,7 +594,7 @@ impl Core {
                 .await
                 .map_err(|e| anyhow::anyhow!("starting it: {e}"))?;
             let what = format!("{machine} {}", arch.as_str());
-            let differs = st.remove(&what).and_then(|c| c.differs);
+            let found = st.remove(&what).and_then(|c| c.found);
             st.insert(
                 what,
                 WarmCheck {
@@ -575,7 +602,8 @@ impl Core {
                     sha: main.to_string(),
                     job: job.id,
                     judged: false,
-                    differs,
+                    found,
+                    differs: None,
                 },
             );
         }
@@ -588,8 +616,20 @@ impl Core {
 
     async fn warm_checks(&self) -> Result<BTreeMap<String, WarmCheck>> {
         let s = self.db.kv_get(KV_WARM).await?;
-        Ok(s.and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
+        let mut all: BTreeMap<String, WarmCheck> = s
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        for c in all.values_mut() {
+            // Known to be of this very check only if that has ended.
+            if let (Some(why), true) = (c.differs.take(), c.judged) {
+                c.found = Some(WarmFinding {
+                    sha: c.sha.clone(),
+                    job: c.job.clone(),
+                    why,
+                });
+            }
+        }
+        Ok(all)
     }
 
     /// A batch is open, or a task waits: no time for work of our own.

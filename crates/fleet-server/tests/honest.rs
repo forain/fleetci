@@ -796,6 +796,7 @@ async fn no_shard_is_sent_for_images_a_machine_dropped() {
     assert_eq!(builds(&f), 1);
     let key = fake_key(&Sha::new(SHA_A), Arch::X86_64);
     let here = HeldImages {
+        mb: None,
         key: key.clone(),
         arch: Arch::X86_64,
         board: None,

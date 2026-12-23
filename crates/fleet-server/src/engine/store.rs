@@ -432,6 +432,19 @@ impl Db {
             .collect())
     }
 
+    /// Commands that passed in a batch of the merge queue that passed.
+    pub async fn passed_in_the_queue(&self) -> Result<std::collections::HashSet<String>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT c.name FROM jobs j
+             JOIN tasks t ON t.job_id = j.id
+             JOIN commands c ON c.task_id = t.id
+             WHERE j.kind = 'queue-batch' AND j.verdict = 'pass' AND c.status = 'ok'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
     /// Finished queue-batch jobs whose verdict the merge queue has not been told.
     pub async fn unreported_queue_jobs(&self) -> Result<Vec<JobId>> {
         let rows = sqlx::query(

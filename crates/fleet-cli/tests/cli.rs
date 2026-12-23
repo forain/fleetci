@@ -123,6 +123,7 @@ async fn real_fleet() -> Fleet {
     worker.send(WorkerMsg::Hello {
         proto: PROTO_VERSION,
         info: MachineInfo {
+            image_cache_mb: None,
             id: "mac".into(),
             arch: Arch::Aarch64,
             guest_caps: vec![GuestCap {

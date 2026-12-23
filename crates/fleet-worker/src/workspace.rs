@@ -190,6 +190,14 @@ pub trait TaskHooks: Send + Sync + 'static {
         None
     }
 
+    /// How much the artifact cache may hold.
+    fn image_cache_mb(&self) -> Option<u64> {
+        None
+    }
+
+    /// Image sets that must stay until the next call says otherwise.
+    fn keep_images(&self, _guard: &FsGuard, _keys: &[BuildKey]) {}
+
     /// Called often while no speed test runs here: whatever one changed on
     /// this machine is undone ([`crate::controls`]). Must return at once.
     fn restore_host(&self) {}

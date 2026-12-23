@@ -134,6 +134,22 @@ impl Inadmissible {
     }
 }
 
+impl Inadmissible {
+    /// True for what is over soon by itself: load, pressure, a heartbeat
+    /// that is late.
+    pub fn passes(&self) -> bool {
+        self.is_capacity()
+            || matches!(
+                self,
+                Inadmissible::NoSnapshot
+                    | Inadmissible::StaleSnapshot { .. }
+                    | Inadmissible::ThermalNoPerf
+                    | Inadmissible::PsiMem { .. }
+                    | Inadmissible::PsiIo { .. }
+            )
+    }
+}
+
 impl std::fmt::Display for Inadmissible {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let gb = |mb: &i64| *mb as f64 / 1024.0;

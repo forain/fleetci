@@ -27,6 +27,9 @@ pub struct HeldImages {
     pub arch: Arch,
     #[serde(default)]
     pub board: Option<String>,
+    /// What it takes on the worker's disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mb: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -115,6 +118,10 @@ pub enum ServerMsg {
     Offer {
         task: Box<TaskSpec>,
         lease_expires: Ts,
+        /// Images a planned speed test needs: the worker keeps them,
+        /// however full its cache is, until an offer says otherwise.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keep_images: Vec<BuildKey>,
     },
     /// Extend the leases of running tasks.
     Renew {

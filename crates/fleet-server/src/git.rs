@@ -102,6 +102,21 @@ impl Git {
         Ok((out.status.success() && id.len() >= 40).then_some(id))
     }
 
+    /// Every line of the text files at these paths in a commit.
+    pub fn all_text(&self, commit: &Sha, paths: &[String]) -> Result<String> {
+        let mut args = vec!["grep", "-h", "-I", "-e", "", commit.as_str(), "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let out = self.output(&args)?;
+        match out.status.code() {
+            // 1: nothing there.
+            Some(0 | 1) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            _ => bail!(
+                "git grep failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
     /// True when `a` is an ancestor of (or equal to) `b`.
     pub fn is_ancestor(&self, a: &Sha, b: &Sha) -> Result<bool> {
         let out = self.output(&["merge-base", "--is-ancestor", a.as_str(), b.as_str()])?;

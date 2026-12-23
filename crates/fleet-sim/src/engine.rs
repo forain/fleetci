@@ -689,6 +689,8 @@ impl Sim {
                         expires: end,
                         since: self.now,
                         shards: false,
+                        class: None,
+                        measures: false,
                     }),
                 }
             }
@@ -891,6 +893,7 @@ impl Sim {
                     never_reboot: false,
                 },
                 info: Some(MachineInfo {
+                    image_cache_mb: None,
                     id: id.clone(),
                     arch: m.arch,
                     guest_caps: m.caps.clone(),
@@ -938,6 +941,8 @@ impl Sim {
             local_artifacts: h.local.clone(),
             transfer_s: m.transfer_s,
             last_drain: h.last_drain,
+            last_measured: None,
+            measures_planned: false,
         }
     }
 
@@ -972,6 +977,7 @@ impl Sim {
             avoid_hosts: t.avoid.clone(),
             only_quiet_since: self.only_quiet.get(&t.job).copied(),
             waiting_since: Some(t.queued_since),
+            needed_since: None,
             lane: match &job.input.lane {
                 Some(l) if self.cfg.lane_shards > 0 && job.input.kind == JobKind::LaneRun => {
                     Some(fleet_sched::state::LaneRoom {
@@ -1322,6 +1328,8 @@ impl Sim {
                     expires: Ts::MAX,
                     since: self.now,
                     shards: true,
+                    class: None,
+                    measures: false,
                 });
                 false
             }
@@ -2340,6 +2348,7 @@ impl Sim {
             avoid_hosts: vec![],
             only_quiet_since: None,
             waiting_since: None,
+            needed_since: None,
             lane: None,
         };
         self.hosts

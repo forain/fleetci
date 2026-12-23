@@ -283,6 +283,8 @@ impl World {
                         expires: Ts::MAX,
                         since: now,
                         shards: true,
+                        class: None,
+                        measures: false,
                     });
                 }
                 other => panic!("{other:?}"),

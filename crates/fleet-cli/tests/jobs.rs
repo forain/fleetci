@@ -97,6 +97,7 @@ async fn worker(core: Arc<Core>, script: Arc<Mutex<Script>>) {
     w.send(WorkerMsg::Hello {
         proto: PROTO_VERSION,
         info: MachineInfo {
+            image_cache_mb: None,
             id: "desktop".into(),
             arch: Arch::X86_64,
             guest_caps: vec![GuestCap {
