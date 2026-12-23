@@ -1138,6 +1138,81 @@ async fn a_real_regression_that_looks_like_a_flake_still_gets_its_strikes() {
     assert!(leg.note.clone().unwrap().contains("t2 passes on main"));
 }
 
+/// Lane x, whose t2 the plan calls never retried if `marked`. In each batch
+/// the first shard with t2 ends as `first` says. On main t2 passes.
+async fn race(
+    dir: &Path,
+    marked: bool,
+    first: impl Fn(&mut fleet_proto::TaskResult) + Send + Sync + 'static,
+) -> Rig {
+    let r = rig(dir, QueueMode::Live).await;
+    let x = r.lane("x", &[("x.txt", b"x\n")], "x");
+    let seen: std::sync::Mutex<std::collections::BTreeSet<JobId>> = Default::default();
+    let base = r.base.clone();
+    r.f.set_hook(move |_, s, res| {
+        for p in res.planned.iter_mut().filter(|p| p.name == "t2") {
+            p.no_retry = marked;
+        }
+        let has = res.commands.iter().any(|c| c.name == "t2");
+        let here = s.requirements.arch == Arch::Aarch64 && s.sha != base;
+        if has && here && seen.lock().unwrap().insert(s.job.clone()) {
+            for c in res.commands.iter_mut().filter(|c| c.name == "t2") {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+            first(res);
+        }
+        Do::Send
+    });
+    r.add("x", &x, "Merge lane x").await;
+    r.settle().await;
+    r
+}
+
+#[tokio::test]
+async fn one_failed_attempt_of_a_command_that_is_never_retried_strikes_the_lane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = race(tmp.path(), true, |_| {}).await;
+    let e = r.entry("x").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Removed, 2));
+    assert_eq!(r.main(), r.base);
+    for e in events_of(&r.f.core, "queue.strike").await {
+        assert_eq!(e.detail["commands"], serde_json::json!(["aarch64: t2"]));
+    }
+    for j in r.jobs(false).await {
+        assert_eq!(j.verdict, Some(Verdict::Fail));
+        assert_eq!(r.t2_on(&j.id).len(), 1, "it ran once");
+        assert!(r.f.result(&j.id).await.flaky_ok.is_empty());
+    }
+    // Main was asked as about any other failure, and it is no flake.
+    assert_eq!(r.jobs(true).await.len(), 2);
+    let flakes: Vec<fleet_proto::FlakeView> = get(&r.f.core, "/api/v1/flakes").await.parse();
+    assert!(flakes.is_empty(), "{flakes:?}");
+
+    // A commit whose harness has no such list.
+    let tmp = tempfile::tempdir().unwrap();
+    let r = race(tmp.path(), false, |_| {}).await;
+    let e = r.entry("x").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Merged, 0));
+}
+
+#[tokio::test]
+async fn an_infrastructure_error_of_a_command_that_is_never_retried_is_repeated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lost = |res: &mut fleet_proto::TaskResult| {
+        res.outcome = fleet_proto::TaskOutcome::Infra {
+            cause: fleet_proto::InfraCause::GuestNeverBooted,
+            detail: "the guest never booted".into(),
+        };
+    };
+    let r = race(tmp.path(), true, lost).await;
+    let e = r.entry("x").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Merged, 0));
+    let jobs = r.jobs(false).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(r.t2_on(&jobs[0].id).len(), 2);
+}
+
 /// Main hangs: after the bounded time the failure counts, also over a
 /// restart of the server.
 #[tokio::test]

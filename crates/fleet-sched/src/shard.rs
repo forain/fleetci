@@ -380,6 +380,7 @@ mod tests {
             needs_cargo: false,
             not_applicable: None,
             repeat: 1,
+            no_retry: false,
         }
     }
     fn host_test(name: &str) -> PlannedCommand {

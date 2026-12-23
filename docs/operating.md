@@ -357,6 +357,13 @@ Then the **row of the command**:
 - *Failed here, passed there* (flaky-ok): the re-run passed. Up to 2 re-runs, the later ones on
   another machine. It passes and is counted: `fleet flakes`. At 6 within a week the event
   `flake.chronic` is written.
+- *Never retried:* the harness of the tested commit can name commands in `NO_RETRY` (a Python pattern
+  in `runtests.py`), such as tests that count the lost bytes of a race. One failed attempt of such a
+  command is the verdict: no re-run, no flaky-ok, no entry in `fleet flakes`, and in the queue a
+  failure like any other. The plan step reads the pattern from the tree and its log lists the
+  commands; there is no setting for it, and a commit without the pattern is tested as before. Only
+  what the machine did is repeated: the guest never came up, the machine was lost, QEMU crashed.
+  Whether main fails too is asked with the usual tries.
 - *Failed on one kind of machine only:* a timing assumption, or the machine. `fleet flakes` has the
   numbers per machine. If a test cannot work somewhere, a `[[skip]]` with a reason keeps it off that
   machine; it still runs on the others.

@@ -23,6 +23,7 @@ pub fn command(name: &str) -> PlannedCommand {
         needs_cargo: false,
         not_applicable: None,
         repeat: 1,
+        no_retry: false,
     }
 }
 

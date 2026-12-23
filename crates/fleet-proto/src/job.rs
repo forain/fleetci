@@ -310,6 +310,10 @@ pub struct PlannedCommand {
     /// often in a row, and it passes only if every run passed.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub repeat: u32,
+    /// The harness of the commit names it in `NO_RETRY`: one failed attempt
+    /// is the verdict, and a later pass does not hide it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_retry: bool,
 }
 
 fn one() -> u32 {
@@ -427,7 +431,20 @@ fn is_zero(n: &u32) -> bool {
 /// whose own log was read and shows that it ran.
 pub const RAN_BY_ITS_LOG: &str = "ran, by its log";
 
+/// Start of the detail of a command that ended because a signal ended its
+/// QEMU: that says nothing about the commit.
+pub const QEMU_DIED: &str = "QEMU died";
+
 impl CommandResult {
+    /// It ran and failed, and not because its QEMU crashed.
+    pub fn failed_itself(&self) -> bool {
+        let died = self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.starts_with(QEMU_DIED));
+        matches!(self.status, CommandStatus::Fail | CommandStatus::Timeout) && !died
+    }
+
     /// Seconds of one run.
     pub fn seconds_each(&self) -> f64 {
         self.seconds / f64::from(self.runs.max(1))

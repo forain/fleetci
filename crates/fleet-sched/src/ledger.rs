@@ -294,6 +294,8 @@ struct Tally {
     repeat: u32,
     oks: u32,
     failures: u32,
+    /// Those that count at once for a command that is never retried.
+    final_failures: u32,
     /// Times a shard was given the command.
     planned: u32,
     last_failure: Option<(u32, MachineId)>,
@@ -319,6 +321,10 @@ impl Tally {
 /// `planned` is the job's planned command set (`runtests --list` at the
 /// sha). `shards` are all shard attempts of the job so far, including
 /// re-plans and flaky re-runs, in any order.
+///
+/// A command that is never retried ([`PlannedCommand::no_retry`]) has failed
+/// with its first failed attempt, whatever other shards say. A shard whose
+/// report counts for nothing is no attempt of it either.
 ///
 /// A command that only skipped itself is always given back in `replan`,
 /// with its reports in `skip_reports`; see [`verdict_with_skips`].
@@ -416,10 +422,13 @@ pub fn verdict_with_skips(
                     CommandStatus::Ok => {
                         tally.oks += 1;
                         tally.failures += prior;
+                        tally.final_failures += prior;
                         continue;
                     }
                     CommandStatus::Fail | CommandStatus::Timeout => {
                         tally.failures += 1 + prior;
+                        let own = rows.iter().any(|r| r.failed_itself());
+                        tally.final_failures += u32::from(own) + prior;
                         if tally
                             .last_failure
                             .as_ref()
@@ -465,7 +474,7 @@ pub fn verdict_with_skips(
             CommandVerdict::NotApplicable {
                 reason: reason.clone(),
             }
-        } else if failures > config.flaky_max_reruns {
+        } else if failures > config.flaky_max_reruns || (c.no_retry && t.final_failures > 0) {
             CommandVerdict::Failed { failures }
         } else if t.oks > 0 && failures == 0 {
             CommandVerdict::Ok
@@ -850,6 +859,50 @@ mod tests {
             v.incomplete_shards[0].1,
             ShardDefect::ReportedUnplanned { name: "b".into() }
         );
+    }
+
+    #[test]
+    fn one_failed_attempt_of_a_command_that_is_never_retried_is_final() {
+        let mut planned = plan(&["race", "other"]);
+        planned[0].no_retry = true;
+        let judge = |s: &[ShardReport]| verdict(&planned, s, &SchedConfig::default()).unwrap();
+        let once = |t: &str, on: &str, s| all(t, on, &["race", "other"], s);
+        for bad in [Fail, Timeout] {
+            let first = once("t1", "mac", bad);
+            let v = judge(std::slice::from_ref(&first));
+            assert_eq!(v.commands["race"], CommandVerdict::Failed { failures: 1 });
+            assert_eq!(v.rerun, ["other"], "any other one has its re-runs");
+            // A pass elsewhere, before or after, does not hide it.
+            for shards in [
+                [first.clone(), once("t2", "pi1", Ok)],
+                [once("t2", "pi1", Ok), first],
+            ] {
+                let v = judge(&shards);
+                assert_eq!((v.failed.len(), v.flaky_ok.len()), (1, 1));
+                assert_eq!(v.outcome, LedgerOutcome::Fail);
+            }
+        }
+        // The harness retried it by itself.
+        let mut hidden = once("t1", "mac", Ok);
+        hidden.results[0].prior_failures = 1;
+        assert_eq!(judge(&[hidden]).failed, ["race"]);
+
+        // The machine's faults are no attempts: the machine was lost with a
+        // failure already reported, the guest crashed with its QEMU.
+        let mut lost = once("t1", "mac", Fail);
+        lost.finished = false;
+        let v = judge(&[lost.clone()]);
+        assert_eq!((v.failed.len(), v.replan.len()), (0, 2));
+        assert_eq!(
+            judge(&[lost, once("t2", "pi1", Ok)]).outcome,
+            LedgerOutcome::Pass
+        );
+        let mut died = once("t1", "mac", Fail);
+        died.results[0].detail = Some(format!("{}: signal 11", fleet_proto::QEMU_DIED));
+        let v = judge(&[died]);
+        assert_eq!((v.failed.len(), v.rerun.len()), (0, 2));
+        let not_run = judge(&[once("t1", "mac", NotRun)]);
+        assert_eq!((not_run.failed.len(), not_run.replan.len()), (0, 2));
     }
 
     #[test]

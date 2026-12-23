@@ -1440,6 +1440,53 @@ async fn the_plan_marks_commands_of_the_other_architecture() {
     );
 }
 
+/// The rule comes from the harness in the tree, by its own pattern.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_plan_marks_commands_that_the_harness_never_retries() {
+    let mut h = Host::new("desk", false, None, |c, _| {
+        c.harness = "harness/runtests.py".into();
+        c.harness_interpreter = "python3".into();
+    })
+    .await;
+    let m = h.mirror();
+    let marked = |d: &Done| -> Vec<String> {
+        let p = d.result.planned.iter().filter(|c| c.no_retry);
+        p.map(|c| c.name.clone()).collect()
+    };
+    // An older commit does not have it, and that is nothing to report.
+    write(&m.join("harness/runtests.py"), HARNESS_PY, false);
+    h.sha = commit(&m, "no pattern");
+    let d = h.plan().await;
+    d.completed();
+    assert!(marked(&d).is_empty());
+    assert!(!d.log.contains("NO_RETRY"), "{}", d.log);
+
+    let with =
+        |line: &str| HARNESS_PY.replace("import sys\n", &format!("import re, sys\n{line}\n"));
+    // The lookahead is Python's own: no other engine is asked.
+    let line = r#"NO_RETRY = re.compile(r"/bin/(?=vfs)(vfstest|race)\b|host:own\.sh$")"#;
+    write(&m.join("harness/runtests.py"), &with(line), false);
+    h.sha = commit(&m, "a pattern");
+    let d = h.plan().await;
+    d.completed();
+    assert_eq!(marked(&d), ["/bin/vfstest", "host:own.sh"], "{}", d.log);
+    let said = "one failed attempt is the verdict of: /bin/vfstest, host:own.sh";
+    assert!(d.log.contains(said), "{}", d.log);
+
+    // Not understood: said so, and the other marks stay.
+    write(&m.join("harness/runtests.py"), &with("NO_RETRY = 7"), false);
+    h.sha = commit(&m, "a broken pattern");
+    let d = h.plan().await;
+    d.completed();
+    assert!(marked(&d).is_empty());
+    assert!(
+        d.log.contains("NO_RETRY of the harness is not understood"),
+        "{}",
+        d.log
+    );
+    assert!(d.result.planned.iter().any(|c| c.not_applicable.is_some()));
+}
+
 const INIT: &str = "userland/target/x86_64-unknown-none/release/init";
 
 /// The real kernel-module tests copy the tree and rebuild it with
@@ -1982,6 +2029,7 @@ async fn harness_faults_never_read_as_a_pass() {
         needs_cargo: false,
         not_applicable: None,
         repeat: 1,
+        no_retry: false,
     });
     let s = h.shard(&key, &cmds);
     let d = h.run(s).await;

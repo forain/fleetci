@@ -87,7 +87,7 @@ When a machine takes work, and how work is cut and timed.
 | `min_remaining_s` | 30 | a running task is taken to need at least this much longer |
 | `timeout_factor`, `timeout_slack_s` | 3.0, 900 | time limit of a command: factor x estimate + slack |
 | `infra_max_per_host`, `infra_max_total` | 2, 3 | tries of a task that ends because of a machine |
-| `flaky_max_reruns` | 2 | re-runs of a failed command |
+| `flaky_max_reruns` | 2 | re-runs of a failed command; none for those in the harness's `NO_RETRY` |
 | `max_replans` | 3 | times a command without a result is planned again |
 | `flaky_fallback_class_aarch64`, `flaky_fallback_class_x86_64` | `"mac"`, `"desktop"` | class for a re-run when the first class has no free machine |
 | `avoid_wait_s` | 300 | a shard without a result on a machine waits this long, or its own length, for another |

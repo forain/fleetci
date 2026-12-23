@@ -1624,11 +1624,37 @@ impl Runner {
             .collect())
     }
 
-    /// The host scripts that the harness runs on one architecture only, as
-    /// `script -> architecture`, asked from the harness itself at the
-    /// commit under test. The harness calls such a script ok on the other
-    /// architecture without starting it.
-    fn arch_only(&self, tree: &Path) -> Result<BTreeMap<String, String>, String> {
+    /// Marks the commands as the commit's own harness sees them: those for
+    /// another architecture and those that are never retried. Without an
+    /// answer nothing is guessed.
+    fn mark(&self, tree: &Path, planned: &mut [PlannedCommand]) {
+        let names: Vec<&str> = planned.iter().map(|p| p.name.as_str()).collect();
+        let marks = self.ask_harness(tree, &names).unwrap_or_else(|why| {
+            say(format!(
+                "note: the harness did not say which scripts are for one architecture only ({why}); \
+                 such scripts are recognised when they skip themselves. Nor did it say which \
+                 commands are never retried"
+            ));
+            HarnessMarks::default()
+        });
+        for why in &marks.notes {
+            say(format!("note: {why}"));
+        }
+        for p in planned {
+            let script = p
+                .name
+                .strip_prefix("host:")
+                .and_then(|r| r.split_whitespace().next());
+            p.not_applicable = script
+                .and_then(|s| marks.arch_only.get(s))
+                .filter(|a| a.as_str() != self.arch())
+                .map(|a| format!("{a} only"));
+            p.no_retry = marks.no_retry.contains(&p.name);
+        }
+    }
+
+    /// Asks the harness at the commit about these commands.
+    fn ask_harness(&self, tree: &Path, names: &[&str]) -> Result<HarnessMarks, String> {
         // The question is a Python program. Another interpreter must never
         // see it: a shell would run its lines as commands.
         let interpreter = &self.tf.cfg.harness_interpreter;
@@ -1640,30 +1666,40 @@ impl Runner {
         }
         let harness = tree.join(&self.tf.cfg.harness);
         let mut cmd = Command::new(interpreter);
-        cmd.args(["-B", "-c", ARCH_ONLY_PY])
+        cmd.args(["-B", "-c", MARKS_PY])
             .arg(&harness)
             .current_dir(tree)
-            .stdin(std::process::Stdio::null());
-        self.child_env(&mut cmd, &self.run_id("-archonly"));
-        let out = cmd
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        self.child_env(&mut cmd, &self.run_id("-marks"));
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("the interpreter does not start: {}", e.kind()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // It reads them before anything else. If it ends early, its
+            // answer is missing.
+            let _ = stdin.write_all(serde_json::json!(names).to_string().as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("the interpreter is lost: {}", e.kind()))?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let answer = text
-            .lines()
-            .rev()
-            .find_map(|l| l.strip_prefix(ARCH_ONLY_MARK));
+        let answer = text.lines().rev().find_map(|l| l.strip_prefix(MARKS_MARK));
         let Some(answer) = answer.filter(|_| out.status.success()) else {
             let err = String::from_utf8_lossy(&out.stderr);
             let last = err.lines().last().unwrap_or("no answer");
             return Err(last.chars().take(300).collect());
         };
-        let map: BTreeMap<String, String> =
+        let mut marks: HarnessMarks =
             serde_json::from_str(answer).map_err(|e| format!("not understood: {e}"))?;
-        match map.iter().find(|(_, a)| a.parse::<Arch>().is_err()) {
-            Some((s, a)) => Err(format!("{s} is for the unknown architecture {a:?}")),
-            None => Ok(map),
+        let known = |a: &String| a.parse::<Arch>().is_ok();
+        if let Some((s, a)) = marks.arch_only.iter().find(|(_, a)| !known(a)) {
+            let why = format!("{s} is for the unknown architecture {a:?}: no script is marked");
+            marks.notes.push(why);
+            marks.arch_only.clear();
         }
+        Ok(marks)
     }
 
     // ---- quick checks
@@ -1853,13 +1889,6 @@ impl Runner {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let arch_only = self.arch_only(&tree).unwrap_or_else(|why| {
-            say(format!(
-                "note: the harness did not say which scripts are for one architecture only ({why}); \
-                 such scripts are recognised when they skip themselves"
-            ));
-            BTreeMap::new()
-        });
         let mut seen = BTreeSet::new();
         let mut planned = Vec::new();
         for suite in &suites {
@@ -1907,15 +1936,9 @@ impl Runner {
                 } else if repeat > 1 {
                     say(format!("note: {suite} runs {name:?} {repeat} times"));
                 }
-                let script = name
-                    .strip_prefix("host:")
-                    .and_then(|r| r.split_whitespace().next());
-                let not_applicable = script
-                    .and_then(|s| arch_only.get(s))
-                    .filter(|a| a.as_str() != self.arch())
-                    .map(|a| format!("{a} only"));
                 planned.push(PlannedCommand {
-                    not_applicable,
+                    not_applicable: None,
+                    no_retry: false,
                     repeat,
                     self_boots: self_boots(&harness_dir, &name),
                     needs_cargo: compiles(&harness_dir, &name)
@@ -1937,6 +1960,7 @@ impl Runner {
             say("plan FAILED: the planned command set is empty");
             return Ok(3);
         }
+        self.mark(&tree, &mut planned);
         let apart: Vec<&str> = planned
             .iter()
             .filter(|p| p.not_applicable.is_some())
@@ -1953,6 +1977,17 @@ impl Runner {
                 apart.len(),
                 self.arch(),
                 apart.join(", ")
+            ));
+        }
+        let strict: Vec<&str> = planned
+            .iter()
+            .filter(|p| p.no_retry)
+            .map(|p| p.name.as_str())
+            .collect();
+        if !strict.is_empty() {
+            say(format!(
+                "one failed attempt is the verdict of: {}",
+                strict.join(", ")
             ));
         }
         self.report.planned = planned;
@@ -1978,7 +2013,6 @@ impl Runner {
             say("plan FAILED: the harness does not name its suites");
             return Ok(3);
         };
-        let arch_only = self.arch_only(tree).unwrap_or_default();
         let mut planned = Vec::new();
         for suite in known.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let cmds = match self.list(tree, &["--suite".to_string(), suite.to_string()]) {
@@ -1993,15 +2027,9 @@ impl Runner {
                 if !seen.insert(name.clone()) {
                     continue;
                 }
-                let script = name
-                    .strip_prefix("host:")
-                    .and_then(|r| r.split_whitespace().next());
-                let not_applicable = script
-                    .and_then(|s| arch_only.get(s))
-                    .filter(|a| a.as_str() != self.arch())
-                    .map(|a| format!("{a} only"));
                 planned.push(PlannedCommand {
-                    not_applicable,
+                    not_applicable: None,
+                    no_retry: false,
                     repeat: 1,
                     self_boots: false,
                     needs_cargo: false,
@@ -2011,6 +2039,7 @@ impl Runner {
                 });
             }
         }
+        self.mark(tree, &mut planned);
         say(format!("listed {} commands", planned.len()));
         self.report.planned = planned;
         Ok(0)
@@ -3248,13 +3277,27 @@ impl Runner {
     }
 }
 
-/// Before the answer of [`ARCH_ONLY_PY`], in case the harness prints
-/// something while it is loaded.
-const ARCH_ONLY_MARK: &str = "FLEET-ARCH-ONLY ";
+/// What the harness says about its commands.
+#[derive(Default, serde::Deserialize)]
+struct HarnessMarks {
+    /// Host scripts for one architecture only.
+    arch_only: BTreeMap<String, String>,
+    /// Commands of which one failed attempt is the verdict.
+    no_retry: BTreeSet<String>,
+    /// What it has, but in a form that is not understood.
+    notes: Vec<String>,
+}
 
-/// Loads the harness as a module and prints its `HOST_ARCH_ONLY`.
-const ARCH_ONLY_PY: &str = r#"
-import importlib.util, json, os, sys
+/// Before the answer of [`MARKS_PY`], in case the harness prints something
+/// while it is loaded.
+const MARKS_MARK: &str = "FLEET-MARKS ";
+
+/// Loads the harness as a module and prints its `HOST_ARCH_ONLY` and which
+/// of the commands on stdin its `NO_RETRY` matches. The pattern is matched
+/// here because it is Python's. A commit without one retries everything.
+const MARKS_PY: &str = r#"
+import importlib.util, json, os, re, sys
+names = json.load(sys.stdin)
 path = os.path.abspath(sys.argv[1])
 sys.argv = [path]
 sys.path.insert(0, os.path.dirname(path))
@@ -3262,7 +3305,17 @@ spec = importlib.util.spec_from_file_location("runtests", path)
 mod = importlib.util.module_from_spec(spec)
 sys.modules["runtests"] = mod
 spec.loader.exec_module(mod)
-print("FLEET-ARCH-ONLY " + json.dumps(dict(mod.HOST_ARCH_ONLY)))
+notes, arch_only, no_retry = [], {}, []
+try:
+    arch_only = {str(k): str(v) for k, v in dict(mod.HOST_ARCH_ONLY).items()}
+except Exception as e:
+    notes.append("the harness did not say which scripts are for one architecture only (%s)" % e)
+pattern = getattr(mod, "NO_RETRY", None)
+try:
+    no_retry = [n for n in names if pattern is not None and re.search(pattern, n)]
+except Exception as e:
+    notes.append("NO_RETRY of the harness is not understood (%s): every command is retried" % e)
+print("FLEET-MARKS " + json.dumps({"arch_only": arch_only, "no_retry": no_retry, "notes": notes}))
 "#;
 
 enum HarnessEnd {

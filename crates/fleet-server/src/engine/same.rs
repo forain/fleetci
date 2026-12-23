@@ -98,7 +98,14 @@ fn alike(a: &JobRec, b: &JobRec) -> bool {
 }
 
 fn same_plan(a: &[PlannedCommand], b: &[PlannedCommand]) -> bool {
-    let key = |c: &PlannedCommand| (c.name.clone(), c.repeat, c.not_applicable.is_some());
+    let key = |c: &PlannedCommand| {
+        (
+            c.name.clone(),
+            c.repeat,
+            c.not_applicable.is_some(),
+            c.no_retry,
+        )
+    };
     let (mut a, mut b): (Vec<_>, Vec<_>) =
         (a.iter().map(key).collect(), b.iter().map(key).collect());
     a.sort();

@@ -245,6 +245,7 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
                         needs_cargo: false,
                         not_applicable: (s.skips && *n == "t2").then(|| "aarch64 only".into()),
                         repeat: 1,
+                        no_retry: false,
                     })
                     .collect();
             }

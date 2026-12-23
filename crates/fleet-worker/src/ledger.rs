@@ -26,7 +26,7 @@ use crate::tasks::RunnerReport;
 use crate::workspace::LineObserver;
 use fleet_proto::{
     Accel, CommandResult, CommandStatus, InfraCause, MachineId, TaskId, TaskOutcome, TaskResult,
-    RAN_BY_ITS_LOG,
+    QEMU_DIED, RAN_BY_ITS_LOG,
 };
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -199,7 +199,7 @@ impl LedgerParser {
         if let Some((_, what)) = line.split_once(crate::reap::DIED) {
             if line.starts_with("[fleet-runner] ") {
                 let what = what.trim_start_matches([':', ' ']);
-                self.died = Some(format!("QEMU died: {what}"));
+                self.died = Some(format!("{QEMU_DIED}: {what}"));
                 return None;
             }
         }

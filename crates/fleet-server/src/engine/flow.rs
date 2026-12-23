@@ -856,6 +856,11 @@ impl Core {
         let Some(job) = eng.jobs.get_mut(&job_id) else {
             return Ok(());
         };
+        if job.meta.base_of.is_some() {
+            // Whether main fails too is asked for every command alike: a
+            // chance failure there must not excuse the lane.
+            planned.iter_mut().for_each(|p| p.no_retry = false);
+        }
         let only = job.meta.only.get(&leg_name).cloned();
         let Some(leg) = job.legs.get_mut(&leg_name) else {
             return Ok(());
