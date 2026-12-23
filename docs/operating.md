@@ -72,15 +72,17 @@ nothing is kept on the phone. Installing is optional, the pages are the same in 
 
 Chrome installs an app only from an HTTPS address with a certificate the phone trusts (or from
 `localhost`); from a plain `http://` address it makes a bookmark. The server speaks HTTP, so put
-something in front of it. With Tailscale on the server and the phone:
+something in front of it that has a certificate and passes event streams on without buffering.
 
-```sh
-tailscale serve --bg 7080     # https://<machine>.<tailnet>.ts.net, only for the tailnet
-```
+**Ask for a login there.** Changes need a token, but reading does not: whoever can open the page sees
+every job, log, machine name and branch description. Never publish it on the internet without one.
 
-HTTPS certificates must be enabled once in the tailnet's admin console (DNS page); the machine's
-name then appears in the public certificate log. Any other reverse proxy with a certificate works
-too; it must pass event streams on without buffering.
+- **Cloudflare Tunnel:** first create an Access application for the host name that allows only your own
+  mail address, then add the host name to the tunnel with the service `http://<server>:7080`.
+- **Tailscale**, on the server and the phone: `tailscale serve --bg 7080`, reachable only from the
+  tailnet. HTTPS certificates must be enabled once in the admin console (DNS page).
+
+Either way the host name appears in the public certificate log.
 
 On the phone, open that address in Chrome, then: menu, *Add to home screen*, *Install*.
 

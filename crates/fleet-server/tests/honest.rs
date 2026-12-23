@@ -972,7 +972,7 @@ async fn the_ui_can_be_installed_as_an_app() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fleet::start(tmp.path()).await;
     let html = get(&f.core, "/").await.text;
-    assert!(html.contains(r#"<link rel="manifest" href="/app.webmanifest">"#));
+    assert!(html.contains(r#"<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">"#));
     assert!(html.contains(r#"register("/sw.js")"#));
     let m = get(&f.core, "/app.webmanifest").await;
     assert_eq!(m.status, StatusCode::OK);
