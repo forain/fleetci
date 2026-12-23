@@ -736,3 +736,262 @@ async fn lane_work_goes_to_another_machine_while_a_speed_test_waits() {
         }
     }
 }
+
+/// The commit is `ratio` slower than the base, and `rest` slower than the
+/// base's code at its own addresses.
+fn slower(ratio: f64, rest: f64) -> impl Fn(&str, &TaskSpec, &mut TaskResult) -> Do + Send + Sync {
+    let builder = std::sync::Mutex::new(String::new());
+    move |m, s, r| {
+        if s.kind == TaskKind::Build {
+            *builder.lock().unwrap() = m.into();
+        }
+        let control = s.env.get(ENV_PERF_SIDE).is_some_and(|x| x == "control");
+        let end = measured(if control { rest } else { ratio })(m, s, r);
+        if let Some(p) = &mut r.perf {
+            p.built_on = builder.lock().unwrap().as_str().into();
+        }
+        end
+    }
+}
+
+fn controls(f: &Fleet, id: &JobId, kind: TaskKind) -> Vec<(String, TaskSpec)> {
+    let mut all = of(f, id, kind);
+    all.retain(|(_, s)| s.env.get(ENV_PERF_SIDE).is_some_and(|x| x == "control"));
+    all
+}
+
+/// A fleet whose builders can make placement controls.
+async fn placing(dir: &Path) -> Fleet {
+    let mut f = fleet(dir).await;
+    for m in ["desktop", "mac"] {
+        f.places.lock().unwrap().insert(m.into());
+        f.kill(m).await;
+        f.connect(m).await;
+    }
+    f
+}
+
+#[tokio::test]
+async fn code_that_only_moved_is_no_slower_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = placing(tmp.path()).await;
+    f.set_hook(slower(1.05, 1.0));
+    let job = f.submit(request("x86_64")).await;
+    let done = finished(&f, &job.id).await;
+    let note = done.note.clone().unwrap();
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{note}");
+    let says = "1 of 1 slower only because the code lies elsewhere";
+    assert!(note.contains(says), "{note}");
+    let p = f.result(&job.id).await.perf.unwrap();
+    assert_eq!(p.rows[0].placed, Some(1.0));
+    assert!((p.rows[0].ratio - 1.05).abs() < 1e-3, "both are shown");
+    // The control is the base, built like the commit, where both were built.
+    let built = controls(&f, &job.id, TaskKind::Build);
+    assert_eq!(built.len(), 1);
+    let (on, b) = &built[0];
+    assert_eq!((on.as_str(), b.sha.as_str()), ("desktop", SHA_A));
+    let key = |s| fake_key(&Sha::new(s), Arch::X86_64);
+    let like = format!("{SHA_B} {} {}", key(SHA_B), key(SHA_A));
+    assert_eq!(b.env[ENV_PLACE_LIKE], like);
+    let runs = of(&f, &job.id, TaskKind::PerfRun);
+    assert_eq!(runs.len(), 2);
+    let t = runs[1].1.perf.as_ref().unwrap();
+    assert_eq!(Some(&t.a.key), b.key.as_ref());
+    assert_eq!(t.b.key, key(SHA_B));
+    // Nothing slower: no control.
+    f.set_hook(slower(1.0, 1.0));
+    let mut body = request("x86_64");
+    body["perf"]["pairs"] = 9.into();
+    let job = f.submit(body).await;
+    assert_eq!(finished(&f, &job.id).await.verdict, Some(Verdict::Pass));
+    assert_eq!(of(&f, &job.id, TaskKind::PerfRun).len(), 1);
+}
+
+#[tokio::test]
+async fn slower_code_stays_slower_with_its_control() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = placing(tmp.path()).await;
+    f.set_hook(slower(1.08, 1.05));
+    // The Pi gets the control from the builder of the other two.
+    let job = f.submit(request("aarch64")).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail));
+    let p = f.result(&job.id).await.perf.unwrap();
+    assert_eq!(p.rows[0].verdict, PerfVerdict::Fail);
+    let why = p.rows[0].why.clone().unwrap();
+    assert!(why.contains("the code is slower: +5.0 %"), "{why}");
+    let built = controls(&f, &job.id, TaskKind::Build);
+    assert_eq!(built.len(), 1);
+    assert!(built[0].1.upload && built[0].0 == p.built_on.as_str());
+    let sent = controls(&f, &job.id, TaskKind::FetchArtifact);
+    assert!(sent.len() == 1 && sent[0].0 == "pi1", "{sent:?}");
+    assert_eq!(sent[0].1.key, built[0].1.key);
+}
+
+/// Lets everything end but what is made for the control, until a task of
+/// `kind` for it is offered.
+async fn until_control(f: &Fleet, id: &JobId, kind: TaskKind) -> (String, TaskSpec) {
+    let ours = |s: &TaskSpec| s.env.get(ENV_PERF_SIDE).is_some_and(|x| x == "control");
+    for _ in 0..500 {
+        for (m, s) in f.offers() {
+            if s.kind == TaskKind::Build && s.upload && !ours(&s) {
+                put(f, s.key.as_ref().unwrap(), &m).await;
+                f.release(&m, &s.id);
+            }
+        }
+        f.core.schedule().await.unwrap();
+        if let Some(c) = controls(f, id, kind).pop() {
+            return c;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no control: {:?}", f.offer_log());
+}
+
+/// Minutes until the job ends.
+async fn minutes(f: &Fleet, id: &JobId, max: i64) -> Option<i64> {
+    for m in 1..=max {
+        f.advance(30).await;
+        f.advance(30).await;
+        let job = f.core.job_detail(id).await.unwrap().job;
+        if job.verdict.is_some() {
+            return Some(m);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn a_control_does_not_wait_for_ever_for_a_machine_that_is_away() {
+    let holds = |what: TaskKind| {
+        let rest = slower(1.05, 1.0);
+        move |m: &str, s: &TaskSpec, r: &mut TaskResult| {
+            let control = s.env.get(ENV_PERF_SIDE).is_some_and(|x| x == "control");
+            match rest(m, s, r) {
+                Do::Send if control && s.kind == what => Do::Hold,
+                end => end,
+            }
+        }
+    };
+    // While the control is built or measured, on the only machine; and
+    // before it is sent to the one that measures.
+    for (arch, kind, gone) in [
+        ("x86_64", TaskKind::Build, "desktop"),
+        ("x86_64", TaskKind::PerfRun, "desktop"),
+        ("aarch64", TaskKind::Build, "pi1"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut f = placing(tmp.path()).await;
+        f.set_hook(holds(kind));
+        let job = f.submit(request(arch)).await;
+        let (on, t) = until_control(&f, &job.id, kind).await;
+        f.kill(gone).await;
+        if on != gone {
+            put(&f, t.key.as_ref().unwrap(), &on).await;
+            f.release(&on, &t.id);
+        }
+        let after = minutes(&f, &job.id, 40).await;
+        assert!(after.is_some_and(|m| m >= 15), "{kind:?}: {after:?}");
+        let done = f.core.job_detail(&job.id).await.unwrap().job;
+        assert_eq!(done.verdict, Some(Verdict::Fail), "the first one stands");
+        let note = done.note.unwrap();
+        let says = format!("no placement control: {gone} was away for 15 min");
+        assert!(note.contains(&says), "{note}");
+        let p = f.result(&job.id).await.perf.unwrap();
+        assert!((p.rows[0].ratio - 1.05).abs() < 1e-3);
+    }
+}
+
+#[tokio::test]
+async fn a_control_goes_on_when_its_machine_comes_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = placing(tmp.path()).await;
+    let rest = slower(1.05, 1.0);
+    f.set_hook(move |m, s, r| match rest(m, s, r) {
+        Do::Send if s.env.contains_key(ENV_PLACE_LIKE) => Do::Hold,
+        end => end,
+    });
+    let job = f.submit(request("x86_64")).await;
+    until_control(&f, &job.id, TaskKind::Build).await;
+    f.kill("desktop").await;
+    assert_eq!(minutes(&f, &job.id, 8).await, None);
+    f.set_hook(slower(1.05, 1.0));
+    f.connect("desktop").await;
+    f.advance(10).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+}
+
+#[tokio::test]
+async fn images_that_are_gone_come_again_for_the_control() {
+    let gone = |r: &mut TaskResult| {
+        r.perf = None;
+        r.artifact = None;
+        r.rc = Some(70);
+        r.outcome = TaskOutcome::Infra {
+            cause: InfraCause::ImageMismatch,
+            detail: format!("no artifact: {IMAGES_GONE}"),
+        };
+        Do::Send
+    };
+    // Those it measures with, and those it is made from.
+    for kind in [TaskKind::PerfRun, TaskKind::Build] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = placing(tmp.path()).await;
+        let (rest, n) = (slower(1.05, 1.0), AtomicUsize::new(0));
+        f.set_hook(move |m, s, r| {
+            let control = s.env.get(ENV_PERF_SIDE).is_some_and(|x| x == "control");
+            let end = rest(m, s, r);
+            match control && s.kind == kind && n.fetch_add(1, Ordering::SeqCst) == 0 {
+                true => gone(r),
+                false => end,
+            }
+        });
+        let job = f.submit(request("x86_64")).await;
+        let done = finished(&f, &job.id).await;
+        assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+        assert_eq!(controls(&f, &job.id, kind).len(), 2);
+        assert_eq!(controls(&f, &job.id, TaskKind::Build).len(), 2);
+        let again = of(&f, &job.id, TaskKind::Build);
+        let commit = again.iter().filter(|(_, s)| s.sha.as_str() == SHA_B);
+        assert_eq!(commit.count(), 2, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_control_the_first_verdict_stands() {
+    let tmp = tempfile::tempdir().unwrap();
+    // No builder can make one.
+    let f = fleet(tmp.path()).await;
+    f.set_hook(slower(1.05, 1.0));
+    let job = f.submit(request("x86_64")).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail));
+    let note = done.note.unwrap();
+    assert!(
+        note.contains("no placement control: desktop, which"),
+        "{note}"
+    );
+    assert_eq!(of(&f, &job.id, TaskKind::PerfRun).len(), 1);
+    // This commit has no script for it: that is not tried again.
+    let tmp = tempfile::tempdir().unwrap();
+    let f = placing(tmp.path()).await;
+    let rest = slower(1.05, 1.0);
+    f.set_hook(move |m, s, r| {
+        if s.env.contains_key(ENV_PLACE_LIKE) {
+            r.artifact = None;
+            r.rc = None;
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::Other,
+                detail: format!("{NO_CONTROL}: neither commit has x.py"),
+            };
+            return Do::Send;
+        }
+        rest(m, s, r)
+    });
+    let job = f.submit(request("x86_64")).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail));
+    assert!(done.note.unwrap().contains("neither commit has x.py"));
+    assert_eq!(controls(&f, &job.id, TaskKind::Build).len(), 1);
+}

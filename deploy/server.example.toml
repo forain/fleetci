@@ -112,6 +112,7 @@ max_s       = 10800    # a measurement ends after this long
 drop_superseded = false  # true: drop a waiting speed test when its lane has moved on
 drain_max_s = 2700     # when the last thing that began on its machine runs longer than
                        # this, the machine is given back to other work for half an hour
+placement_control = true   # is code slower, or does it only lie elsewhere? See README, speed tests
 
 # Resource needs and timeouts of the tasks the engine creates.
 [tasks]

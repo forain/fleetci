@@ -44,12 +44,15 @@ pub type Pressure = Arc<Mutex<BTreeMap<String, f32>>>;
 
 /// How much image caches may hold; the others do not say.
 pub type CacheMb = Arc<Mutex<BTreeMap<String, u64>>>;
+type Places = Arc<Mutex<std::collections::BTreeSet<String>>>;
 
 /// The images each offer said to keep.
 pub type Kept = Arc<Mutex<BTreeMap<TaskId, Vec<BuildKey>>>>;
 
 pub struct Fleet {
     pub cache_mb: CacheMb,
+    /// Machines whose builds can be placement controls.
+    pub places: Places,
     pub kept: Kept,
     pub disks: Disks,
     pub pressure: Pressure,
@@ -263,6 +266,7 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
 }
 
 struct Worker {
+    places: Places,
     cache_mb: CacheMb,
     kept: Kept,
     disks: Disks,
@@ -302,6 +306,9 @@ impl Worker {
     ) {
         // A machine with the overflow role has cargo and a kept build tree.
         let mut info = fake_info(&self.id);
+        if self.places.lock().unwrap().contains(&self.id) {
+            info.capabilities.push(PLACE_CAPABILITY.into());
+        }
         info.image_cache_mb = self.cache_mb.lock().unwrap().get(&self.id).copied();
         info.has_cargo |= self.core.config().machines.iter().any(|m| {
             m.name.as_str() == self.id
@@ -440,6 +447,7 @@ impl Fleet {
         let mut f = Fleet {
             disks: Disks::default(),
             cache_mb: CacheMb::default(),
+            places: Places::default(),
             kept: Kept::default(),
             pressure: Pressure::default(),
             held: Held::default(),
@@ -474,6 +482,7 @@ impl Fleet {
         let w = Worker {
             disks: self.disks.clone(),
             cache_mb: self.cache_mb.clone(),
+            places: self.places.clone(),
             kept: self.kept.clone(),
             pressure: self.pressure.clone(),
             held: self.held.clone(),

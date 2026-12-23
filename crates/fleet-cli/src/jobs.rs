@@ -571,7 +571,7 @@ pub fn perf_text(p: &PerfReport) -> String {
         "",
     ];
     format!(
-        "{} against {} on {} (images of {}): {}\nlower is better, limit {}%, {} boots{}\n\n{}",
+        "{} against {} on {} (images of {}): {}\nlower is better, limit {}%, {} boots{}{}\n\n{}",
         short(p.commit.as_str()),
         short(p.base.as_str()),
         p.machine,
@@ -583,6 +583,9 @@ pub fn perf_text(p: &PerfReport) -> String {
             0 => String::new(),
             n => format!(", {n} of them did not count"),
         },
+        p.placement
+            .as_ref()
+            .map_or(String::new(), |p| format!("\n{p}")),
         table(&head, &rows)
     )
 }

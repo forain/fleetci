@@ -201,7 +201,7 @@ impl Core {
                 && t.spec.kind == TaskKind::Build
                 && t.spec.upload
                 // Images of a speed test come from this builder or none.
-                && !t.spec.env.contains_key(fleet_proto::ENV_KEY_SALT)
+                && !t.spec.env.contains_key(fleet_proto::ENV_PERF_SIDE)
                 && t.spec
                     .requirements
                     .pin

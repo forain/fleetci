@@ -16,6 +16,12 @@
 //!
 //! The task sends its samples; the verdict is made here
 //! ([`fleet_perf::judge`]).
+//!
+//! When something is slower, the reason can be that the change moved code it
+//! did not touch. Then the builder of both makes a placement control, the
+//! base's code at the addresses of the commit's kernel, and the commit is
+//! measured against that as well ([`Core::perf_control`]). What is not slower
+//! than the control is no fault of the commit.
 
 use super::types::{JobMeta, JobRec, LegState, TaskRow};
 use super::{builder_tag, Engine, EngineError};
@@ -23,9 +29,9 @@ use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{
     Accel, Arch, BuildKey, Exclusive, ImagePolicy, JobId, JobKind, JobSpec, MachineId,
-    MachineState, MachineTag, PerfNote, PerfReport, PerfSide, PerfTask, PerfVerdict, Sha, TaskId,
-    TaskKind, TaskOutcome, TaskState, Ts, Verdict, BAD_SETUP, ENV_KEY_ONLY, ENV_KEY_SALT,
-    ENV_PERF_SIDE, PERF_CAPABILITY,
+    MachineState, MachineTag, MachineView, PerfNote, PerfReport, PerfSide, PerfTask, PerfVerdict,
+    Sha, TaskId, TaskKind, TaskOutcome, TaskState, Ts, Verdict, BAD_SETUP, ENV_KEY_ONLY,
+    ENV_KEY_SALT, ENV_PERF_SIDE, ENV_PLACE_LIKE, NO_CONTROL, PERF_CAPABILITY, PLACE_CAPABILITY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -55,6 +61,10 @@ pub struct PerfSettings {
     /// Drop a waiting speed test whose lane has moved on to another commit
     /// or is gone. One that measures already goes on.
     pub drop_superseded: bool,
+    /// When something is slower, find out whether that is only because the
+    /// code lies elsewhere. Needs `placement_script` in the `worker.toml` of
+    /// the builders; without it the report says that there was no control.
+    pub placement_control: bool,
 }
 
 impl Default for PerfSettings {
@@ -64,6 +74,7 @@ impl Default for PerfSettings {
             max_s: 3 * 3600,
             drain_max_s: 2700,
             drop_superseded: false,
+            placement_control: true,
         }
     }
 }
@@ -80,6 +91,35 @@ pub struct PerfLeg {
     /// Why nothing happens right now.
     pub waits: Option<String>,
     pub report: Option<PerfReport>,
+    /// Something was slower: what is known until the control has run.
+    pub slower: Option<Slower>,
+    /// Since when a machine that the control needs is away.
+    pub away: Option<Ts>,
+}
+
+/// A finished comparison that waits for its placement control.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Slower {
+    pub report: PerfReport,
+    /// The images it compared.
+    pub base: BuildKey,
+    pub commit: BuildKey,
+}
+
+/// The side of the tasks for the placement control ([`ENV_PERF_SIDE`]).
+const CONTROL: &str = "control";
+/// The control waits this long for a machine that is away.
+const CONTROL_AWAY_S: i64 = 900;
+
+/// Images that the placement control needs, and how to get them.
+struct Image<'a> {
+    kind: TaskKind,
+    side: &'a str,
+    sha: &'a Sha,
+    key: &'a BuildKey,
+    /// A build also goes into the store.
+    upload: bool,
+    env: Vec<(&'static str, String)>,
 }
 
 /// The number of a task in its job: later ones have higher ones.
@@ -96,6 +136,31 @@ enum Step {
     Done(Box<TaskRow>),
     Failed(String),
     GaveUp(String),
+}
+
+/// The tasks of one side of a speed test.
+fn of_side<'a>(
+    rec: &'a JobRec,
+    kind: TaskKind,
+    side: &'a str,
+) -> impl Iterator<Item = &'a TaskRow> {
+    rec.tasks.values().filter(move |t| {
+        t.spec.kind == kind && t.spec.env.get(ENV_PERF_SIDE).is_some_and(|s| s == side)
+    })
+}
+
+/// Whether a machine can run speed tests of `arch` now.
+fn can_measure(v: &MachineView, connected: bool, arch: Arch) -> bool {
+    let kvm = |i: &fleet_proto::MachineInfo| {
+        i.capabilities.iter().any(|c| c == PERF_CAPABILITY)
+            && i.guest_caps
+                .iter()
+                .any(|c| c.arch == arch && c.accel == Accel::Kvm)
+    };
+    connected
+        && v.state == MachineState::Online
+        && v.tags.contains(&MachineTag::PerfHost)
+        && v.info.as_ref().is_some_and(kvm)
 }
 
 fn step(rec: &JobRec, kind: TaskKind, side: Option<&str>) -> Step {
@@ -127,7 +192,9 @@ fn step(rec: &JobRec, kind: TaskKind, side: Option<&str>) -> Step {
             Step::Failed(format!("{} ended with {rc}", last.id()))
         }
         (TaskOutcome::Completed, None) => Step::GaveUp(format!("{} ran out of time", last.id())),
-        (TaskOutcome::Infra { detail, .. }, _) if detail.contains(BAD_SETUP) => {
+        (TaskOutcome::Infra { detail, .. }, _)
+            if detail.contains(BAD_SETUP) || detail.contains(NO_CONTROL) =>
+        {
             Step::GaveUp(format!("{} on {}: {detail}", last.id(), r.machine))
         }
         _ if all.len() < TRIES => Step::Todo,
@@ -246,6 +313,40 @@ pub(super) fn why_waits(core: &Core, eng: &Engine, rec: &JobRec, now: Ts) -> Opt
     Some(line)
 }
 
+/// An older speed test that still needs `on`.
+fn before_on(eng: &Engine, id: &JobId, on: &MachineId) -> Option<JobId> {
+    let before = eng.jobs.values().find(|j| {
+        j.id() < id
+            && j.legs
+                .get(LEG)
+                .and_then(|l| l.perf.as_ref())
+                .is_some_and(|p| {
+                    p.machine.as_ref() == Some(on) && p.waits.is_none() && p.report.is_none()
+                })
+    });
+    before.map(|j| j.id().clone())
+}
+
+/// The last word: the job's verdict and note, and the report in its leg.
+fn end(leg: &mut PerfLeg, report: PerfReport) -> (Verdict, String) {
+    let (v, rows) = (report.verdict, &report.rows);
+    let mut note = format!("{}: {}", v.as_str(), fleet_perf::summary(rows));
+    if let Some(why) = &report.stopped {
+        note += &format!("; it ended early: {why}");
+    }
+    if let Some(p) = &report.placement {
+        note += &format!("; {p}");
+    }
+    leg.slower = None;
+    leg.report = Some(report);
+    let verdict = match v {
+        PerfVerdict::Pass => Verdict::Pass,
+        PerfVerdict::Fail => Verdict::Fail,
+        PerfVerdict::Inconclusive => Verdict::Inconclusive,
+    };
+    (verdict, note)
+}
+
 impl Core {
     /// The lane a speed test is for, to be shown there.
     pub(super) async fn name_perf_lane(&self, spec: &JobSpec, meta: &mut JobMeta) {
@@ -271,10 +372,14 @@ impl Core {
         };
         let waiting: Vec<(JobId, String, fleet_proto::Sha)> = {
             let eng = self.engine.lock().await;
+            // One that has measured and waits for its placement control only
+            // needs its last answer.
             let measures = |j: &JobRec| {
-                j.tasks
-                    .values()
-                    .any(|t| t.spec.kind == TaskKind::PerfRun && t.is_active())
+                let leg = j.legs.get(LEG).and_then(|l| l.perf.as_ref());
+                leg.is_some_and(|p| p.slower.is_some())
+                    || j.tasks
+                        .values()
+                        .any(|t| t.spec.kind == TaskKind::PerfRun && t.is_active())
             };
             eng.jobs
                 .values()
@@ -367,8 +472,10 @@ impl Core {
         let sides = [("base", &spec.base), ("commit", &rec.job.spec.sha)];
         let infra = |note: String| Ok(Some((Verdict::InfraError, note)));
 
-        if let Some(why) = self.perf_cache_too_small(eng, &rec, arch).await {
-            return infra(why);
+        if leg.slower.is_none() {
+            if let Some(why) = self.perf_cache_too_small(eng, &rec, arch).await {
+                return infra(why);
+            }
         }
 
         // The keys.
@@ -407,22 +514,16 @@ impl Core {
             return Ok(Some((Verdict::Pass, note.into())));
         }
 
+        if let Some(first) = leg.slower.clone() {
+            return self.perf_control(eng, &rec, leg, a, first, now).await;
+        }
+
         // The machine.
         let states = self.machine_states().await;
         let usable = |m: &MachineId| {
-            states.iter().any(|(v, connected)| {
-                let kvm = |i: &fleet_proto::MachineInfo| {
-                    i.capabilities.iter().any(|c| c == PERF_CAPABILITY)
-                        && i.guest_caps
-                            .iter()
-                            .any(|c| c.arch == arch && c.accel == Accel::Kvm)
-                };
-                &v.id == m
-                    && *connected
-                    && v.state == MachineState::Online
-                    && v.tags.contains(&MachineTag::PerfHost)
-                    && v.info.as_ref().is_some_and(kvm)
-            })
+            states
+                .iter()
+                .any(|(v, connected)| &v.id == m && can_measure(v, *connected, arch))
         };
         let running = matches!(step(&rec, TaskKind::PerfRun, None), Step::Open)
             && rec
@@ -508,16 +609,7 @@ impl Core {
         // The images on the machine. One test after the other: the images of
         // all of them might not have room there, and nothing can be made or
         // sent while one runs.
-        let before = eng.jobs.values().find(|j| {
-            j.id() < id
-                && j.legs
-                    .get(LEG)
-                    .and_then(|l| l.perf.as_ref())
-                    .is_some_and(|p| {
-                        p.machine.as_ref() == Some(&on) && p.waits.is_none() && p.report.is_none()
-                    })
-        });
-        let before = before.map(|j| j.id().clone());
+        let before = before_on(eng, id, &on);
         let mut ready = true;
         for (i, (name, sha)) in sides.into_iter().enumerate() {
             let key = &keys[i];
@@ -652,34 +744,8 @@ impl Core {
                     }
                     return Ok(None);
                 }
-                let mut t =
-                    self.perf_task(eng, id, TaskKind::PerfRun, "both", &rec.job.spec.sha, now);
-                let td = &self.config().tasks;
+                let mut t = self.perf_run(eng, rec, on, (&spec.base, &keys[0]), &keys[1], now);
                 t.spec.env.remove(ENV_PERF_SIDE);
-                t.spec.key = Some(keys[1].clone());
-                t.spec.timeout_s = set.max_s;
-                t.spec.perf = Some(PerfTask {
-                    a: PerfSide {
-                        sha: spec.base.clone(),
-                        key: keys[0].clone(),
-                    },
-                    b: PerfSide {
-                        sha: rec.job.spec.sha.clone(),
-                        key: keys[1].clone(),
-                    },
-                    spec,
-                    limit: set.limit,
-                });
-                let r = &mut t.spec.requirements;
-                r.pin = Some(on.clone());
-                r.accel = vec![Accel::Kvm];
-                r.guests = 1;
-                r.cpus = td.shard_cpus;
-                r.mem_mb = td.shard_mem_mb;
-                r.disk_mb = 2 * td.shard_disk_mb;
-                r.exclusive = Exclusive::Quiet;
-                r.image_policy = ImagePolicy::NoImages;
-                r.needs_cargo = false;
                 self.add_task(eng, t).await?;
                 if let Some(l) = eng.jobs.get_mut(id).and_then(|j| j.legs.get_mut(LEG)) {
                     l.state = LegState::Testing;
@@ -701,12 +767,8 @@ impl Core {
         };
         let rows = fleet_perf::judge(&samples.boots, set.limit);
         let verdict = fleet_perf::overall(&rows);
-        let mut note = format!("{}: {}", verdict.as_str(), fleet_perf::summary(&rows));
-        if let Some(why) = &samples.stopped {
-            note += &format!("; it ended early: {why}");
-        }
         let dropped = samples.boots.iter().filter(|b| b.dropped.is_some()).count();
-        leg.report = Some(PerfReport {
+        let report = PerfReport {
             base: spec.base.clone(),
             commit: rec.job.spec.sha.clone(),
             command: spec.command.clone(),
@@ -717,15 +779,340 @@ impl Core {
             rows,
             dropped: dropped as u32,
             boots: samples.boots,
-        });
-        Ok(Some((
-            match verdict {
-                PerfVerdict::Pass => Verdict::Pass,
-                PerfVerdict::Fail => Verdict::Fail,
-                PerfVerdict::Inconclusive => Verdict::Inconclusive,
+            stopped: samples.stopped,
+            placement: None,
+        };
+        if verdict == PerfVerdict::Fail && set.placement_control {
+            leg.slower = Some(Slower {
+                report,
+                base: keys[0].clone(),
+                commit: keys[1].clone(),
+            });
+            return Ok(None);
+        }
+        Ok(Some(end(leg, report)))
+    }
+
+    /// The measuring task for the commit against `a`.
+    fn perf_run(
+        &self,
+        eng: &mut Engine,
+        rec: &JobRec,
+        on: &MachineId,
+        (sha, a): (&Sha, &BuildKey),
+        b: &BuildKey,
+        now: Ts,
+    ) -> TaskRow {
+        let set = &self.config().perf;
+        let td = &self.config().tasks;
+        let commit = &rec.job.spec.sha;
+        let mut t = self.perf_task(eng, rec.id(), TaskKind::PerfRun, CONTROL, commit, now);
+        t.spec.key = Some(b.clone());
+        t.spec.timeout_s = set.max_s;
+        t.spec.perf = Some(PerfTask {
+            a: PerfSide {
+                sha: sha.clone(),
+                key: a.clone(),
             },
-            note,
-        )))
+            b: PerfSide {
+                sha: commit.clone(),
+                key: b.clone(),
+            },
+            spec: rec.job.spec.perf.clone().expect("checked at creation"),
+            limit: set.limit,
+        });
+        let r = &mut t.spec.requirements;
+        r.pin = Some(on.clone());
+        r.accel = vec![Accel::Kvm];
+        r.guests = 1;
+        r.cpus = td.shard_cpus;
+        r.mem_mb = td.shard_mem_mb;
+        r.disk_mb = 2 * td.shard_disk_mb;
+        r.exclusive = Exclusive::Quiet;
+        r.image_policy = ImagePolicy::NoImages;
+        r.needs_cargo = false;
+        t
+    }
+
+    /// Something was slower: takes the placement control one step further.
+    /// Whatever goes wrong with it, the first verdict stands and says so.
+    async fn perf_control(
+        &self,
+        eng: &mut Engine,
+        rec: &JobRec,
+        leg: &mut PerfLeg,
+        base: &BuildKey,
+        first: Slower,
+        now: Ts,
+    ) -> Result<Option<(Verdict, String)>> {
+        let arch = rec.legs[LEG].arch;
+        let mut report = first.report;
+        let on = report.machine.clone();
+        let from = report.built_on.clone();
+        // The same words again when the base, the commit or the builder is
+        // the same: then so are the images.
+        let salt = format!("{from}, placed like {}", first.commit);
+        let key = fleet_perf::salted(base, &salt);
+        // What has to stay on the machine: the base's kernel is read when the
+        // control is built there.
+        let there = eng.has_artifact(&on, &key, arch, None);
+        let keep = if there || from != on {
+            &key
+        } else {
+            &first.base
+        };
+        leg.keys = vec![keep.clone(), first.commit.clone()];
+        let without = |leg: &mut PerfLeg, mut r: PerfReport, why: String| {
+            r.placement = Some(format!("no placement control: {why}"));
+            Ok(Some(end(leg, r)))
+        };
+
+        match step(rec, TaskKind::PerfRun, Some(CONTROL)) {
+            Step::Open | Step::Todo => {}
+            Step::Failed(why) | Step::GaveUp(why) => return without(leg, report, why),
+            Step::Done(t) => {
+                let Some(samples) = t.result.and_then(|r| r.perf) else {
+                    return without(leg, report, "its run sent no samples".into());
+                };
+                let slower = |r: &[fleet_proto::PerfRow]| {
+                    let bad = r.iter().filter(|r| r.verdict == PerfVerdict::Fail);
+                    bad.count()
+                };
+                let was = slower(&report.rows);
+                let rows = fleet_perf::judge(&samples.boots, report.limit);
+                fleet_perf::with_placement(&mut report.rows, &rows);
+                report.verdict = fleet_perf::overall(&report.rows);
+                report.placement = Some(format!(
+                    "{} of {was} slower only because the code lies elsewhere",
+                    was - slower(&report.rows)
+                ));
+                return Ok(Some(end(leg, report)));
+            }
+        }
+        // What runs ends by itself: with its machine its lease runs out.
+        let open: Vec<&TaskRow> = rec.tasks.values().filter(|t| t.is_open()).collect();
+        if open.iter().any(|t| t.is_active()) {
+            leg.away = None;
+            return Ok(None);
+        }
+
+        // All of it is tied to two machines, and one of them may not come
+        // back.
+        let states = self.machine_states().await;
+        let online = |m: &MachineId| {
+            states
+                .iter()
+                .any(|(v, connected)| &v.id == m && *connected && v.state == MachineState::Online)
+        };
+        let measures = states
+            .iter()
+            .any(|(v, connected)| v.id == on && can_measure(v, *connected, arch));
+        let builds = open.iter().any(|t| t.spec.kind == TaskKind::Build);
+        let away = if !measures {
+            Some(&on)
+        } else if builds && !online(&from) {
+            Some(&from)
+        } else {
+            None
+        };
+        if let Some(m) = away {
+            let min = CONTROL_AWAY_S / 60;
+            if now - *leg.away.get_or_insert(now) < CONTROL_AWAY_S {
+                leg.waits = Some(format!(
+                    "{m} is away: after {min} min the result stands without a placement control"
+                ));
+                return Ok(None);
+            }
+            for t in &open {
+                self.cancel_task(eng, t.id(), &format!("{m} is away"), now)
+                    .await?;
+            }
+            return without(leg, report, format!("{m} was away for {min} min"));
+        }
+        leg.away = None;
+
+        // Images that a task did not find where they should be: forgotten,
+        // so that they come again.
+        for (kind, keys, at) in [
+            (TaskKind::PerfRun, [&key, &first.commit], &on),
+            (TaskKind::Build, [&first.base, &first.commit], &from),
+        ] {
+            let last = of_side(rec, kind, CONTROL).max_by_key(|t| number(t.id()));
+            let Some(t) = last.filter(|t| {
+                let newer = rec.tasks.values().any(|o| {
+                    matches!(o.spec.kind, TaskKind::Build | TaskKind::FetchArtifact)
+                        && number(o.id()) > number(t.id())
+                });
+                !newer && t.result.as_ref().is_some_and(super::flow::images_gone)
+            }) else {
+                continue;
+            };
+            let mut any = false;
+            for k in keys {
+                if eng.has_artifact(at, k, arch, None) {
+                    any = true;
+                    let mut gone = t.clone();
+                    gone.spec.key = Some(k.clone());
+                    self.forget_artifact(eng, &gone, at).await?;
+                }
+            }
+            if any {
+                return Ok(None);
+            }
+        }
+
+        // The images on the machine, the control made by the builder of the
+        // others. These may have gone since they were measured.
+        let receives = self
+            .config()
+            .machine(&on)
+            .is_some_and(|m| m.policy.receives_images);
+        let shas = [report.base.clone(), rec.job.spec.sha.clone()];
+        let not_online = format!("{from}, which built both, is not online");
+        let get = if !eng.has_artifact(&on, &first.commit, arch, None) {
+            let stored = receives
+                && self
+                    .perf_stored(&first.commit, &first.commit, arch)
+                    .await?
+                    .0;
+            if !stored && !online(&from) {
+                return without(leg, report, not_online);
+            }
+            Some(Image {
+                kind: match stored {
+                    true => TaskKind::FetchArtifact,
+                    false => TaskKind::Build,
+                },
+                side: "commit",
+                sha: &shas[1],
+                key: &first.commit,
+                upload: receives,
+                env: vec![],
+            })
+        } else if !there {
+            let stored = receives && self.perf_stored(&key, &key, arch).await?.0;
+            let places = states.iter().any(|(v, _)| {
+                let can = |i: &fleet_proto::MachineInfo| {
+                    i.capabilities.iter().any(|c| c == PLACE_CAPABILITY)
+                };
+                v.id == from && v.info.as_ref().is_some_and(can)
+            });
+            if !(stored || online(&from) && places) {
+                let why = format!("{not_online} or has no placement_script in its worker.toml");
+                return without(leg, report, why);
+            }
+            // It reads the addresses from both.
+            let gone = [
+                ("base", &shas[0], &first.base),
+                ("commit", &shas[1], &first.commit),
+            ]
+            .into_iter()
+            .find(|(_, _, k)| !stored && !eng.has_artifact(&from, k, arch, None));
+            Some(match gone {
+                Some((side, sha, key)) => Image {
+                    kind: TaskKind::Build,
+                    side,
+                    sha,
+                    key,
+                    upload: false,
+                    env: vec![],
+                },
+                None if stored => Image {
+                    kind: TaskKind::FetchArtifact,
+                    side: CONTROL,
+                    sha: &shas[0],
+                    key: &key,
+                    upload: false,
+                    env: vec![(ENV_KEY_SALT, salt)],
+                },
+                None => Image {
+                    kind: TaskKind::Build,
+                    side: CONTROL,
+                    sha: &shas[0],
+                    key: &key,
+                    upload: receives,
+                    env: vec![
+                        (ENV_KEY_SALT, salt),
+                        (
+                            ENV_PLACE_LIKE,
+                            format!("{} {} {}", shas[1], first.commit, first.base),
+                        ),
+                    ],
+                },
+            })
+        } else {
+            None
+        };
+        if let Some(image) = get {
+            let at = match image.kind {
+                TaskKind::Build => &from,
+                _ => &on,
+            };
+            return match self
+                .perf_image(eng, rec, leg, image, (at, &on), now)
+                .await?
+            {
+                Some(why) => without(leg, report, why),
+                None => Ok(None),
+            };
+        }
+        if open.iter().any(|t| t.spec.kind == TaskKind::PerfRun) {
+            self.perf_let_go(eng, rec, &on, now).await?;
+            return Ok(None);
+        }
+        let t = self.perf_run(eng, rec, &on, (&shas[0], &key), &first.commit, now);
+        self.add_task(eng, t).await?;
+        Ok(None)
+    }
+
+    /// Has an image set for the placement control made or sent at `at`; `on`
+    /// is the machine that measures. The reason when it cannot be had.
+    async fn perf_image(
+        &self,
+        eng: &mut Engine,
+        rec: &JobRec,
+        leg: &mut PerfLeg,
+        i: Image<'_>,
+        (at, on): (&MachineId, &MachineId),
+        now: Ts,
+    ) -> Result<Option<String>> {
+        match step(rec, i.kind, Some(i.side)) {
+            Step::Open => return Ok(None),
+            Step::Failed(why) | Step::GaveUp(why) => return Ok(Some(why)),
+            // It was good, and the images are gone again.
+            Step::Todo | Step::Done(_) => {}
+        }
+        // Nothing can be made or sent where another one measures.
+        if at == on {
+            if let Some(first) = before_on(eng, rec.id(), on) {
+                leg.waits = Some(format!("{first} measures on {on} first"));
+                return Ok(None);
+            }
+        }
+        // Those for the first comparison do not count.
+        let compared = rec
+            .tasks
+            .values()
+            .filter(|t| t.spec.kind == TaskKind::PerfRun)
+            .filter(|t| !t.spec.env.contains_key(ENV_PERF_SIDE))
+            .map(|t| number(t.id()))
+            .max();
+        let tried = of_side(rec, i.kind, i.side).filter(|t| Some(number(t.id())) > compared);
+        if tried.count() >= TRIES {
+            return Ok(Some(format!("its images do not stay on {at}")));
+        }
+        let mut t = self.perf_task(eng, rec.id(), i.kind, i.side, i.sha, now);
+        t.spec.key = Some(i.key.clone());
+        t.spec.requirements.pin = Some(at.clone());
+        t.spec.upload = i.upload && i.kind == TaskKind::Build;
+        if let Some(x) = &leg.builder {
+            t.spec.env.insert(ENV_KEY_SALT.into(), x.to_string());
+        }
+        for (k, v) in i.env {
+            t.spec.env.insert(k.into(), v);
+        }
+        self.add_task(eng, t).await?;
+        Ok(None)
     }
 
     /// A machine that is emptied for a speed test and does not get empty is

@@ -192,6 +192,15 @@ pub const PERF_CAPABILITY: &str = "perf";
 /// Environment variable of a build that is only for a speed test: its images
 /// get a key of their own, made with this value (the builder's name).
 pub const ENV_KEY_SALT: &str = "FLEET_KEY_SALT";
+/// The capability of a worker that can build a placement control
+/// (`placement_script`).
+pub const PLACE_CAPABILITY: &str = "placement-control";
+/// Environment variable of the build of a placement control: the base's code,
+/// linked at the addresses of the commit's kernel. The value names the commit,
+/// the key of its images and the key of the base's, with spaces between.
+pub const ENV_PLACE_LIKE: &str = "FLEET_PLACE_LIKE";
+/// In the detail of such a build that cannot be made: trying again is no use.
+pub const NO_CONTROL: &str = "no placement control";
 /// Environment variable of the plans, builds and transfers of a speed test:
 /// which side they are for, `base` or `commit`.
 pub const ENV_PERF_SIDE: &str = "FLEET_PERF_SIDE";
@@ -362,6 +371,9 @@ impl TaskSpec {
             )),
             TaskKind::Build if self.env.contains_key(ENV_COMPARE) => {
                 Some(WARM_CAPABILITY.to_string())
+            }
+            TaskKind::Build if self.env.contains_key(ENV_PLACE_LIKE) => {
+                Some(PLACE_CAPABILITY.to_string())
             }
             TaskKind::Build => self.board.as_deref().map(board_capability),
             TaskKind::PerfRun => Some(PERF_CAPABILITY.to_string()),

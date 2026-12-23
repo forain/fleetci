@@ -132,6 +132,10 @@ pub struct PerfRow {
     pub verdict: PerfVerdict,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Commit to base when the base's code lies where the commit's does:
+    /// what is left of `ratio` without the effect of other addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<f64>,
 }
 
 /// The result of a speed test.
@@ -149,6 +153,13 @@ pub struct PerfReport {
     /// Boots that did not count.
     pub dropped: u32,
     pub boots: Vec<PerfBoot>,
+    /// It ended early, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    /// Something was slower: what the placement control said, or why there
+    /// is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
 }
 
 /// What the measuring task sends.

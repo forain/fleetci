@@ -2643,3 +2643,200 @@ async fn a_start_command_that_fails_says_that_the_setup_is_wrong() {
         o => panic!("{o:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placement_control_is_the_base_built_from_a_changed_tree() {
+    let mut h = Host::new("perf3", false, None, |c, _| {
+        c.placement_script = Some("tools/place.sh".into());
+        c.kernel_file = "target/final-{arch}/kernel".into();
+    })
+    .await;
+    let m = h.mirror();
+    write(&m.join("kernel/main.rs"), "// speed 1\n", false);
+    h.sha = commit(&m, "base");
+    let (base, base_key) = (h.sha.clone(), h.build().await);
+    // Only the newer commit has the script.
+    let script = format!(
+        "#!/bin/sh\ngrep -q tag={} \"$2\" && ! grep -q tag={0} \"$3\" || {{ echo wrong kernels >&2; exit 1; }}\n\
+         echo '// placed for '$1 >> \"$4/kernel/main.rs\"; echo 12 placed\n",
+        &base[..10]
+    );
+    write(&m.join("tools/place.sh"), &script, true);
+    write(&m.join("kernel/main.rs"), "// speed 2\n", false);
+    h.sha = commit(&m, "commit");
+    let (head, head_key) = (h.sha.clone(), h.build().await);
+
+    h.sha = base.clone();
+    let control = |h: &mut Host, like: String| {
+        let mut b = h.spec(TaskKind::Build);
+        b.env.insert(ENV_KEY_SALT.into(), like.clone());
+        b.key = Some(fleet_perf::salted(&base_key, &like));
+        b.env.insert(fleet_proto::ENV_PLACE_LIKE.into(), like);
+        b
+    };
+    let b = control(&mut h, format!("{head} {head_key} {base_key}"));
+    let key = b.key.clone().unwrap();
+    let d = h.run(b).await;
+    assert_eq!(d.result.rc, Some(0), "{}", d.log);
+    assert_eq!(d.result.key.as_ref(), Some(&key));
+    assert!(d.log.contains("12 placed"), "{}", d.log);
+    let image = h
+        .cache()
+        .files_dir(&h.id(&key, None))
+        .join("disk-x86_64.img");
+    let image = std::fs::read_to_string(image).unwrap();
+    assert!(
+        image.contains("speed 1") && image.contains("placed for x86_64"),
+        "{image}"
+    );
+    // The next build of the base has nothing of it.
+    assert_eq!(h.build().await, base_key);
+
+    // Images that are gone are no reason to try for long.
+    let gone = "ab".repeat(32);
+    let b = control(&mut h, format!("{head} {gone} {base_key}"));
+    let d = h.run(b).await;
+    let (cause, why) = d.infra();
+    assert_eq!(cause, InfraCause::ImageMismatch);
+    assert!(why.contains(fleet_proto::IMAGES_GONE), "{why}");
+}
+
+/// A host with a placement script that does what `FAKE_PLACE` says, and the
+/// task for a control.
+async fn placing(tweak: impl FnOnce(&mut RunnerConfig, &Path)) -> (Host, TaskSpec) {
+    let mut h = Host::new("placing", false, None, |c, base| {
+        c.placement_script = Some("tools/place.sh".into());
+        c.kernel_file = "target/final-{arch}/kernel".into();
+        tweak(c, base);
+    })
+    .await;
+    let base = (h.sha.clone(), h.build().await);
+    let m = h.mirror();
+    let script = "#!/bin/sh\necho started\n\
+                  [ \"$FAKE_PLACE\" = hang ] && exec sleep 60\n\
+                  [ \"$FAKE_PLACE\" = fail ] && { echo no such symbol >&2; exit 3; }\n\
+                  echo '// placed' >> \"$4/kernel/main.rs\"\n\
+                  mkdir -p \"$4/target\"; echo x > \"$4/target/placed\"\n";
+    write(&m.join("tools/place.sh"), script, true);
+    write(&m.join("kernel/main.rs"), "// other\n", false);
+    h.sha = commit(&m, "commit");
+    let head = (h.sha.clone(), h.build().await);
+    h.sha = base.0;
+    let like = format!("{} {} {}", head.0, head.1, base.1);
+    let mut b = h.spec(TaskKind::Build);
+    b.env.insert(ENV_KEY_SALT.into(), like.clone());
+    b.key = Some(fleet_perf::salted(&base.1, &like));
+    b.env.insert(fleet_proto::ENV_PLACE_LIKE.into(), like);
+    (h, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placement_script_has_a_time_limit_and_can_be_stopped() {
+    let (mut h, mut b) = placing(|c, _| c.placement_max_s = 1).await;
+    b.env.insert("FAKE_PLACE".into(), "hang".into());
+    let d = h.run(b.clone()).await;
+    let why = d.infra().1;
+    assert!(
+        why.starts_with(fleet_proto::NO_CONTROL) && why.contains("more than 1 s"),
+        "{why}"
+    );
+    // What it says last is the reason.
+    b.id = TaskId::new("j-1.t90");
+    b.env.insert("FAKE_PLACE".into(), "fail".into());
+    let d = h.run(b).await;
+    assert!(d.infra().1.contains("no such symbol"), "{}", d.log);
+
+    let (mut h, mut b) = placing(|_, _| {}).await;
+    b.env.insert("FAKE_PLACE".into(), "hang".into());
+    let id = b.id.clone();
+    h.offer(b).await;
+    let mut log = String::new();
+    while !log.contains("started") {
+        let m = tokio::time::timeout(WAIT, h.peer.rx.recv()).await;
+        let m = m.expect("the script starts").unwrap();
+        if let Some(seq) = seq_of(&m) {
+            h.peer.tx.send(ServerMsg::Ack { seq }).await.unwrap();
+        }
+        if let WorkerMsg::Log { data, .. } = m {
+            log.push_str(&data);
+        }
+    }
+    let cancel = ServerMsg::Cancel {
+        task: id.clone(),
+        reason: "test".into(),
+    };
+    h.peer.tx.send(cancel).await.unwrap();
+    let d = h.finish(&id).await;
+    assert_eq!(d.result.outcome, TaskOutcome::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placement_script_goes_through_the_host_wrapper() {
+    let (mut h, b) = placing(|c, base| {
+        let w = base.join("wrap.sh");
+        let text = "#!/bin/sh\nstep=$1; shift\necho \"$step $(basename \"$1\") $FLEET_SHA\" >> \"$WRAP_LOG\"\nexec \"$@\"\n";
+        write(&w, text, true);
+        c.wrapper = vec![w.to_str().unwrap().to_string()];
+        let log = base.join("wrap.log");
+        c.env
+            .insert("WRAP_LOG".into(), log.to_str().unwrap().into());
+    })
+    .await;
+    let log = h.base.join("wrap.log");
+    std::fs::remove_file(&log).unwrap();
+    let d = h.run(b).await;
+    assert_eq!(d.result.rc, Some(0), "{}", d.log);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0], format!("build sh {}", h.sha));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_build_tree_has_nothing_left_of_a_placement_control() {
+    let (mut h, mut b) = placing(|c, base| {
+        c.build_tree = Some(base.join("farm/keep/tree").to_str().unwrap().into());
+    })
+    .await;
+    let kept = h.base.join("farm/keep/tree");
+    let placed = kept.join("target/placed");
+    let source = || std::fs::read_to_string(kept.join("kernel/main.rs")).unwrap();
+    let mirror = h.mirror();
+    // Also when the control was not finished.
+    for (n, how) in ["", "fail"].into_iter().enumerate() {
+        b.id = TaskId::new(format!("j-1.t9{n}"));
+        b.env.insert("FAKE_PLACE".into(), how.into());
+        if how == "fail" {
+            // Not the images of the first round.
+            let other = format!("{} again", b.env[ENV_KEY_SALT]);
+            let plain = fake_base_key(&mut h).await;
+            b.key = Some(fleet_perf::salted(&plain, &other));
+            b.env.insert(ENV_KEY_SALT.into(), other);
+        }
+        let d = h.run(b.clone()).await;
+        assert_eq!(d.result.rc == Some(0), how.is_empty(), "{}", d.log);
+        assert_eq!(placed.exists(), how.is_empty());
+        write(&kept.join("target/warm-marker"), "objects\n", false);
+        // The next build, of another commit.
+        let base = h.sha.clone();
+        write(&mirror.join("kernel/main.rs"), &format!("// {n}\n"), false);
+        h.sha = commit(&mirror, "next");
+        h.build().await;
+        assert_eq!(source(), format!("// {n}\n"));
+        assert!(!placed.exists() && !kept.join("target/warm-marker").exists());
+        // The one after that starts from its outputs again.
+        write(&kept.join("target/warm-marker"), "objects\n", false);
+        write(&mirror.join("kernel/main.rs"), &format!("// {n}b\n"), false);
+        h.sha = commit(&mirror, "one more");
+        h.build().await;
+        assert!(kept.join("target/warm-marker").exists());
+        h.sha = base;
+    }
+}
+
+/// The key of the current commit, without building it.
+async fn fake_base_key(h: &mut Host) -> BuildKey {
+    let mut p = h.spec(TaskKind::Plan);
+    p.env.insert(ENV_KEY_ONLY.into(), "1".into());
+    h.run(p).await.result.key.unwrap()
+}

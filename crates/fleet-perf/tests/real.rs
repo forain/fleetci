@@ -228,3 +228,43 @@ fn a_summary_names_what_is_slow() {
         "{s}"
     );
 }
+
+#[test]
+fn a_placement_control_excuses_only_what_it_clears() {
+    use fleet_proto::{PerfRow, PerfVerdict};
+    let row = |metric: &str, ratio: f64, verdict| PerfRow {
+        metric: metric.into(),
+        base: 1.0,
+        commit: ratio,
+        ratio,
+        interval: Some((ratio, ratio)),
+        control: Some(1.0),
+        pairs: 8,
+        verdict,
+        why: None,
+        placed: None,
+    };
+    use PerfVerdict::*;
+    let mut first = vec![
+        row("moved", 1.05, Fail),
+        row("slow", 1.08, Fail),
+        row("noisy", 1.05, Fail),
+        row("missing", 1.05, Fail),
+        row("fine", 1.0, Pass),
+        row("unclear", 1.0, Inconclusive),
+    ];
+    let control = vec![
+        row("moved", 1.001, Pass),
+        row("slow", 1.05, Fail),
+        row("noisy", 1.0, Inconclusive),
+        // The first run said it was fine: that stands.
+        row("fine", 1.1, Fail),
+        row("unclear", 1.0, Pass),
+    ];
+    fleet_perf::with_placement(&mut first, &control);
+    let v: Vec<_> = first.iter().map(|r| r.verdict).collect();
+    assert_eq!(v, [Pass, Fail, Fail, Fail, Pass, Inconclusive]);
+    let p: Vec<_> = first.iter().map(|r| r.placed).collect();
+    assert_eq!(p, [Some(1.001), Some(1.05), Some(1.0), None, None, None]);
+    assert_eq!(first[0].ratio, 1.05, "what was measured stays");
+}

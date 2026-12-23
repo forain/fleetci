@@ -101,6 +101,16 @@ run one after the other. Work that waited while one ran goes in between, once;
 the merge queue goes first for up to 30 minutes; nothing else starts there while
 a speed test waits, and lane runs use another machine if one is free.
 
+When something is slower, the same test finds out whether the code is slower or
+only lies elsewhere: a change moves functions it did not touch, and that alone
+can cost some percent. The builder links the base's code at the addresses of the
+commit's kernel, and the commit is measured against that too. What is not slower
+then passes, and the report gives the reason. This needs `placement_script` in
+the `[runner]` table of the builders: a script in the repository, called with
+the architecture, the kernels of the base and of the commit, and a checkout of
+the base to change. Without it the first verdict stands and says so.
+`artifact_cache_gb` should then hold three image sets.
+
 Before a worker removes a task's work directory it sends the evidence of failed
 commands (serial log, state of the guest, output; no images) to the server.
 `[disk] evidence_gb` limits it, the oldest goes first. It can hold private data

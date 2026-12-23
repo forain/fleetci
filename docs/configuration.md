@@ -204,7 +204,8 @@ the built-in list.
 `limit` (0.02: may be 2 % slower), `max_s` (10800: a measurement ends after this), `drain_max_s`
 (2700: a machine that cannot be emptied in this time goes back to other work for half an hour),
 `drop_superseded` (`false`: whether a waiting speed test goes when its lane has moved on to a commit
-on top of it).
+on top of it), `placement_control` (`true`: when something is slower, find out whether its code only
+lies elsewhere; needs `placement_script` on the builders).
 
 ### `[main_tests]`
 
@@ -293,6 +294,8 @@ Builds:
 | `build_tree` | unset | one tree kept between builds, for slow machines |
 | `artifact_files` | LeandrOS' images | what an image set is; `{arch}` is replaced, `?` marks what may be absent |
 | `strict_files`, `strict_marker`, `kernel_file` | LeandrOS' | checks of a finished image |
+| `placement_script` | unset | a script in the repository that links the base's code at the addresses of another commit's kernel, for speed tests; needs `kernel_file` |
+| `placement_max_s` | 600 | how long that script may take |
 | `built_tree_files` | `[]` | other outputs that tests need |
 | `boards` | `{}` | `[runner.boards.<name>]`: board images; an empty table is enough for `rpi5` |
 | `checks` | `{}` | `[runner.checks.<name>]`: compile checks; `tree` is required |

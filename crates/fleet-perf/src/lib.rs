@@ -220,12 +220,46 @@ pub fn judge(boots: &[PerfBoot], limit: f64) -> Vec<PerfRow> {
             pairs: p.len() as u32,
             verdict,
             why,
+            placed: None,
         }
     };
     pairs_of(boots, PerfPhase::Compare)
         .into_iter()
         .map(row)
         .collect()
+}
+
+/// Puts what the placement control says into the rows of the first run. The
+/// control is the base's code at the commit's addresses, `rows` compares the
+/// commit with it. A metric that was slower and is not slower than the control
+/// only suffers from where its code lies: that is no fault of the commit.
+/// Without a clear answer it stays slower.
+pub fn with_placement(first: &mut [PerfRow], rows: &[PerfRow]) {
+    let pc = |r: f64| format!("{:+.1} %", (r - 1.0) * 100.0);
+    for r in first.iter_mut().filter(|r| r.verdict == PerfVerdict::Fail) {
+        let Some(c) = rows.iter().find(|c| c.metric == r.metric) else {
+            r.why = Some("the placement control did not measure it".into());
+            continue;
+        };
+        r.placed = Some(c.ratio);
+        r.why = Some(match c.verdict {
+            PerfVerdict::Pass => {
+                r.verdict = PerfVerdict::Pass;
+                format!(
+                    "its code only lies elsewhere: {} against the base at the same addresses",
+                    pc(c.ratio)
+                )
+            }
+            PerfVerdict::Fail => format!(
+                "the code is slower: {} against the base at the same addresses",
+                pc(c.ratio)
+            ),
+            PerfVerdict::Inconclusive => format!(
+                "the placement control gave no answer ({})",
+                c.why.as_deref().unwrap_or("unclear")
+            ),
+        });
+    }
 }
 
 /// One metric that is slower fails the test; one that could not be told

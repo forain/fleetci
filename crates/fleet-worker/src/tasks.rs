@@ -116,6 +116,9 @@ fn d_places() -> u32 {
 fn d_place_wait() -> u64 {
     240
 }
+fn d_placement_max() -> u64 {
+    600
+}
 fn d_true() -> bool {
     true
 }
@@ -290,6 +293,15 @@ pub struct RunnerConfig {
     /// end stands for anything.
     #[serde(default)]
     pub warm_check_ignore: Vec<String>,
+    /// A script in the repository that makes a placement control for a speed
+    /// test: `<harness_interpreter> <script> <arch> <kernel of the base>
+    /// <kernel of the commit> <checkout of the base>` changes the checkout so
+    /// that its build puts the base's code at the commit's addresses. Needs
+    /// `kernel_file`. Not set: speed tests have no such control.
+    pub placement_script: Option<String>,
+    /// How long it may take.
+    #[serde(default = "d_placement_max")]
+    pub placement_max_s: u64,
     /// Values inside files that differ between two builds of one commit,
     /// such as the time in a kernel's build tag: regular expressions over the
     /// file's bytes, whose one group is the value. The comparison leaves out
@@ -378,6 +390,8 @@ impl RunnerConfig {
             warm_places: d_places(),
             warm_wait_s: d_place_wait(),
             warm_check_ignore: Vec::new(),
+            placement_script: None,
+            placement_max_s: d_placement_max(),
             warm_check_mask: Vec::new(),
             perf: None,
             cargo_commands: Vec::new(),
@@ -634,7 +648,10 @@ impl TaskHooks for RunnerHooks {
         let warm = warm.then(|| fleet_proto::WARM_CAPABILITY.to_string());
         let perf = self.cfg.perf.is_some();
         let perf = perf.then(|| fleet_proto::PERF_CAPABILITY.to_string());
-        boards.chain(checks).chain(warm).chain(perf).collect()
+        let place = self.cfg.placement_script.is_some();
+        let place = place.then(|| fleet_proto::PLACE_CAPABILITY.to_string());
+        let all = boards.chain(checks).chain(warm).chain(perf);
+        all.chain(place).collect()
     }
 
     fn restore_host(&self) {
@@ -984,6 +1001,13 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 fn copy_file(from: &Path, to: &Path) -> std::io::Result<u64> {
     crate::sparse::copy(from, to)
+}
+
+/// Beside a build tree that was changed for a placement control.
+fn placed_marker(tree: &Path) -> PathBuf {
+    let mut name = tree.file_name().unwrap_or_default().to_os_string();
+    name.push(".placed");
+    tree.with_file_name(name)
 }
 
 /// The place of each time among all of them, the oldest first
@@ -1351,6 +1375,16 @@ impl Runner {
         git(Some(&tree), &co)?;
         if reuse {
             git(Some(&tree), &["clean".as_ref(), "-fdq".as_ref()])?;
+        }
+        let placed = placed_marker(&tree);
+        if kept.is_some() && placed.exists() {
+            // The outputs too are those of the changed sources, and the
+            // script may have left files that git ignores.
+            if reuse {
+                say("the kept build tree had a placement control: its outputs go");
+                git(Some(&tree), &["clean".as_ref(), "-ffdxq".as_ref()])?;
+            }
+            std::fs::remove_file(&placed).map_err(|e| io_fail("build tree", e))?;
         }
         // The build reads `../<name>`: link the sibling checkouts next to
         // the worktree. Links only; the checkouts themselves are not touched.
@@ -2126,7 +2160,9 @@ impl Runner {
         let first = self.build_once();
         let failed = !matches!(first, Ok(0));
         let no_space = matches!(first, Err((InfraCause::Enospc, _)));
-        if !(self.copied && failed && !no_space && self.place.is_some()) {
+        let hopeless = matches!(&first, Err((_, why))
+            if why.starts_with(fleet_proto::NO_CONTROL) || why.contains(fleet_proto::IMAGES_GONE));
+        if !(self.copied && failed && !no_space && !hopeless && self.place.is_some()) {
             return first;
         }
         let why = match first {
@@ -2309,6 +2345,86 @@ impl Runner {
         Ok(None)
     }
 
+    /// Changes the checkout of the base so that its build puts the code at the
+    /// addresses of another kernel (`placement_script`). It is a step of the
+    /// build and runs like one.
+    fn place_like(&self, tree: &Path, like: &str) -> Result<(), Fail> {
+        let no = |why: String| other(format!("{}: {why}", fleet_proto::NO_CONTROL));
+        let cfg = &self.tf.cfg;
+        let words: Vec<&str> = like.split_whitespace().collect();
+        let [sha, theirs, base] = words[..] else {
+            return Err(no(format!("odd request {like:?}")));
+        };
+        let script = cfg
+            .placement_script
+            .as_ref()
+            .ok_or_else(|| no("placement_script is not set in worker.toml".into()))?;
+        if cfg.kernel_file.is_empty() {
+            return Err(no("kernel_file is not set in worker.toml".into()));
+        }
+        let (rel, _) = subst(&cfg.kernel_file, self.arch());
+        let kernel = |key: &str| {
+            let id = self.artifact_id(&BuildKey::new(key))?;
+            let file = self.cache.files_dir(&id).join(&rel);
+            let there = self.cache.lookup(&id).is_some() && file.is_file();
+            // The server has them made again.
+            there.then_some(file).ok_or_else(|| {
+                (
+                    InfraCause::ImageMismatch,
+                    format!(
+                        "no artifact {id} on this host: {}",
+                        fleet_proto::IMAGES_GONE
+                    ),
+                )
+            })
+        };
+        let (base, theirs) = (kernel(base)?, kernel(theirs)?);
+        // The newer of the two commits is more likely to have it.
+        let git = |rev: &str| buildkey::git(tree, &["show", &format!("{rev}:{script}")]);
+        let text = git(sha)
+            .or_else(|_| git("HEAD"))
+            .map_err(|_| no(format!("neither commit has {script}")))?;
+        let file = self.tf.workspace.join("placement-script");
+        std::fs::write(&file, text).map_err(|e| io_fail("placement script", e))?;
+        if self.place.is_none() {
+            // Before anything is changed: see `checkout_into`.
+            std::fs::write(placed_marker(tree), "").map_err(|e| io_fail("build tree", e))?;
+        }
+        let mut cmd = self.wrapped("build", cfg.harness_interpreter.as_ref());
+        cmd.arg(&file)
+            .arg(self.arch())
+            .args([&base, &theirs])
+            .arg(tree)
+            .current_dir(tree);
+        self.child_env(&mut cmd, &self.run_id("-placement"));
+        say(format!("placement: {script}"));
+        let piped =
+            spawn_piped(cmd).map_err(|e| no(format!("cannot run {script}: {}", e.kind())))?;
+        let mut last = String::new();
+        let limit = Duration::from_secs(cfg.placement_max_s);
+        let t0 = Instant::now();
+        let (rc, stopped) = piped.run(
+            None,
+            |l| {
+                if !l.trim().is_empty() {
+                    last = l.chars().take(300).collect();
+                }
+            },
+            || (t0.elapsed() > limit).then(|| "too slow".to_string()),
+        );
+        if stopped.is_some() {
+            let max = cfg.placement_max_s;
+            return Err(no(format!("{script} ran for more than {max} s")));
+        }
+        if rc != 0 {
+            return Err(no(match last.is_empty() {
+                true => format!("{script} ended with {rc}"),
+                false => last,
+            }));
+        }
+        Ok(())
+    }
+
     fn build_once(&mut self) -> Result<i32, Fail> {
         let arch = self.arch();
         let bc = self.board_cfg()?;
@@ -2379,6 +2495,9 @@ impl Runner {
                 cfg.strict_marker
             ));
             return Ok(97);
+        }
+        if let Some(like) = self.tf.spec.env.get(fleet_proto::ENV_PLACE_LIKE).cloned() {
+            self.place_like(&tree, &like)?;
         }
         // Release only: the script has no other mode and gets no flag for one.
         let mut cmd = self.wrapped("build", tree.join(&cfg.build_script).as_os_str());
@@ -2558,6 +2677,10 @@ impl Runner {
             .commit(&self.guard, &id, &staged, &rec)
             .map_err(cache_fail)?;
         say(format!("build: stored {id} ({} files)", rec.files.len()));
+        if self.tf.spec.env.contains_key(fleet_proto::ENV_PLACE_LIKE) {
+            // Nobody's tree: no build may start from it.
+            self.place = None;
+        }
         if let Some(p) = self.place.take() {
             // Before the upload: the next build need not wait for that.
             let main = self.tf.spec.env.contains_key("FLEET_MAIN");
