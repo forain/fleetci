@@ -220,6 +220,40 @@ async fn a_failing_batch_is_bisected_and_the_culprit_gets_a_strike() {
         .any(|e| e.kind.contains("strike") || e.detail.to_string().contains("strike")));
 }
 
+/// The queue asks for the same stage and tip again after an infrastructure
+/// error, and must get a new job: it has had the old one's answer.
+#[tokio::test]
+async fn a_batch_is_tested_again_after_an_infrastructure_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Live).await;
+    let left = std::sync::atomic::AtomicU32::new(2);
+    r.f.set_hook(move |_, s, res| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let one_less = |n: u32| n.checked_sub(1);
+        let arch = s.requirements.arch;
+        if s.kind == TaskKind::Plan
+            && arch == Arch::X86_64
+            && left.fetch_update(SeqCst, SeqCst, one_less).is_ok()
+        {
+            res.rc = Some(3);
+        }
+        Do::Send
+    });
+    let x = r.lane("x", &[("x.txt", b"x\n")], "add x");
+    r.add("x", &x, "Merge lane x").await;
+    r.settle().await;
+    let e = r.entry("x").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Merged, 0));
+    let mut jobs: Vec<Job> = get(&r.f.core, "/api/v1/jobs?kind=queue-batch")
+        .await
+        .parse();
+    jobs.sort_by(|a, b| a.id.cmp(&b.id));
+    let verdicts: Vec<_> = jobs.iter().map(|j| j.verdict.unwrap()).collect();
+    use Verdict::*;
+    assert_eq!(verdicts, [InfraError, InfraError, Pass]);
+    assert!(jobs.iter().all(|j| j.spec.sha == r.main()));
+}
+
 #[tokio::test]
 async fn shadow_mode_records_the_verdict_and_moves_no_ref() {
     let tmp = tempfile::tempdir().unwrap();

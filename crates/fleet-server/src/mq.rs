@@ -553,7 +553,9 @@ impl Core {
                 arches,
                 extra_legs,
             } => {
-                // A restart can ask twice: one job per stage and tip.
+                // A restart can ask twice: one job per stage and tip. A job
+                // the queue has had its answer from is not it: after an
+                // infrastructure error the same stage asks for a new one.
                 let existing = self
                     .db
                     .list_jobs(&crate::engine::store::JobFilter {
@@ -564,7 +566,7 @@ impl Core {
                     })
                     .await?
                     .into_iter()
-                    .find(|(_, m)| m.stage == Some(stage.0))
+                    .find(|(_, m)| m.stage == Some(stage.0) && !m.queue_reported)
                     .map(|(j, _)| j.id);
                 let job = match existing {
                     Some(id) => id,
