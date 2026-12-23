@@ -1262,6 +1262,8 @@ async fn a_queue_that_stands_for_half_an_hour_alerts_once_and_the_flow_report_co
     assert_eq!(alerts().await, 0);
     let now = flow().await;
     assert_eq!((now.merges, now.stands), (1, None));
+    assert_eq!(now.commits, 1);
+    assert_eq!(now.per_day.iter().map(|d| d.commits).sum::<u32>(), 1);
     assert!(now.median_wait_s.unwrap() >= 35 * 60);
     assert_eq!(now.per_day.iter().map(|d| d.merges).sum::<u32>(), 1);
     assert_eq!(now.time[0].what, "queue: passed");

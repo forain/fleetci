@@ -117,6 +117,19 @@ impl Git {
         }
     }
 
+    /// Commits in `to` and not in `from`, without the merge commits.
+    pub fn count_commits(&self, from: &str, to: &str) -> Result<u32> {
+        let range = format!("{from}..{to}");
+        let n = self.run(&[
+            "rev-list",
+            "--count",
+            "--no-merges",
+            "--end-of-options",
+            &range,
+        ])?;
+        Ok(n.trim().parse()?)
+    }
+
     /// True when `a` is an ancestor of (or equal to) `b`.
     pub fn is_ancestor(&self, a: &Sha, b: &Sha) -> Result<bool> {
         let out = self.output(&["merge-base", "--is-ancestor", a.as_str(), b.as_str()])?;

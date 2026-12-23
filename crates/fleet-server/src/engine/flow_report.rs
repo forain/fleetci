@@ -2,6 +2,7 @@
 
 use super::base::class_of;
 use super::types::{wire_name, JobMeta};
+use crate::git::Git;
 use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{
@@ -9,7 +10,8 @@ use fleet_proto::{
     PriorityClass, TaskState, Ts, Verdict,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{LazyLock, Mutex};
 
 /// The queue stands when nothing below has happened for this long.
 pub const STANDS_S: i64 = 1800;
@@ -45,6 +47,41 @@ fn purpose(job: &Job, meta: &JobMeta) -> &'static str {
     }
 }
 
+/// Seconds the server's local time is ahead of UTC, now.
+fn local_offset() -> i64 {
+    let out = std::process::Command::new("date").arg("+%z").output();
+    out.ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|z| offset_of(z.trim()))
+        .unwrap_or(0)
+}
+
+/// Seconds of an offset as `date +%z` writes it: `-0300`.
+fn offset_of(z: &str) -> Option<i64> {
+    let (sign, digits) = match z.split_at_checked(1)? {
+        ("+", d) => (1, d),
+        ("-", d) => (-1, d),
+        _ => return None,
+    };
+    let (h, m) = digits.split_at_checked(2)?;
+    Some(sign * (h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60))
+}
+
+/// Commits each merge brought to main. A merge does not change, so git is asked once.
+fn commits_of(git: &Git, merges: &[(String, String)]) -> Vec<u32> {
+    static KNOWN: LazyLock<Mutex<HashMap<(String, String), u32>>> = LazyLock::new(Default::default);
+    let mut known = KNOWN.lock().expect("not poisoned");
+    let count = |m: &(String, String)| match known.get(m) {
+        Some(n) => *n,
+        // Unknown to git (say, another repository now): not kept, shown as none.
+        None => git.count_commits(&m.0, &m.1).map_or(0, |n| {
+            known.insert(m.clone(), n);
+            n
+        }),
+    };
+    merges.iter().map(count).collect()
+}
+
 fn median(mut v: Vec<i64>) -> Option<i64> {
     v.sort_unstable();
     v.get(v.len() / 2).copied()
@@ -59,8 +96,11 @@ impl Core {
 
         // Merges with the time since the lane was queued.
         let (mut added, mut waits) = (BTreeMap::<String, Ts>::new(), Vec::new());
-        let mut days: BTreeMap<i64, u32> = BTreeMap::new();
-        let mut merges = 0;
+        let mut days: BTreeMap<i64, (u32, u32)> = BTreeMap::new();
+        let (mut merges, mut commits) = (0, 0);
+        let (mut when, mut ranges) = (Vec::new(), Vec::new());
+        let offset = tokio::task::spawn_blocking(local_offset).await?;
+        let date = |ts: Ts| (ts + offset).div_euclid(86_400);
         let week = now - 7 * 86_400;
         for (ts, kind, detail) in self.db.queue_events(week.min(from)).await? {
             let v: serde_json::Value = serde_json::from_str(&detail).unwrap_or_default();
@@ -70,20 +110,38 @@ impl Core {
                 }
                 continue;
             }
+            if let (Some(base), Some(main)) = (v["base"].as_str(), v["main"].as_str()) {
+                when.push(ts);
+                ranges.push((base.to_string(), main.to_string()));
+            }
             for l in v["lanes"].as_array().into_iter().flatten() {
                 let queued = l["lane"].as_str().and_then(|l| added.remove(l));
-                *days.entry(ts.div_euclid(86_400)).or_default() += 1;
+                days.entry(date(ts)).or_default().0 += 1;
                 if ts >= from {
                     merges += 1;
                     waits.extend(queued.map(|q| ts - q));
                 }
             }
         }
-        let today = now.div_euclid(86_400);
+        if let (false, Some(dir)) = (ranges.is_empty(), self.cfg.queue.git_dir.clone()) {
+            let ask = move || commits_of(&Git::new(dir), &ranges);
+            let counts = tokio::task::spawn_blocking(ask).await?;
+            for (ts, n) in when.into_iter().zip(counts) {
+                days.entry(date(ts)).or_default().1 += n;
+                if ts >= from {
+                    commits += n;
+                }
+            }
+        }
+        let today = date(now);
         let per_day = (today - 6..=today)
-            .map(|d| FlowDay {
-                day: d * 86_400,
-                merges: days.get(&d).copied().unwrap_or(0),
+            .map(|d| {
+                let (merges, commits) = days.get(&d).copied().unwrap_or_default();
+                FlowDay {
+                    day: d * 86_400,
+                    merges,
+                    commits,
+                }
             })
             .collect();
 
@@ -154,6 +212,7 @@ impl Core {
         Ok(FlowReport {
             hours,
             merges,
+            commits,
             per_day,
             median_wait_s: median(waits),
             time,
@@ -222,5 +281,18 @@ impl Core {
         self.emit("alert.queue-stands", None, "queue", detail)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offset_of;
+
+    #[test]
+    fn the_offset_of_the_time_zone() {
+        assert_eq!(offset_of("-0300"), Some(-10_800));
+        assert_eq!(offset_of("+0545"), Some(20_700));
+        assert_eq!(offset_of("+0000"), Some(0));
+        assert_eq!((offset_of(""), offset_of("UTC")), (None, None));
     }
 }

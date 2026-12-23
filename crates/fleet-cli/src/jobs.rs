@@ -845,17 +845,17 @@ pub fn flow_text(r: &FlowReport) -> String {
     }
     let wait = r.median_wait_s.map_or("-".to_string(), age);
     s += &format!(
-        "{} lanes merged in {} h, median time from queueing to merge {wait}\n",
-        r.merges, r.hours
+        "{} commits in {} lanes merged in {} h, median time from queueing to merge {wait}\n",
+        r.commits, r.merges, r.hours
     );
     let day = |ts| utc(ts).split(' ').next().unwrap_or_default().to_string();
     let days: Vec<String> = r
         .per_day
         .iter()
-        .map(|d| format!("{} {}", day(d.day), d.merges))
+        .map(|d| format!("{} {} in {}", day(d.day), d.commits, d.merges))
         .collect();
     s += &format!(
-        "per day (UTC): {}\n\nmachine time (hours of tasks, side by side ones add up):\n",
+        "per day (commits in lanes): {}\n\nmachine time (hours of tasks, side by side ones add up):\n",
         days.join(", ")
     );
     for t in &r.time {

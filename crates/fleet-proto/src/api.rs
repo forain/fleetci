@@ -121,9 +121,12 @@ impl BaseFinding {
 pub struct FlowReport {
     /// The stretch `merges`, the wait and the machine time are for.
     pub hours: u32,
-    /// Lanes merged.
+    /// Lanes merged. A lane that joins many others counts once.
     pub merges: u32,
-    /// The last seven days (UTC).
+    /// Commits that came to main with them, without the merge commits.
+    #[serde(default)]
+    pub commits: u32,
+    /// The last seven days, in the server's time zone.
     pub per_day: Vec<FlowDay>,
     /// From queueing to the merge.
     pub median_wait_s: Option<i64>,
@@ -137,8 +140,11 @@ pub struct FlowReport {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlowDay {
+    /// Midnight of the day's date in UTC, whatever the time zone: it names the date.
     pub day: Ts,
     pub merges: u32,
+    #[serde(default)]
+    pub commits: u32,
 }
 
 /// Machine time for one purpose.

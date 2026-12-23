@@ -7,4 +7,4 @@
 {% for r in rows %}<tr{% if !r.t.applies %} class="dim"{% endif %}><td class="cmd mono">{{ r.t.command }}</td><td>{{ r.t.suite }}</td><td>{{ r.t.arch.as_str() }}</td><td class="num">{{ r.passed }}</td><td class="num">{{ r.ran }}</td><td>{% if r.t.result != "" %}<span class="pill {{ r.class }}">{{ r.t.result }}</span>{% endif %}{% if let Some(j) = r.t.job %} <a href="/jobs/{{ j }}">{{ j }}</a>{% endif %}</td><td>{% if r.t.in_queue %}queue{% else %}schedule{% endif %}{% if let Some(j) = r.t.running %}, <a href="/jobs/{{ j }}">now</a>{% endif %}</td><td class="detail">{% if let Some(n) = r.t.note %}{{ n }}{% endif %}</td></tr>
 {% endfor %}</tbody></table></div>{% endif %}
 {% endblock %}
-{% block script %}<script>document.getElementById("conn").textContent = "as of loading";</script>{% endblock %}
+{% block script %}{% include "refresh_script.html" %}{% endblock %}

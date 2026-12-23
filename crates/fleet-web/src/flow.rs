@@ -10,15 +10,21 @@ struct FlowPage<'a> {
     page: &'static str,
     r: &'a FlowReport,
     wait: String,
-    /// Day, merges, and the width of its bar.
-    days: Vec<(String, u32, u32)>,
+    /// Day, commits, lanes, and the width of its bar.
+    days: Vec<(String, u32, u32, u32)>,
     /// Purpose, hours, percent.
     time: Vec<(&'a str, String, u32)>,
     oldest: Option<String>,
 }
 
 pub fn flow_page(r: &FlowReport) -> Result<String, Error> {
-    let most = r.per_day.iter().map(|d| d.merges).max().unwrap_or(0).max(1);
+    let most = r
+        .per_day
+        .iter()
+        .map(|d| d.commits)
+        .max()
+        .unwrap_or(0)
+        .max(1);
     let day = |ts| fmt_ts(ts).split(' ').next().unwrap_or_default().to_string();
     FlowPage {
         page: "flow",
@@ -26,7 +32,7 @@ pub fn flow_page(r: &FlowReport) -> Result<String, Error> {
         days: r
             .per_day
             .iter()
-            .map(|d| (day(d.day), d.merges, d.merges * 100 / most))
+            .map(|d| (day(d.day), d.commits, d.merges, d.commits * 100 / most))
             .collect(),
         time: r
             .time
@@ -63,9 +69,11 @@ mod tests {
         let html = flow_page(&FlowReport {
             hours: 24,
             merges: 3,
+            commits: 41,
             per_day: vec![FlowDay {
                 day: 86_400,
                 merges: 3,
+                commits: 41,
             }],
             median_wait_s: Some(3_600),
             time: vec![FlowShare {
@@ -84,6 +92,8 @@ mod tests {
         .unwrap();
         for s in [
             "not moved for 31",
+            "41 commits in 3 lanes",
+            "data-refresh",
             "queue: passed",
             "width:80%",
             "1970-01-02",

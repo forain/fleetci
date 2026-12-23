@@ -2,9 +2,9 @@
 {% block title %}Flow · FleetCI{% endblock %}
 {% block main %}
 {% if let Some(s) = r.stands %}<ul class="banner"><li class="bad">{{ s }}</li></ul>{% endif %}
-<p class="summary">{{ r.merges }} lanes merged in the last {{ r.hours }} h · median time from queueing to merge {{ wait }}</p>
+<p class="summary">{{ r.commits }} commits in {{ r.merges }} lanes merged in the last {{ r.hours }} h · median time from queueing to merge {{ wait }}</p>
 <h3>Merges per day</h3>
-<table class="events"><tbody>{% for d in days %}<tr><td class="mono">{{ d.0 }}</td><td class="num">{{ d.1 }}</td><td style="width:60%"><div class="bar"><i style="width:{{ d.2 }}%"></i></div></td></tr>{% endfor %}</tbody></table>
+<table class="events"><thead><tr><th>Day</th><th>Commits</th><th>Lanes</th><th></th></tr></thead><tbody>{% for d in days %}<tr><td class="mono">{{ d.0 }}</td><td class="num">{{ d.1 }}</td><td class="num">{{ d.2 }}</td><td style="width:60%"><div class="bar"><i style="width:{{ d.3 }}%"></i></div></td></tr>{% endfor %}</tbody></table>
 <h3>Machine time, last {{ r.hours }} h</h3>
 <table class="events"><tbody>{% for t in time %}<tr><td>{{ t.0 }}</td><td class="num">{{ t.1 }}</td><td class="num">{{ t.2 }} %</td><td style="width:50%"><div class="bar"><i style="width:{{ t.2 }}%"></i></div></td></tr>{% endfor %}</tbody></table>
 <h3>Waiting longest</h3>
@@ -12,4 +12,4 @@
 <h3>Open jobs per lane</h3>
 <table class="events"><thead><tr><th>Lane</th><th>Running</th><th>Queued</th></tr></thead><tbody>{% for l in r.lanes %}<tr><td>{{ l.lane }}</td><td class="num">{{ l.running }}</td><td class="num">{{ l.queued }}</td></tr>{% endfor %}</tbody></table>
 {% endblock %}
-{% block script %}<script>document.getElementById("conn").textContent = "as of loading";</script>{% endblock %}
+{% block script %}{% include "refresh_script.html" %}{% endblock %}

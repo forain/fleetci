@@ -1,0 +1,22 @@
+<script data-refresh>
+// Loads the page again every 30 seconds while it can be seen, and at once when it comes back to the front.
+(function () {
+  var main = document.querySelector("main"), conn = document.getElementById("conn"), busy = false, at = Date.now();
+  function show(ok) { conn.textContent = ok ? "live" : "not reachable"; conn.className = "pill " + (ok ? "ok" : "warn"); }
+  function load() {
+    if (busy || document.hidden) return;
+    busy = true;
+    fetch(location.href, { cache: "no-store", redirect: "error" }).then(function (r) {
+      if (!r.ok) throw r.status;
+      return r.text();
+    }).then(function (t) {
+      var fresh = new DOMParser().parseFromString(t, "text/html").querySelector("main");
+      if (!fresh) throw "no page";
+      main.innerHTML = fresh.innerHTML; at = Date.now(); show(true);
+    }).catch(function () { show(false); }).then(function () { busy = false; });
+  }
+  show(true);
+  setInterval(load, 30000);
+  document.addEventListener("visibilitychange", function () { if (Date.now() - at > 5000) load(); });
+})();
+</script>
