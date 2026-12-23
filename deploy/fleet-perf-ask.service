@@ -1,0 +1,9 @@
+# Started by fleet-perf-ask.path; see there.
+
+[Unit]
+Description=Settings of a FleetCI speed test
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fleet-perf-ask FLEET/state/perf-request answer
+TimeoutStartSec=30

@@ -11,6 +11,8 @@
 #   start = ["sudo", "-n", "/usr/local/sbin/fleet-perf-host", "start", "{limit}"]
 #   stop  = ["sudo", "-n", "/usr/local/sbin/fleet-perf-host", "stop"]
 # The machine also needs the role perf-host in the server's config.
+# Under a unit with NoNewPrivileges=yes sudo cannot work: use
+# fleet-perf-ask.example.sh and its two units instead of the sudoers file.
 #
 # `start <seconds>` saves what it changes, and a timer undoes it after that
 # time even if nobody asks. `stop` undoes it; doing that twice does no harm.

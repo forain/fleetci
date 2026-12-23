@@ -1,0 +1,10 @@
+# See fleet-perf-ask.example.sh. Replace FLEET.
+
+[Unit]
+Description=FleetCI worker asks for the settings of a speed test
+
+[Path]
+PathChanged=FLEET/state/perf-request
+
+[Install]
+WantedBy=multi-user.target
