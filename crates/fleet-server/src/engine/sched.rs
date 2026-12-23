@@ -20,7 +20,7 @@ use fleet_proto::{
 };
 use fleet_sched::{
     command_timeout_s, ActiveTask, Decision, Estimator, HeldLease, HostState, ImageSource,
-    LocalArtifact, QueuedTask, SchedState, SpeedClass,
+    LocalArtifact, QueuedTask, SchedState, SpeedClass, WaitingBuild,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -546,6 +546,24 @@ impl Core {
     ) -> Result<SchedState> {
         let leases = self.db.leases().await?;
         let extra = self.extra_shards(eng);
+        // By the machine they wait for.
+        let mut waiting_builds: BTreeMap<MachineId, Vec<WaitingBuild>> = BTreeMap::new();
+        for j in eng.jobs.values() {
+            let waits =
+                |t: &&TaskRow| t.spec.kind == TaskKind::Build && t.state == TaskState::Queued;
+            for t in j.tasks.values().filter(waits) {
+                let Some(on) = &t.spec.requirements.pin else {
+                    continue;
+                };
+                let b = WaitingBuild {
+                    spec: t.spec.clone(),
+                    class: needed_by(eng, j, t),
+                    priority: j.job.spec.priority,
+                    created: j.job.created,
+                };
+                waiting_builds.entry(on.clone()).or_default().push(b);
+            }
+        }
         let mut hosts = Vec::new();
         for (mut view, connected) in self.machine_states().await {
             let Some(mc) = self.cfg.machine(&view.id) else {
@@ -615,6 +633,7 @@ impl Core {
                 last_measured: eng.last_measured.get(&view.id).copied(),
                 measures_planned: eng.measure_planned(&view.id),
                 measure_waits: eng.measure_waits(&view.id, now),
+                waiting_builds: waiting_builds.remove(&view.id).unwrap_or_default(),
                 view,
             });
         }

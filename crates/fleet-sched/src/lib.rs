@@ -52,7 +52,9 @@ pub use shard::{
     plan_shards, plan_shards_for_classes, ClassShards, Shard, ShardClass, ShardError, ShardPlan,
 };
 pub use skip::{HostClass, SkipLists, SkipRule, SkipScope};
-pub use state::{ActiveTask, HeldLease, HostState, LocalArtifact, QueuedTask, SchedState};
+pub use state::{
+    ActiveTask, HeldLease, HostState, LocalArtifact, QueuedTask, SchedState, WaitingBuild,
+};
 
 /// A scheduler error: a request that must be refused, never worked around.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]

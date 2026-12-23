@@ -879,6 +879,23 @@ impl Sim {
                 lease_expires: Some(lease),
             });
         }
+        let waiting_builds = self
+            .queued
+            .iter()
+            .filter(|&&i| {
+                let t = &self.tasks[i];
+                t.purpose == Purpose::Build && t.spec.requirements.pin.as_ref() == Some(&id)
+            })
+            .map(|&i| {
+                let q = self.queued_task(i);
+                fleet_sched::state::WaitingBuild {
+                    spec: q.spec,
+                    class: q.class,
+                    priority: q.priority,
+                    created: q.created,
+                }
+            })
+            .collect();
         let flags = if h.stall > 0 {
             vec![HealthFlag::Unhealthy]
         } else {
@@ -952,6 +969,7 @@ impl Sim {
             last_measured: None,
             measures_planned: false,
             measure_waits: None,
+            waiting_builds,
         }
     }
 

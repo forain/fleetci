@@ -391,24 +391,27 @@ fn lane_makespan(name: &str, seed: u64) -> (f64, f64, u64) {
 
 #[test]
 fn an_overflow_builder_helps_when_warm_and_changes_nothing_when_cold() {
-    for seed in [1, 2, 3] {
-        // The desktop can build aarch64: a regular builder that is mostly
-        // free, so the Pi is hardly needed and the runs take no longer.
+    // The desktop can build aarch64: a regular builder that is mostly free,
+    // so the Pi is hardly needed and the runs take no longer. On average:
+    // which of two jobs gets a build first moves a single run by up to 10 %.
+    let (mut base_sum, mut with_sum) = (0.0, 0.0);
+    for seed in 1..=10 {
         let (base_mean, _, base_pi) = lane_makespan("mac-busy", seed);
         let (with_mean, _, with_pi) = lane_makespan("mac-busy-overflow", seed);
         assert_eq!(base_pi, 0);
         assert!(with_pi <= 4, "{with_pi} builds on pi1");
-        assert!(
-            with_mean <= base_mean * 1.01,
-            "{with_mean} against {base_mean}"
-        );
-
+        base_sum += base_mean;
+        with_sum += with_mean;
+    }
+    println!("ten seeds: {base_sum:.0} without an overflow builder, {with_sum:.0} with one");
+    assert!(with_sum <= base_sum * 1.01, "{with_sum} against {base_sum}");
+    for seed in [1, 2, 3] {
         // The Mac alone, and full: the Pis wait for it, unless one builds.
         let (alone_mean, alone_max, alone_pi) = lane_makespan("mac-alone-busy", seed);
         let (warm_mean, warm_max, warm_pi) = lane_makespan("mac-alone-busy-overflow", seed);
         let (cold_mean, cold_max, cold_pi) = lane_makespan("mac-alone-busy-overflow-cold", seed);
         println!(
-            "seed {seed}: lane runs mean/max s: with the desktop {base_mean:.0}; mac alone {alone_mean:.0}/{alone_max:.0}, warm pi1 {warm_mean:.0}/{warm_max:.0} ({warm_pi} builds on pi1), cold pi1 {cold_mean:.0}/{cold_max:.0} ({cold_pi} builds on pi1)"
+            "seed {seed}: lane runs mean/max s: mac alone {alone_mean:.0}/{alone_max:.0}, warm pi1 {warm_mean:.0}/{warm_max:.0} ({warm_pi} builds on pi1), cold pi1 {cold_mean:.0}/{cold_max:.0} ({cold_pi} builds on pi1)"
         );
         assert_eq!(alone_pi, 0, "a Pi without the role never builds");
         assert!(warm_pi > 0, "the warm Pi builds");

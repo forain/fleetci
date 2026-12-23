@@ -13,13 +13,14 @@ use crate::eligibility::{
 };
 use crate::state::{
     is_measurement, is_quiet_shard, ActiveTask, HostState, LaneRoom, QueuedTask, SchedState,
+    WaitingBuild,
 };
 use crate::SchedError;
 use fleet_proto::{
     Accel, Exclusive, MachineId, MachineState, PriorityClass, TaskId, TaskKind, TaskSpec, TaskState,
 };
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a task was placed where it was.
@@ -384,13 +385,15 @@ fn build_run_s(state: &SchedState, host: &HostState, spec: &TaskSpec) -> Option<
     }
 }
 
-/// Seconds until `host` holds the image set of `spec` by building it
+/// Seconds until `host` holds the image set of `task` by building it
 /// itself (7.5: one build per host and key):
 /// - the remaining time of that build if it is already leased or running
 ///   on the host;
-/// - otherwise the build estimate for the host, after the wait for a build
-///   slot when all `max_parallel_builds` of them are taken.
-fn own_build_s(state: &SchedState, host: &HostState, spec: &TaskSpec) -> f64 {
+/// - otherwise the build estimate for the host, after the wait for one of its
+///   `max_parallel_builds` slots: behind the builds that run there and those
+///   that wait for the host and go first.
+fn own_build_s(state: &SchedState, host: &HostState, task: &QueuedTask) -> f64 {
+    let spec = &task.spec;
     let builds = || {
         host.active
             .iter()
@@ -405,11 +408,33 @@ fn own_build_s(state: &SchedState, host: &HostState, spec: &TaskSpec) -> f64 {
         return running;
     }
     let slots = host.view.policy.max_parallel_builds.max(1) as usize;
-    let slot_wait_s = if builds().count() >= slots {
-        builds().map(left).min_by(f64::total_cmp).unwrap_or(0.0)
-    } else {
-        0.0
+    // When each slot is free. If more builds run than there are slots, the
+    // first ones to end make no room for another.
+    let mut free: Vec<f64> = builds().map(left).collect();
+    free.sort_by(|a, b| b.total_cmp(a));
+    free.truncate(slots);
+    free.resize(slots, 0.0);
+    let mut queue = |s: f64| {
+        if let Some(first) = free.iter_mut().min_by(|a, b| a.total_cmp(b)) {
+            *first += s;
+        }
     };
+    let takes_s =
+        |b: &TaskSpec| build_run_s(state, host, b).unwrap_or(state.config.default_build_s);
+    // The build may wait already, for a more important job even.
+    let rank = |b: &WaitingBuild| (b.class, b.priority, Reverse(b.created));
+    let mine = host
+        .waiting_builds
+        .iter()
+        .filter(|b| same_artifact(&b.spec, spec))
+        .map(rank)
+        .max();
+    let me = mine.max(Some((task.class, task.priority, Reverse(task.created))));
+    host.waiting_builds
+        .iter()
+        .filter(|b| !same_artifact(&b.spec, spec) && Some(rank(b)) >= me)
+        .for_each(|b| queue(takes_s(&b.spec)));
+    let slot_wait_s = free.into_iter().fold(f64::INFINITY, f64::min);
     slot_wait_s + build_run_s(state, host, spec).unwrap_or(f64::INFINITY)
 }
 
@@ -424,15 +449,16 @@ fn own_build_s(state: &SchedState, host: &HostState, spec: &TaskSpec) -> f64 {
 ///
 /// All of it is read from the snapshot: `local_artifacts` and the active
 /// build tasks of every host.
-fn artifact_ready_s(state: &SchedState, spec: &TaskSpec) -> f64 {
-    artifact_ready(state, spec).0
+fn artifact_ready_s(state: &SchedState, task: &QueuedTask) -> f64 {
+    artifact_ready(state, task).0
 }
 
 /// [`artifact_ready_s`] with the machine that has or makes the image set
 /// soonest. An overflow builder counts only when it is the soonest of all
 /// and no regular builder is free of builds (the rule of its placement,
 /// read from the snapshot); it may build for itself and for the receivers.
-fn artifact_ready<'a>(state: &'a SchedState, spec: &TaskSpec) -> (f64, Option<&'a MachineId>) {
+fn artifact_ready<'a>(state: &'a SchedState, task: &QueuedTask) -> (f64, Option<&'a MachineId>) {
+    let spec = &task.spec;
     let Some(key) = &spec.key else {
         return (0.0, None);
     };
@@ -464,7 +490,7 @@ fn artifact_ready<'a>(state: &'a SchedState, spec: &TaskSpec) -> (f64, Option<&'
             } else {
                 measure_left_s(state, h)
             };
-            (wait_s + own_build_s(state, h, spec), h)
+            (wait_s + own_build_s(state, h, task), h)
         })
         .min_by(|a, b| a.0.total_cmp(&b.0));
     let regular_idle = state.hosts.iter().any(|h| {
@@ -482,7 +508,7 @@ fn artifact_ready<'a>(state: &'a SchedState, spec: &TaskSpec) -> (f64, Option<&'
                         && h.has_tag(fleet_proto::MachineTag::OverflowBuilderA64)
                         && h.live_leases(state.now).next().is_none()
                 })
-                .map(|h| (own_build_s(state, h, spec), h))
+                .map(|h| (own_build_s(state, h, task), h))
                 .filter(|(s, _)| s.is_finite())
                 .min_by(|a, b| a.0.total_cmp(&b.0))
         })
@@ -505,14 +531,14 @@ fn artifact_ready<'a>(state: &'a SchedState, spec: &TaskSpec) -> (f64, Option<&'
 fn prepare_s(state: &SchedState, task: &QueuedTask, host: &HostState, image: ImageSource) -> f64 {
     match image {
         ImageSource::None | ImageSource::Local => 0.0,
-        ImageSource::BuildHere => own_build_s(state, host, &task.spec),
+        ImageSource::BuildHere => own_build_s(state, host, task),
         ImageSource::Transfer if task.spec.kind == TaskKind::FetchArtifact => {
-            artifact_ready_s(state, &task.spec)
+            artifact_ready_s(state, task)
         }
         ImageSource::Transfer => {
             // What the host builds itself needs no transfer; what another
             // receiver builds is uploaded and then fetched.
-            let (ready_s, from) = artifact_ready(state, &task.spec);
+            let (ready_s, from) = artifact_ready(state, task);
             let transfer_s = host.transfer_s.unwrap_or(state.config.default_transfer_s);
             match from.and_then(|m| state.host(m)) {
                 Some(src) if src.id() == host.id() => ready_s,
@@ -2144,6 +2170,84 @@ mod tests {
         fill(&mut m, 100);
         let p = plan(&state(vec![desktop(), m, pi1(), pi2()], shards));
         assert_eq!(places(&p), [("s0", "pi1"), ("s1", "pi2")]);
+    }
+
+    /// `b` waits for `h` and may go to no other machine.
+    fn waits_for(h: &mut HostState, b: &QueuedTask) {
+        h.waiting_builds.push(WaitingBuild {
+            spec: b.spec.clone(),
+            class: b.class,
+            priority: b.priority,
+            created: b.created,
+        });
+    }
+
+    #[test]
+    fn builds_that_wait_for_a_machine_go_before_a_new_one() {
+        // A build takes 450 s on the desktop, which makes one at a time.
+        let t = task("t", Arch::X86_64, 1);
+        let other = |id: &str, key: &str| build_task(id, &t, key);
+        let own = |h: HostState, t: &QueuedTask| {
+            let s = state(vec![h], vec![]);
+            own_build_s(&s, &s.hosts[0], t)
+        };
+        let host = |waiting: &[&QueuedTask], slots: u32| {
+            let mut h = desktop();
+            h.view.policy.max_parallel_builds = slots;
+            waiting.iter().for_each(|b| waits_for(&mut h, b));
+            h
+        };
+        let (a, b, c) = (other("a", "ka"), other("b", "kb"), other("c", "kc"));
+        assert_eq!(own(host(&[], 1), &t), 450.0);
+        assert_eq!(own(host(&[&a], 1), &t), 2.0 * 450.0);
+        assert_eq!(own(host(&[&a, &b], 1), &t), 3.0 * 450.0);
+        // Two at a time: the third waits for the first two, the fourth too.
+        assert_eq!(own(host(&[&a], 2), &t), 450.0);
+        assert_eq!(own(host(&[&a, &b], 2), &t), 2.0 * 450.0);
+        assert_eq!(own(host(&[&a, &b, &c], 2), &t), 2.0 * 450.0);
+        // Behind what runs there as well.
+        let mut h = host(&[&a], 1);
+        run_on(&mut h, &b, 300);
+        assert_eq!(own(h, &t), 150.0 + 2.0 * 450.0);
+        // What is less important or came later waits behind this one.
+        let mut later = a.clone();
+        later.created = t.created + 1;
+        assert_eq!(own(host(&[&later], 1), &t), 450.0);
+        let mut queue = t.clone();
+        queue.class = PriorityClass::Queue;
+        assert_eq!(own(host(&[&a, &b], 1), &queue), 450.0);
+        // Its own build keeps its place when a batch waits for it too, and
+        // is not counted twice.
+        let mut mine = other("mine", "k1");
+        assert_eq!(own(host(&[&mine], 1), &t), 450.0);
+        mine.class = PriorityClass::Queue;
+        assert_eq!(own(host(&[&a, &mine], 1), &t), 450.0);
+    }
+
+    #[test]
+    fn a_shard_waits_for_the_machine_with_its_images_not_behind_other_builds() {
+        // The mac has the images, but its only place is taken for 1800 s. The
+        // desktop is free and would have to build them (450 s) and run the
+        // shard without acceleration, which is sooner still.
+        let mut t = task("t", Arch::Aarch64, 1);
+        t.created = NOW - 10;
+        let mut m = mac();
+        m.view.policy.max_guests = 1;
+        have_key(&mut m, &t);
+        run_on(&mut m, &hw("long", Arch::Aarch64, 30), 0);
+        let p = plan(&state(vec![desktop(), m.clone()], vec![t.clone()]));
+        assert_eq!(places(&p), [("t", "desktop")]);
+        // Not when four more builds wait there already.
+        let mut busy = desktop();
+        for i in 0..4 {
+            waits_for(
+                &mut busy,
+                &build_task(&format!("b{i}"), &t, &format!("k-b{i}")),
+            );
+        }
+        let p = plan(&state(vec![busy, m], vec![t]));
+        assert!(places(&p).is_empty(), "{:?}", p.decisions);
+        assert_eq!(p.waiting_for("t").unwrap().intended, Some("mac".into()));
     }
 
     #[test]

@@ -94,6 +94,7 @@ fn host(
         last_measured: None,
         measures_planned: false,
         measure_waits: None,
+        waiting_builds: vec![],
     }
 }
 

@@ -105,6 +105,20 @@ pub struct HostState {
     /// or since the last one ended there, if that was later.
     #[serde(default)]
     pub measure_waits: Option<Ts>,
+    /// Builds that wait for this machine and may go to no other.
+    #[serde(default)]
+    pub waiting_builds: Vec<WaitingBuild>,
+}
+
+/// See [`HostState::waiting_builds`]. The order is that of
+/// [`queue_order`](crate::placement::queue_order).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaitingBuild {
+    pub spec: TaskSpec,
+    pub class: PriorityClass,
+    pub priority: i32,
+    /// When its job was created.
+    pub created: Ts,
 }
 
 impl HostState {
