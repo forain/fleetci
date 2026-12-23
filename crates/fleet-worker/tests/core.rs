@@ -1346,27 +1346,43 @@ fn how_an_orphaned_qemu_ended_is_reported() {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
-    // The names are noted once a second: enough time for several rounds.
-    let daemon = r#"p=$( ( "$Q" 9 >/dev/null 2>&1 & echo $! ) ); sleep 3.5;"#;
-    let (rc, out) = run(&format!(
-        "{daemon} kill -SEGV $p; sleep 0.3; echo end; exit 3"
-    ));
+    // No step waits for a time, only for what it needs: a busy machine makes
+    // the test slower and nothing else. `up`: the program has its name.
+    // `gone`: it was collected, which comes after the report.
+    let start = |s: &str| {
+        format!(
+            r#"p=$( ( "$Q" {s} >/dev/null 2>&1 & echo $! ) );
+            gone() {{ while kill -0 "$p" 2>/dev/null; do sleep 0.05; done; }}"#
+        )
+    };
+    let up = r#"until grep -q ^qemu-system "/proc/$p/comm"; do sleep 0.05; done;"#;
+    let daemon = format!("{}\n{up}", start("30"));
+    let died = "[fleet-runner] QEMU died under its test: qemu-system-x86 (pid ";
+
+    let (rc, out) = run(&format!("{daemon} kill -SEGV $p; gone; echo end; exit 3"));
     assert_eq!(rc, Some(3), "{out}");
-    let died = out.find("[fleet-runner] QEMU died under its test: qemu-system-x86 (pid ");
-    assert!(died.is_some() && out.contains("SIGSEGV"), "{out}");
-    assert!(died < out.find("end"), "told when it happens: {out}");
-    // It ended by itself, or because the harness stops it.
-    let (_, out) = run(&format!(
-        "{daemon} sh -c 'sleep 0.6; :' driver.py stop & sleep 1.8; {daemon} echo"
-    ));
-    assert!(!out.contains("QEMU"), "{out}");
-    let stop = "sh -c 'kill -SEGV $1; sleep 0.5' driver.py $p stop";
-    let (rc, out) = run(&format!("{daemon} {stop}"));
+    let at = out.find(died);
+    assert!(at.is_some() && out.contains("SIGSEGV"), "{out}");
+    assert!(at < out.find("end"), "told when it happens: {out}");
+    // It ended by itself.
+    let (rc, out) = run(&format!("{}\ngone; echo end", start("0.1")));
+    assert_eq!((rc, out.as_str()), (Some(0), "end\n"));
+    // The harness was stopping it.
+    let stop = "sh -c 'kill -SEGV $1; while kill -0 $1 2>/dev/null; do sleep 0.05; done' \
+                driver.py $p stop";
+    let (rc, out) = run(&format!("{daemon} {stop}; exit 0"));
     assert_eq!(rc, Some(0));
     assert!(
         out.contains("QEMU crashed in its cleanup") && !out.contains("died under"),
         "{out}"
     );
+    // It dies together with the harness, while the watcher looks away.
+    let both = "kill -STOP $PPID; kill -SEGV $p;
+        until grep -q ') Z' /proc/$p/stat; do sleep 0.05; done;
+        (sleep 0.3; kill -CONT $PPID) >/dev/null 2>&1 & exit 4";
+    let (rc, out) = run(&format!("{daemon} {both}"));
+    assert_eq!(rc, Some(4), "{out}");
+    assert!(out.contains(died), "{out}");
 }
 
 /// Writes down when the cache was to be cut down.

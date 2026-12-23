@@ -35,7 +35,8 @@ mod imp {
     use super::DIED;
     use crate::procs;
     use nix::sys::signal::{SigHandler, Signal};
-    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+    use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
+    use nix::unistd::Pid;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{Duration, Instant};
@@ -61,6 +62,26 @@ mod imp {
             let kv = String::from_utf8_lossy(kv);
             Some(kv.strip_prefix(key)?.strip_prefix('=')?.to_string())
         })
+    }
+
+    /// A QEMU of this group that ended before it was noted. A process that
+    /// is not yet collected still has its name.
+    fn unnoted(pid: i32) -> Option<Qemu> {
+        let group = nix::unistd::getpgrp().as_raw();
+        let all = procs::list_processes().ok()?;
+        let p = all.into_iter().find(|p| p.pid == pid)?;
+        (p.pgrp == group && p.comm.starts_with("qemu-system")).then_some(Qemu {
+            program: p.comm,
+            run_id: None,
+        })
+    }
+
+    /// Signals of a crash, not of somebody who ends a process.
+    fn is_crash(sig: Signal) -> bool {
+        !matches!(
+            sig,
+            Signal::SIGTERM | Signal::SIGKILL | Signal::SIGINT | Signal::SIGHUP
+        )
     }
 
     /// The QEMUs of this process group, remembered while they live.
@@ -163,28 +184,51 @@ mod imp {
             let _ = unsafe { nix::sys::signal::signal(s, SigHandler::Handler(forward)) };
         }
         let mut known = BTreeMap::new();
+        let mut result = None;
         let mut noted = Instant::now() - Duration::from_secs(10);
         loop {
             if noted.elapsed() >= Duration::from_secs(1) {
                 note(&mut known);
                 noted = Instant::now();
             }
-            match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::Exited(p, rc)) if p.as_raw() == child => return rc,
-                Ok(WaitStatus::Signaled(p, s, _)) if p.as_raw() == child => return 128 + s as i32,
-                Ok(WaitStatus::Signaled(p, s, _)) => {
-                    if let Some(q) = known.remove(&p.as_raw()) {
-                        report(p.as_raw(), s, &q);
+            // Only looked at, and collected when it has been reported: who
+            // waits for the end of a QEMU goes on when it is collected, and
+            // by then the `driver.py stop` that ended it would be gone.
+            let look = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+            let status = match waitid(Id::All, look) {
+                Ok(WaitStatus::StillAlive) => match result {
+                    Some(rc) => return rc,
+                    // Nothing has ended. The harness polls for the end of its
+                    // QEMU, so a dead one must not stay around for long.
+                    None => {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                },
+                Ok(s) => s,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => return result.unwrap_or(-1),
+            };
+            let Some(pid) = status.pid().map(Pid::as_raw) else {
+                continue;
+            };
+            match status {
+                // Others may have ended with it: they are looked at first.
+                WaitStatus::Exited(_, rc) if pid == child => result = Some(rc),
+                WaitStatus::Signaled(_, s, _) if pid == child => result = Some(128 + s as i32),
+                WaitStatus::Signaled(_, s, _) => {
+                    let q = known.remove(&pid).or_else(|| unnoted(pid));
+                    // After the end of the harness nobody can say any more
+                    // who ended it; a crash is one all the same.
+                    if let Some(q) = q.filter(|_| result.is_none() || is_crash(s)) {
+                        report(pid, s, &q);
                     }
                 }
-                Ok(WaitStatus::Exited(p, _)) => {
-                    known.remove(&p.as_raw());
+                _ => {
+                    known.remove(&pid);
                 }
-                Err(nix::errno::Errno::ECHILD) => return -1,
-                // Nothing has ended. The harness polls for the end of its
-                // QEMU, so a dead one must not stay around for long.
-                _ => std::thread::sleep(Duration::from_millis(20)),
             }
+            let _ = waitpid(Pid::from_raw(pid), None);
         }
     }
 }
