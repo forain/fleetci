@@ -628,9 +628,10 @@ fn backfill(
         && !w.quiet_placed;
     // The queue's own images are worth a good guess; for anything else beside
     // a drain of the queue only the worst case counts.
-    let own_build = spec.kind == TaskKind::Build && task.class == PriorityClass::Queue;
+    let after = after_measurement(state, task, host);
+    let own_build = spec.kind == TaskKind::Build && task.class == PriorityClass::Queue && !after;
     let prep_s = prepare_s(state, task, host, el.image);
-    let longest_s = if drains_for_queue(state, w) && !own_build {
+    let longest_s = if (after || drains_for_queue(state, w)) && !own_build {
         if images && spec.kind != TaskKind::Build {
             worst_case_s(state, host, spec, el.accel).unwrap_or(f64::INFINITY)
         } else {
@@ -656,7 +657,13 @@ fn backfill(
     let open_s = running
         .chain(w.placed.iter().map(|(s, _)| *s))
         .fold(0.0, f64::max)
-        + w.quiet_ahead_s;
+        + w.quiet_ahead_s.max(if after {
+            let est = state.estimator();
+            est.measurement(spec.requirements.arch, host.id(), &host.class)
+                .seconds
+        } else {
+            0.0
+        });
     Ok(cand(open_s + w.backlog_s, false))
 }
 
@@ -681,13 +688,28 @@ fn is_urgent(state: &SchedState, task: &QueuedTask) -> bool {
 /// next one.
 const TURN_S: i64 = 900;
 
+/// For how long the merge queue goes before a speed test that waits. After
+/// that nothing starts on the machine before it.
+pub const QUEUE_FIRST_S: i64 = 1800;
+
+/// `task` comes after the speed test that waits for `host`: whatever arrives
+/// while the host is emptied would keep it busy for ever. What waited while
+/// the last one ran goes first, once, and so does the merge queue for
+/// [`QUEUE_FIRST_S`].
+fn after_measurement(state: &SchedState, task: &QueuedTask, host: &HostState) -> bool {
+    host.measure_waits.is_some_and(|since| {
+        let queue = task.class == PriorityClass::Queue && state.now - since < QUEUE_FIRST_S;
+        !is_measurement(&task.spec) && !queue && !has_turn(state, task, host)
+    })
+}
+
 /// Speed tests in a row leave their machine open in between: `task` waited
 /// while the last one ran, so it is its turn now. Otherwise the next one would
 /// find the machine empty and start at once, for as long as there are any.
 fn has_turn(state: &SchedState, task: &QueuedTask, host: &HostState) -> bool {
     let since = [task.waiting_since, task.needed_since];
     let since = since.into_iter().flatten().min().unwrap_or(task.created);
-    !is_quiet_shard(&task.spec)
+    !is_measurement(&task.spec)
         && host
             .last_measured
             .is_some_and(|end| since <= end && state.now - end <= TURN_S)
@@ -740,7 +762,7 @@ fn quiet_choice(works: &[Work<'_>], spec: &TaskSpec, urgent: bool, cands: &mut V
     // builder is done before.
     let measures = |c: &Candidate| {
         let h = works[c.idx].host;
-        h.measures() || h.leases.iter().any(|l| l.measures)
+        h.measures() || h.measure_waits.is_some() || h.leases.iter().any(|l| l.measures)
     };
     let stuck = cands.iter().any(ready) && cands.iter().filter(|c| ready(c)).all(measures);
     if stuck {
@@ -904,7 +926,7 @@ fn evaluate(
                 && host.shard_lease(state.now).is_some()
                 && !outranks_drain(state, task, host))
             || host.active.iter().any(|t| is_quiet_shard(&t.spec)));
-    if closing {
+    if closing || after_measurement(state, task, host) {
         return backfill(state, task, idx, w);
     }
     let judge = if quiet {
@@ -1179,7 +1201,9 @@ fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
 /// Afterwards the host is not emptied again for `quiet_pause_s`.
 ///
 /// Speed tests run alone as well, and for long. When one ends, the work that
-/// waited for its machine meanwhile goes before the next one ([`has_turn`]).
+/// waited for its machine meanwhile goes before the next one ([`has_turn`]);
+/// nothing else does, but the merge queue for a while
+/// ([`after_measurement`]).
 ///
 /// Work of a higher class is not held up by a drain, and no drain begins
 /// while it waits, until the shard's job is `quiet_patience_s` old. The
@@ -1310,6 +1334,22 @@ pub fn plan(state: &SchedState) -> Plan {
                 why.push((works[c.idx].host.id().clone(), WhyNot::Avoided));
             }
             cands.retain(|c| !c.avoided);
+        }
+        // Lane work leaves a machine alone that a speed test waits for, if
+        // another one can start it now.
+        let wanted = |c: &Candidate| works[c.idx].host.measure_waits.is_some();
+        if task.class < PriorityClass::Queue
+            && !is_measurement(spec)
+            && cands
+                .iter()
+                .any(|c| c.now && !wanted(c) && c.accel != Some(Accel::Tcg))
+        {
+            for c in cands.iter().filter(|c| wanted(c)) {
+                let finish_s = c.finish_s;
+                let machine = works[c.idx].host.id().clone();
+                why.push((machine, WhyNot::LaterFinish { finish_s }));
+            }
+            cands.retain(|c| !wanted(c));
         }
         if is_quiet_shard(spec) {
             let before: Vec<(usize, f64)> = cands.iter().map(|c| (c.idx, c.finish_s)).collect();

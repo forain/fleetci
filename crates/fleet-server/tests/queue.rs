@@ -1093,3 +1093,34 @@ async fn a_queue_that_stands_for_half_an_hour_alerts_once_and_the_flow_report_co
     assert!(now.time[0].hours > 0.5, "{:?}", now.time);
     assert!(get(&r.f.core, "/flow").await.text.contains("queue: passed"));
 }
+
+#[tokio::test]
+async fn an_old_commit_graph_is_told_from_a_broken_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), QueueMode::Off).await;
+    let git = |args: &[&str]| r.repo.git.run(args).unwrap();
+    let clean = r.repo.commit(Some(&r.base), &[("a.txt", b"a\n")], "add a");
+    r.repo.set_ref("refs/heads/keep", &clean);
+    // The graph names a commit that is gone.
+    let gone = r.repo.commit(Some(&clean), &[("b.txt", b"b\n")], "add b");
+    r.repo.set_ref("refs/heads/gone", &gone);
+    git(&["commit-graph", "write", "--reachable"]);
+    git(&["update-ref", "-d", "refs/heads/gone"]);
+    git(&["prune", "--expire=now"]);
+    let check = || async {
+        let body = serde_json::json!({ "sha": clean }).to_string();
+        let rep: PushCheckReport = post(&r.f.core, "/api/v1/queue/push-check", &body)
+            .await
+            .parse();
+        let c = rep.checks.into_iter().find(|c| c.name == "fsck").unwrap();
+        (c.ok, c.detail.join("\n"))
+    };
+    let (ok, detail) = check().await;
+    assert!(!ok);
+    assert!(
+        detail.contains("commit-graph write --reachable"),
+        "{detail}"
+    );
+    git(&["commit-graph", "write", "--reachable"]);
+    assert_eq!(check().await, (true, String::new()));
+}

@@ -573,3 +573,166 @@ async fn a_machine_that_is_set_up_wrong_is_told_once() {
     );
     assert_eq!(of(&f, &job.id, TaskKind::PerfRun).len(), 1);
 }
+
+/// Shards and speed tests run until they are released, and need a guest.
+fn holds_tests(m: &str, s: &TaskSpec, r: &mut TaskResult) -> Do {
+    match s.kind {
+        TaskKind::TestShard => Do::Hold,
+        _ => holds_measurements(m, s, r),
+    }
+}
+
+#[tokio::test]
+async fn a_speed_test_that_waited_behind_another_does_not_lose_its_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The desktop plans meanwhile; the lane runs are for the laptop.
+    let f = with_laptop(tmp.path(), &["desktop", "laptop"]).await;
+    let lane = |c: &str| {
+        serde_json::json!({"kind": "lane-run", "ref": c.repeat(40), "arches": ["x86_64"],
+            "machine": "laptop"})
+    };
+    f.set_hook(holds_tests);
+    f.submit(request("x86_64")).await;
+    let (_, m1) = f.offer_where("the first", measures).await;
+    // The same images: it is ready and waits for the machine from now on.
+    let mut body = request("x86_64");
+    body["perf"]["pairs"] = 9.into();
+    let next = f.submit(body).await;
+    // Came while the first one ran: goes once, before the next.
+    let old = f.submit(lane("c")).await;
+    for _ in 0..100 {
+        f.advance(30).await;
+    }
+    f.release("laptop", &m1.id);
+    let shard =
+        |id: JobId| move |_: &str, s: &TaskSpec| s.kind == TaskKind::TestShard && s.job == id;
+    let (_, waited) = f.offer_where("what waited", shard(old.id.clone())).await;
+    // Comes while the machine is emptied for the speed test.
+    let new = f.submit(lane("d")).await;
+    // Longer than any patience for the one, but not for the other.
+    for _ in 0..70 {
+        f.advance(15).await;
+    }
+    assert!(events_of(&f.core, "perf.let-go").await.is_empty());
+    assert!(of(&f, &new.id, TaskKind::TestShard).is_empty());
+    let line = f.core.job_detail(&next.id).await.unwrap().waits;
+    let line = line.expect("it says why it waits");
+    assert!(
+        line.contains("waits for laptop since ") && line.contains(waited.id.as_str()),
+        "{line}"
+    );
+    f.release("laptop", &waited.id);
+    for (_, s) in of(&f, &old.id, TaskKind::TestShard) {
+        f.release("laptop", &s.id);
+    }
+    let second = |m: &str, s: &TaskSpec| measures(m, s) && s.job == next.id;
+    let (_, m2) = f.offer_where("the second", second).await;
+    assert!(of(&f, &new.id, TaskKind::TestShard).is_empty());
+    f.release("laptop", &m2.id);
+    f.offer_where("the new one has its turn", shard(new.id))
+        .await;
+}
+
+/// Every minute a job of `kind` arrives, its shards take ten; speed tests take
+/// ten as well, and there are four. Minutes at which each of them started, and
+/// the longest that a shard waited.
+async fn steady_work(f: &Fleet, kind: &str) -> (Vec<i64>, i64) {
+    f.set_hook(holds_tests);
+    let mut ids = Vec::new();
+    for pairs in 8..12 {
+        let mut body = request("x86_64");
+        body["perf"]["pairs"] = pairs.into();
+        ids.push(f.submit(body).await.id);
+    }
+    let mut begun: BTreeMap<TaskId, (i64, String, TaskSpec)> = BTreeMap::new();
+    let mut born: BTreeMap<JobId, i64> = BTreeMap::new();
+    let (mut starts, mut longest) = (Vec::new(), 0);
+    for minute in 0..240 {
+        if minute % 6 == 0 {
+            let sha = format!("{:040x}", 0xabc0000 + minute);
+            let spec: JobSpec = serde_json::from_value(
+                serde_json::json!({"kind": kind, "ref": sha, "arches": ["x86_64"]}),
+            )
+            .unwrap();
+            let j = f.core.create_job(spec, "x", Default::default()).await;
+            born.insert(j.unwrap().id, minute);
+        }
+        for _ in 0..4 {
+            f.advance(15).await;
+        }
+        for (m, s) in f.offers() {
+            if !matches!(s.kind, TaskKind::TestShard | TaskKind::PerfRun)
+                || begun.contains_key(&s.id)
+            {
+                continue;
+            }
+            if s.kind == TaskKind::PerfRun {
+                starts.push(minute);
+            } else if let Some(b) = born.get(&s.job) {
+                longest = longest.max(minute - b);
+            }
+            begun.insert(s.id.clone(), (minute, m, s));
+        }
+        for (at, m, s) in begun.values() {
+            if minute - at == 10 {
+                f.release(m, &s.id);
+            }
+        }
+    }
+    let late = born
+        .iter()
+        .filter(|(j, _)| of(f, j, TaskKind::TestShard).is_empty());
+    let late = late.map(|(_, b)| 240 - b).max().unwrap_or(0);
+    (starts, longest.max(late))
+}
+
+#[tokio::test]
+async fn speed_tests_and_a_stream_of_lane_runs_both_get_the_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = with_laptop(tmp.path(), &["laptop"]).await;
+    let (starts, longest) = steady_work(&f, "lane-run").await;
+    println!("speed tests at {starts:?}, a shard waited {longest} min");
+    assert_eq!(starts.len(), 4);
+    for w in starts.windows(2) {
+        assert!(w[1] - w[0] <= 10 + 15 + 12, "{starts:?}");
+    }
+    assert!(longest <= 60, "{longest}");
+}
+
+#[tokio::test]
+async fn a_stream_of_queue_runs_holds_a_speed_test_up_for_a_limited_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = with_laptop(tmp.path(), &["laptop"]).await;
+    let (starts, longest) = steady_work(&f, "queue-batch").await;
+    println!("speed tests at {starts:?}, a shard waited {longest} min");
+    assert_eq!(starts.len(), 4);
+    for w in starts.windows(2) {
+        assert!(w[1] - w[0] <= 10 + 30 + 12, "{starts:?}");
+    }
+    assert!(longest <= 60, "{longest}");
+}
+
+#[tokio::test]
+async fn lane_work_goes_to_another_machine_while_a_speed_test_waits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = with_laptop(tmp.path(), &["desktop", "laptop"]).await;
+    f.set_hook(holds_tests);
+    f.submit(request("x86_64")).await;
+    let (_, m1) = f.offer_where("the first", measures).await;
+    let mut body = request("x86_64");
+    body["perf"]["pairs"] = 9.into();
+    let next = f.submit(body).await;
+    let mut runs = Vec::new();
+    for c in ["c", "d", "e"] {
+        runs.push(f.lane_run(&c.repeat(40), &["x86_64"]).await.id);
+        f.advance(10).await;
+    }
+    f.release("laptop", &m1.id);
+    let second = |m: &str, s: &TaskSpec| measures(m, s) && s.job == next.id;
+    f.offer_where("the second", second).await;
+    for r in &runs {
+        for kind in [TaskKind::Build, TaskKind::TestShard] {
+            assert!(of(&f, r, kind).iter().all(|(m, _)| m == "desktop"));
+        }
+    }
+}

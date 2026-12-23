@@ -188,6 +188,60 @@ pub(super) fn check(core: &Core, spec: &JobSpec) -> std::result::Result<(), Engi
     Ok(())
 }
 
+/// The measuring task that waits for its machine.
+fn waiting_run(rec: &JobRec) -> Option<&TaskRow> {
+    rec.tasks
+        .values()
+        .find(|t| t.spec.kind == TaskKind::PerfRun && t.state == TaskState::Queued)
+}
+
+/// Why the measuring task of `rec` does not run yet, and since when.
+pub(super) fn why_waits(core: &Core, eng: &Engine, rec: &JobRec, now: Ts) -> Option<String> {
+    let t = waiting_run(rec)?;
+    let on = t.spec.requirements.pin.as_ref()?;
+    let min = |s: i64| (s.max(0) + 59) / 60;
+    let head = format!("waits for {on} since {} min", min(now - t.created));
+    let until = t.meta.refused.iter().filter(|(m, u)| m == on && *u > now);
+    if let Some(u) = until.map(|(_, u)| *u).max() {
+        return Some(format!(
+            "{head}: it did not get empty in {} min, so other work has it for {} min more",
+            min(core.config().perf.drain_max_s),
+            min(u - now)
+        ));
+    }
+    if !eng.measure_ready(t) {
+        return Some(format!(
+            "{head}: its images are not there any more, they come again"
+        ));
+    }
+    let active = |t: &&TaskRow| t.is_active() && t.machine.as_ref() == Some(on);
+    let runs: Vec<&TaskRow> = eng.all_tasks().filter(active).collect();
+    if let Some(r) = runs.iter().find(|r| r.spec.kind == TaskKind::PerfRun) {
+        return Some(format!("{head}: the speed test {} runs there", r.spec.job));
+    }
+    let wait = eng.waiting.get(t.id());
+    if runs.is_empty() {
+        let why = wait.and_then(|w| w.why.iter().find(|(m, _)| m == on));
+        return Some(match why {
+            Some((_, why)) => format!("{head}: it {why}"),
+            None => head,
+        });
+    }
+    let ids: Vec<&str> = runs.iter().map(|r| r.id().as_str()).collect();
+    let mut line = format!("{head}: {} still runs there", ids.join(", "));
+    if let Some(s) = wait.and_then(|w| w.est_start_s) {
+        line += &format!(", {}", super::shown::about(s));
+    }
+    // Who may still start there before it.
+    let since = eng.measure_waits(on, now).unwrap_or(now);
+    let left = since + fleet_sched::placement::QUEUE_FIRST_S - now;
+    line += &match left > 0 {
+        true => format!("; the merge queue goes first for {} min more", min(left)),
+        false => "; nothing else starts there before it".to_string(),
+    };
+    Some(line)
+}
+
 impl Core {
     /// The lane a speed test is for, to be shown there.
     pub(super) async fn name_perf_lane(&self, spec: &JobSpec, meta: &mut JobMeta) {
@@ -623,22 +677,27 @@ impl Core {
         on: &MachineId,
         now: Ts,
     ) -> Result<()> {
-        let waits = rec
-            .tasks
-            .values()
-            .find(|t| t.spec.kind == TaskKind::PerfRun && t.state == TaskState::Queued);
-        let (Some(t), Some(hold)) = (waits, eng.quiet.get(on)) else {
+        let Some(t) = waiting_run(rec) else {
             return Ok(());
         };
-        let mine = self
-            .db
-            .leases()
-            .await?
-            .iter()
-            .any(|l| &l.machine == on && &l.holder == t.id());
-        // Until the next pass opens it, it is still held.
-        let told = t.meta.refused.iter().any(|(m, u)| m == on && *u > now);
-        if told || !mine || now - hold.since < self.config().perf.drain_max_s {
+        let Some(since) = eng.measure_waits(on, now) else {
+            return Ok(());
+        };
+        let refused = t.meta.refused.iter().any(|(m, u)| m == on && *u > now);
+        // Time counts from when the last thing began there: what went first
+        // by right does not take from it, nor does another speed test.
+        let runs: Vec<&TaskRow> = eng
+            .all_tasks()
+            .filter(|t| t.is_active() && t.machine.as_ref() == Some(on))
+            .collect();
+        let began = runs.iter().filter_map(|t| t.started).max();
+        // Nor does the time for which it was given back.
+        let back = t.meta.refused.iter().filter(|(m, _)| m == on);
+        let back = back.map(|(_, u)| *u).max();
+        let since = [Some(since), Some(t.created), began, back];
+        let since = since.into_iter().flatten().max().unwrap_or(now);
+        let measures = runs.iter().any(|t| t.spec.kind == TaskKind::PerfRun);
+        if refused || measures || now - since < self.config().perf.drain_max_s {
             return Ok(());
         }
         let id: TaskId = t.id().clone();

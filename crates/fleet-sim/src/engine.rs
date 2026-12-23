@@ -943,6 +943,7 @@ impl Sim {
             last_drain: h.last_drain,
             last_measured: None,
             measures_planned: false,
+            measure_waits: None,
         }
     }
 

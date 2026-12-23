@@ -608,6 +608,7 @@ impl Core {
                 last_drain: eng.last_drain.get(&view.id).copied(),
                 last_measured: eng.last_measured.get(&view.id).copied(),
                 measures_planned: eng.measure_planned(&view.id),
+                measure_waits: eng.measure_waits(&view.id, now),
                 view,
             });
         }
@@ -631,6 +632,11 @@ impl Core {
                 // Over its lane's limit. A build may be what another job
                 // waits for.
                 if waits && matches!(t.spec.kind, TaskKind::Plan | TaskKind::TestShard) {
+                    continue;
+                }
+                // Its images are made or sent again: the machine is not
+                // kept for it before they are there.
+                if t.spec.kind == TaskKind::PerfRun && !eng.measure_ready(t) {
                     continue;
                 }
                 // It could not deliver what it builds.

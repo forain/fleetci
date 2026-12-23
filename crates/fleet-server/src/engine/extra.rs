@@ -277,6 +277,11 @@ impl Core {
                 lines.push(why.clone());
             } else if let Some(why) = self.uploads_stopped().filter(|_| t.spec.upload) {
                 lines.push(format!("room on the server's disk: {why}"));
+            } else if let Some(why) = super::perf::why_waits(self, &eng, rec, self.clock.now())
+                .filter(|_| t.spec.kind == TaskKind::PerfRun)
+            {
+                // "waits for" is said before it.
+                lines.push(why.trim_start_matches("waits for ").to_string());
             } else if let Some(w) = eng.waiting.get(t.id()) {
                 let mut by_reason: Vec<(String, Vec<&str>)> = Vec::new();
                 for (m, why) in &w.why {

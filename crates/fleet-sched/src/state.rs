@@ -97,6 +97,10 @@ pub struct HostState {
     /// Speed tests are planned for the machine that do not run yet.
     #[serde(default)]
     pub measures_planned: bool,
+    /// Since when a speed test that has all it needs waits for the machine,
+    /// or since the last one ended there, if that was later.
+    #[serde(default)]
+    pub measure_waits: Option<Ts>,
 }
 
 impl HostState {

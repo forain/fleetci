@@ -107,7 +107,8 @@ pi2    = ["pi2"]
 [perf]
 limit       = 0.02     # a commit may be this much slower than its base
 max_s       = 10800    # a measurement ends after this long
-drain_max_s = 2700     # and its machine is not kept empty for longer than this before
+drain_max_s = 2700     # when the last thing that began on its machine runs longer than
+                       # this, the machine is given back to other work for half an hour
 
 # Resource needs and timeouts of the tasks the engine creates.
 [tasks]

@@ -93,6 +93,7 @@ fn host(
         last_drain: None,
         last_measured: None,
         measures_planned: false,
+        measure_waits: None,
     }
 }
 

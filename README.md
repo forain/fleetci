@@ -90,7 +90,9 @@ and add the `[runner.perf]` table shown there to its `worker.toml`. A machine
 with `receives_images = false` must be a builder too. Its `artifact_cache_gb`
 must hold two image sets: they stay there until the test has run. When a
 `start` command fails, the test ends at once and says so. Tests for one machine
-run one after the other, and work that waited for the machine goes in between.
+run one after the other. Work that waited while one ran goes in between, once;
+the merge queue goes first for up to 30 minutes; nothing else starts there while
+a speed test waits, and lane runs use another machine if one is free.
 
 Before a worker removes a task's work directory it sends the evidence of failed
 commands (serial log, state of the guest, output; no images) to the server.

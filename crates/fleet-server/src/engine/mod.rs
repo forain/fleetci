@@ -187,6 +187,40 @@ impl Engine {
             .collect()
     }
 
+    /// Both image sets of a speed test are on its machine.
+    pub(crate) fn measure_ready(&self, t: &TaskRow) -> bool {
+        let r = &t.spec.requirements;
+        t.spec
+            .perf
+            .as_ref()
+            .zip(r.pin.as_ref())
+            .is_some_and(|(p, m)| {
+                [&p.a, &p.b]
+                    .iter()
+                    .all(|s| self.has_artifact(m, &s.key, r.arch, None))
+            })
+    }
+
+    /// See [`fleet_sched::HostState::measure_waits`].
+    pub(crate) fn measure_waits(&self, m: &MachineId, now: Ts) -> Option<Ts> {
+        let since = self
+            .all_tasks()
+            .filter(|t| {
+                t.spec.kind == TaskKind::PerfRun
+                    && t.state == TaskState::Queued
+                    && t.spec.requirements.pin.as_ref() == Some(m)
+                    && !t
+                        .meta
+                        .refused
+                        .iter()
+                        .any(|(on, until)| on == m && *until > now)
+                    && self.measure_ready(t)
+            })
+            .map(|t| t.created)
+            .min()?;
+        Some(since.max(self.last_measured.get(m).copied().unwrap_or(since)))
+    }
+
     /// Whether a speed test is to run on `m` that does not yet.
     pub(crate) fn measure_planned(&self, m: &MachineId) -> bool {
         self.jobs.values().any(|j| {

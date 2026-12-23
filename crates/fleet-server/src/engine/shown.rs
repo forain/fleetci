@@ -48,7 +48,7 @@ impl JobRec {
 }
 
 /// `about 3 min`, for an expected start.
-fn about(secs: f64) -> String {
+pub(super) fn about(secs: f64) -> String {
     let min = (secs.max(0.0) / 60.0).ceil() as i64;
     match min {
         0 | 1 => "about a minute".to_string(),
@@ -78,6 +78,9 @@ impl Core {
         }
         let eng = self.engine.lock().await;
         if let Some(why) = self.held_jobs(&eng).remove(rec.id()) {
+            return Some(why);
+        }
+        if let Some(why) = super::perf::why_waits(self, &eng, rec, self.clock.now()) {
             return Some(why);
         }
         let open = || rec.tasks.values().filter(|t| t.is_open());

@@ -313,7 +313,20 @@ pub fn push_check(
                 .take(20)
                 .map(str::to_string)
                 .collect(),
-            Err(e) => vec![e.to_string()],
+            Err(e) => {
+                // An old commit graph names commits that are gone; the
+                // objects themselves may be fine.
+                let mut plain = vec!["-c", "core.commitGraph=false"];
+                plain.extend(&args);
+                vec![match git.run(&plain) {
+                    Ok(_) => format!(
+                        "only the commit graph is out of date, all objects are good; repair it: \
+                         git --git-dir={0} commit-graph write --reachable",
+                        git.dir().display()
+                    ),
+                    Err(_) => e.to_string(),
+                }]
+            }
         };
         check("fsck", detail);
     }
