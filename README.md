@@ -19,13 +19,13 @@ x86_64 or arm64) and connects out to it, so workers need no open ports.
 - **Keeps going.** The server can restart at any time; running work goes on.
 - **Sends only what changed** of a disk image: blocks are matched by content.
 - **Merge queue** with batches, bisection of failures and speculative trains.
-  What fails on main as well, on the same machine, strikes no lane.
-  With `search_culprit` the lane to blame is found with the failed commands
-  only; what merges has still passed every test.
+  What fails on main as well, on the same machine, strikes no lane. With
+  `search_culprit` the lane to blame is found with the failed commands only;
+  what merges has still passed every test. In `shadow` mode it tests
+  everything and moves no branch. It never pushes.
 - **Limits per lane**, so that many lane runs do not hold up the merge queue,
   which goes first and may have lane work stopped and queued again. A machine
   that nobody else wants takes shards over the limit; they are stopped first.
-  `shadow` mode tests everything and moves no branch. It never pushes.
 - **Web page** (read-only) and a **command line** for everything else.
 
 ## Quick look
@@ -45,6 +45,10 @@ fleet queue add <lane> <full-sha> "message"
 ```
 
 ## Install
+
+In short; the whole way, with updates, backups and what to do about a failure, is
+in [docs/operating.md](docs/operating.md), every setting in
+[docs/configuration.md](docs/configuration.md).
 
 Binaries for Linux (static) and macOS are on the
 [releases page](https://github.com/forain/fleetci/releases); `main` is usually
@@ -125,9 +129,9 @@ a network you trust.
 
 ## Status
 
-New. It has run on one five-machine fleet since December 2026, and it is shaped
-around LeandrOS and its test runner: expect to change the worker's task code to
-use it for something else. The merge queue has only run in `shadow` mode so far.
+New. It has run on one five-machine fleet since December 2026, with its merge
+queue in charge of `main`. It is shaped around LeandrOS and its test runner:
+expect to change the worker's task code to use it for something else.
 
 ## License
 

@@ -338,10 +338,8 @@ disk_floor_gb       = 20
 never_reboot        = false
 farm_roots          = ["/path/to/leandros-farm"]
 protected_paths     = [
-  "/data/USER-backup.tar.gz",
-  "/data/pi5-linux",
-  "/data/deskbuild",
-  "/hdexterno",
+  "/path/to/backups",
+  "/path/to/other/projects",
   "/path/to/leandros/ports/e2fsprogs",   # ports/e2fsprogs/ of the checkout
   "/path/to/mame",                       # the read-only sibling ../mame checkout
 ]
