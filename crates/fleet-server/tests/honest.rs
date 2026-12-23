@@ -964,3 +964,33 @@ async fn a_nearly_full_disk_is_told_early_and_stops_uploads() {
     assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
     assert!(alerts().await.is_empty());
 }
+
+/// What a browser needs to offer the UI as an app: every file the pages, the
+/// manifest and the service worker name is there, and the policy allows them.
+#[tokio::test]
+async fn the_ui_can_be_installed_as_an_app() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    let html = get(&f.core, "/").await.text;
+    assert!(html.contains(r#"<link rel="manifest" href="/app.webmanifest">"#));
+    assert!(html.contains(r#"register("/sw.js")"#));
+    let m = get(&f.core, "/app.webmanifest").await;
+    assert_eq!(m.status, StatusCode::OK);
+    let m: serde_json::Value = m.parse();
+    assert_eq!(m["display"], "standalone");
+    let icons = m["icons"].as_array().unwrap().iter().map(|i| &i["src"]);
+    let links = m["shortcuts"].as_array().unwrap().iter().map(|i| &i["url"]);
+    for path in icons.chain(links).chain([&m["start_url"]]) {
+        let r = get(&f.core, path.as_str().unwrap()).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+    }
+    let sw = get(&f.core, "/sw.js").await.text;
+    assert!(sw.contains(r#"new Request("/offline""#));
+    assert!(get(&f.core, "/offline")
+        .await
+        .text
+        .contains("No connection"));
+    for need in ["manifest-src 'self'", "worker-src 'self'", "img-src 'self'"] {
+        assert!(fleet_web::CONTENT_SECURITY_POLICY.contains(need), "{need}");
+    }
+}

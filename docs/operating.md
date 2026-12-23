@@ -64,6 +64,26 @@ The server's state directory (`state_dir`, by default the directory of `db_path`
 The configuration is read at the start only. To change it: edit, `check-config`, restart the
 server. A restart loses nothing; see [Update](#update-without-interrupting-work).
 
+### The web UI as an app on a phone
+
+The web UI is an installable app: its own icon and window, shortcuts to jobs, tests and events, and
+a page that says so when the server can't be reached. It always shows the server's present state;
+nothing is kept on the phone. Installing is optional, the pages are the same in a browser tab.
+
+Chrome installs an app only from an HTTPS address with a certificate the phone trusts (or from
+`localhost`); from a plain `http://` address it makes a bookmark. The server speaks HTTP, so put
+something in front of it. With Tailscale on the server and the phone:
+
+```sh
+tailscale serve --bg 7080     # https://<machine>.<tailnet>.ts.net, only for the tailnet
+```
+
+HTTPS certificates must be enabled once in the tailnet's admin console (DNS page); the machine's
+name then appears in the public certificate log. Any other reverse proxy with a certificate works
+too; it must pass event streams on without buffering.
+
+On the phone, open that address in Chrome, then: menu, *Add to home screen*, *Install*.
+
 ## Install a worker, or add a machine
 
 What the machine needs:

@@ -7,7 +7,9 @@ use crate::db::EventFilter;
 use crate::engine::store::JobFilter;
 use crate::hub::Core;
 use axum::extract::{Path, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -27,7 +29,7 @@ const FLEET_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(1000);
 const JOBS_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(2000);
 
 pub fn router(core: Arc<Core>) -> Router {
-    Router::new()
+    app_files()
         .route("/", get(fleet_page))
         .route("/events", get(events_page))
         .route("/flow", get(flow_page))
@@ -40,6 +42,22 @@ pub fn router(core: Arc<Core>) -> Router {
         .route(fleet_web::FLEET_STREAM_PATH, get(fleet_stream))
         .route(fleet_web::EVENTS_STREAM_PATH, get(events_stream))
         .with_state(core)
+}
+
+/// The manifest, icons and service worker of the installable app. `no-cache`:
+/// the browser asks again each time, so an update of the server is seen.
+fn app_files() -> Router<Arc<Core>> {
+    fleet_web::APP_FILES
+        .iter()
+        .fold(Router::new(), |r, &(path, kind, bytes)| {
+            let headers = [
+                (CONTENT_TYPE, kind),
+                (CACHE_CONTROL, "no-cache"),
+                (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (CONTENT_SECURITY_POLICY, fleet_web::CONTENT_SECURITY_POLICY),
+            ];
+            r.route(path, get(move || async move { (headers, bytes) }))
+        })
 }
 
 fn page(html: Result<String, fleet_web::Error>) -> Response {

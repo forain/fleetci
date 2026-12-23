@@ -571,7 +571,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fleet-cli"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "anyhow",
  "axum",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-delta"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "nix",
  "sha2",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-perf"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "fleet-proto",
  "regex",
@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proto"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "serde",
  "serde_json",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-queue"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "fleet-proto",
  "serde",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-sched"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "fleet-proto",
  "serde",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-server"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "anyhow",
  "axum",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-sim"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "anyhow",
  "clap",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-web"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "askama",
  "fleet-proto",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-worker"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "anyhow",
  "clap",

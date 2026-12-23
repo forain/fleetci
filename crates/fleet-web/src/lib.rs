@@ -25,10 +25,50 @@ pub const FLEET_STREAM_PATH: &str = "/ui/fleet/stream";
 /// [`event_rows`] row.
 pub const EVENTS_STREAM_PATH: &str = "/ui/events/stream";
 
+/// The files that make the UI an installable app: path, content type, bytes.
+/// Browsers offer the installation only over HTTPS (or on localhost).
+pub const APP_FILES: [(&str, &str, &[u8]); 7] = [
+    (
+        "/app.webmanifest",
+        "application/manifest+json",
+        include_bytes!("../static/app.webmanifest"),
+    ),
+    (
+        "/sw.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../static/sw.js"),
+    ),
+    (
+        "/offline",
+        "text/html; charset=utf-8",
+        include_bytes!("../static/offline.html"),
+    ),
+    (
+        "/icon.svg",
+        "image/svg+xml",
+        include_bytes!("../static/icon.svg"),
+    ),
+    (
+        "/icon-192.png",
+        "image/png",
+        include_bytes!("../static/icon-192.png"),
+    ),
+    (
+        "/icon-512.png",
+        "image/png",
+        include_bytes!("../static/icon-512.png"),
+    ),
+    (
+        "/icon-maskable-512.png",
+        "image/png",
+        include_bytes!("../static/icon-maskable-512.png"),
+    ),
+];
+
 /// The `Content-Security-Policy` these pages are written for: inline style
-/// and script only, same-origin streams, nothing external.
+/// and script only, same-origin streams, icons and app files, nothing external.
 pub const CONTENT_SECURITY_POLICY: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'";
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
