@@ -835,6 +835,7 @@ mod tests {
                 path: "disk.img".into(),
                 size: data.len() as u64,
                 sha256: crate::buildkey::sha256_hex(data),
+                written: None,
             }],
             kernel_tag: None,
         };

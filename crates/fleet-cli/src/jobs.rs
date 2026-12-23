@@ -1780,6 +1780,7 @@ mod tests {
                         path: p.to_string(),
                         size: *s,
                         sha256: h.to_string(),
+                        written: None,
                     })
                     .collect(),
                 kernel_tag: None,

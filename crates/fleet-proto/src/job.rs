@@ -567,6 +567,11 @@ pub struct ArtifactFile {
     pub path: String,
     pub size: u64,
     pub sha256: String,
+    /// Its place in the order in which the build wrote the files, the oldest
+    /// first; files of the same time share one. Tests and scripts compare file
+    /// times to see whether an image is older than what it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<u32>,
 }
 
 /// A content-addressed build output (design 6, 8.2). The rpi5 board image is

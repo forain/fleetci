@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 mod check;
 pub use check::{CheckCfg, KernelVariant};
@@ -984,6 +984,31 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 fn copy_file(from: &Path, to: &Path) -> std::io::Result<u64> {
     crate::sparse::copy(from, to)
+}
+
+/// The place of each time among all of them, the oldest first
+/// ([`ArtifactFile::written`]).
+fn places(times: &[SystemTime]) -> Vec<u32> {
+    let mut order = times.to_vec();
+    order.sort_unstable();
+    order.dedup();
+    let place = |t: &SystemTime| order.partition_point(|o| o < t) as u32;
+    times.iter().map(place).collect()
+}
+
+/// Gives the images in a work folder times in the order in which the build
+/// wrote them, all later than the sources there. The copies have the order of
+/// the list otherwise, in which a root image comes before its kernel and so
+/// looks older than that.
+fn restore_order(tree: &Path, files: &[ArtifactFile]) -> std::io::Result<()> {
+    let start = SystemTime::now();
+    for f in files {
+        // Image sets built by an older worker do not say.
+        let Some(place) = f.written else { continue };
+        let after = Duration::from_millis(place.min(files.len() as u32).into());
+        std::fs::File::open(tree.join(&f.path))?.set_modified(start + after)?;
+    }
+    Ok(())
 }
 
 /// Whether a `host:` script, as it is at the task's sha, starts a compiler:
@@ -2502,8 +2527,11 @@ impl Runner {
         }
         // Into the cache: files, sha256 of what was stored, `.complete` last.
         let staged = self.cache.stage(&self.guard, &id).map_err(cache_fail)?;
+        let time = |rel: &String| std::fs::metadata(tree.join(rel)).and_then(|m| m.modified());
+        let times: std::io::Result<Vec<SystemTime>> = rels.iter().map(time).collect();
+        let written = places(&times.map_err(|e| io_fail("store artifact", e))?);
         let mut recs = Vec::new();
-        for rel in &rels {
+        for (rel, place) in rels.iter().zip(written) {
             let to = staged.join("files").join(rel);
             copy_file(&tree.join(rel), &to).map_err(|e| io_fail("store artifact", e))?;
             // One read for the sha256 and for the index the upload offers.
@@ -2514,6 +2542,7 @@ impl Runner {
                 path: rel.clone(),
                 size: h.len,
                 sha256: h.sha256,
+                written: Some(place),
             });
         }
         let rec = ArtifactRecord {
@@ -2843,6 +2872,7 @@ impl Runner {
             copy_file(&self.cache.files_dir(&id).join(&f.path), &to)
                 .map_err(|e| io_fail("image copy", e))?;
         }
+        restore_order(&tree, &rec.files).map_err(|e| io_fail("image times", e))?;
 
         // Boot groups in the order of the task; inside a group the scripts
         // that boot their own VM run apart from the shared boot.

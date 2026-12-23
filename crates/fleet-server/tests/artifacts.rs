@@ -117,6 +117,7 @@ fn image_set(dir: &Path, key: &str, built_on: &str) -> ArtifactRecord {
         path: path.into(),
         size: std::fs::metadata(dir.join(path)).unwrap().len(),
         sha256: sha256_file(&dir.join(path)).unwrap(),
+        written: None,
     };
     ArtifactRecord {
         key: BuildKey::new(key),
@@ -515,6 +516,7 @@ async fn store_image(core: &Arc<Core>, key: &str) {
             path: "disk.img".into(),
             size: 16,
             sha256: sha256_file(&dir.join("disk.img")).unwrap(),
+            written: None,
         }],
         kernel_tag: None,
     };
@@ -695,6 +697,7 @@ fn one_file(dir: &Path, key: &str, data: &[u8]) -> ArtifactRecord {
             path: "disk.img".into(),
             size: data.len() as u64,
             sha256: sha256_file(&dir.join("disk.img")).unwrap(),
+            written: None,
         }],
         kernel_tag: None,
     }

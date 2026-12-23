@@ -248,6 +248,7 @@ impl Runner {
             copy_file(&self.cache.files_dir(&id).join(&f.path), &to)
                 .map_err(|e| io_fail("image copy", e))?;
         }
+        restore_order(&side.tree, &side.rec.files).map_err(|e| io_fail("image times", e))?;
         let what = match phase {
             PerfPhase::Control => "c",
             PerfPhase::Compare => "p",

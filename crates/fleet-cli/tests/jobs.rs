@@ -261,6 +261,7 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
                     path: "disk.img".into(),
                     size: 4,
                     sha256: "ab".repeat(32),
+                    written: None,
                 }],
                 kernel_tag: None,
             });

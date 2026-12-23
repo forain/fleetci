@@ -1156,11 +1156,13 @@ mod tests {
                     path: "boot/disk.img".into(),
                     size: data.len() as u64,
                     sha256: crate::buildkey::sha256_hex(&data),
+                    written: None,
                 },
                 ArtifactFile {
                     path: "kernel".into(),
                     size: 6,
                     sha256: crate::buildkey::sha256_hex(b"kernel"),
+                    written: None,
                 },
             ],
             kernel_tag: Some("0123456789".into()),

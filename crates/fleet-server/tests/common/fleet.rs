@@ -244,6 +244,7 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
                     path: "disk.img".into(),
                     size: 4,
                     sha256: "00".repeat(32),
+                    written: None,
                 }],
                 kernel_tag: None,
             });

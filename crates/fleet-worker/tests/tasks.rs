@@ -53,6 +53,7 @@ if [ -n "$FAKE_LISTED" ]; then
   printf 'TIME=%s\0' "$t" >> target/final-$arch/kernel
 fi
 [ "$FAKE_BUILD_FAULT" = stalekernel ] && echo "KERNEL tag=old" > target/final-$arch/kernel
+sleep 0.03
 echo "image $arch $(cat kernel/main.rs)" > disk-$arch.img
 # the built tree: userland outputs that are no image (tests that build a variant of the tree read them)
 mkdir -p userland/target/$arch-unknown-none/release
@@ -156,6 +157,7 @@ esac
 [ -s disk-$arch.img ] || { echo "run 0: boot failed (attempt 1): no image"; echo "boots failed: 1/1; overall: FAIL"; exit 1; }
 echo "runtests: arch=$arch accel=kvm gpu=none scale=1 timeout=300s repeat=1 out=$FFSESSION_OUT/tests-$tag"
 [ -n "$FAKE_BOOTLOG" ] && echo boot >> "$FAKE_BOOTLOG"
+[ -n "$FAKE_TIMES" ] && ls -1tr kernel/main.rs disk-$arch.img target/final-$arch/kernel > "$FAKE_TIMES"
 bad=0; nth=0
 while IFS= read -r c; do
   [ "$FAKE_DROP" = "$c" ] && continue
@@ -1477,6 +1479,32 @@ async fn variant_tests_get_the_built_tree_files_as_their_own_copy() {
         assert_eq!(std::fs::read_to_string(&cached).unwrap(), "init x86_64\n");
     }
     assert_eq!(h.builds(), 1);
+}
+
+/// A script that finds the image older than the kernel refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_images_of_a_test_keep_the_order_of_their_times() {
+    let mut h = Host::new("order", false, None, |c, base| {
+        let times = base.join("times.log");
+        c.env
+            .insert("FAKE_TIMES".into(), times.to_str().unwrap().into());
+    })
+    .await;
+    let planned = h.plan().await.result.planned;
+    let key = h.build().await;
+    let rec = h.cache().lookup(&h.id(&key, None)).unwrap();
+    let place = |p: &str| {
+        let f = rec.files.iter().find(|f| f.path == p).unwrap();
+        f.written.unwrap()
+    };
+    // The list has the image first, the build made the kernel first.
+    assert!(place("target/final-x86_64/kernel") < place("disk-x86_64.img"));
+    let s = h.shard(&key, &planned[..1]);
+    h.run(s).await.completed();
+    assert_eq!(
+        std::fs::read_to_string(h.base.join("times.log")).unwrap(),
+        "kernel/main.rs\ntarget/final-x86_64/kernel\ndisk-x86_64.img\n"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
