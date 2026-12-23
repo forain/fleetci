@@ -1367,6 +1367,9 @@ fn how_an_orphaned_qemu_ended_is_reported() {
     // It ended by itself.
     let (rc, out) = run(&format!("{}\ngone; echo end", start("0.1")));
     assert_eq!((rc, out.as_str()), (Some(0), "end\n"));
+    // It still runs when the harness ends: nobody ended it.
+    let (rc, out) = run(&format!("{}\n{up} echo end", start("4")));
+    assert_eq!((rc, out.as_str()), (Some(0), "end\n"));
     // The harness was stopping it.
     let stop = "sh -c 'kill -SEGV $1; while kill -0 $1 2>/dev/null; do sleep 0.05; done' \
                 driver.py $p stop";
