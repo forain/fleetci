@@ -129,6 +129,10 @@ pub struct Core {
     pub(crate) main_broken: std::sync::Mutex<Vec<String>>,
     /// The merge queue stands, with the reason, as of the last tick.
     pub(crate) queue_stands: std::sync::Mutex<Option<String>>,
+    /// One step of the scheduled tests of main at a time.
+    pub(crate) main_tests: tokio::sync::Mutex<()>,
+    /// Jobs on main that have ended, for that step.
+    pub(crate) main_results: std::sync::Mutex<Vec<crate::engine::types::JobRec>>,
     /// Main as the merge queue last saw it: a copy, for the same reason.
     pub(crate) main_now: std::sync::Mutex<Option<fleet_proto::Sha>>,
     /// What tests read, per commit ([`crate::engine::same`]).
@@ -194,6 +198,8 @@ impl Core {
             main_now: Default::default(),
             test_files: Default::default(),
             queue_stands: Default::default(),
+            main_tests: Default::default(),
+            main_results: Default::default(),
             disks: Default::default(),
             log_lock: Mutex::new(()),
             evidence_lock: Mutex::new(()),
@@ -662,6 +668,12 @@ impl Core {
         }
         if let Err(e) = self.nightly_pump().await {
             tracing::error!("nightly board build step failed: {e:#}");
+        }
+        if let Err(e) = self.drop_superseded_perf().await {
+            tracing::error!("looking for speed tests nobody needs failed: {e:#}");
+        }
+        if let Err(e) = self.main_tests_pump().await {
+            tracing::error!("scheduled tests of main failed: {e:#}");
         }
         // Ages ("last seen") move even when nothing else does.
         self.bump();

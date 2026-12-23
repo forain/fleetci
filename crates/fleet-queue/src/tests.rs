@@ -185,6 +185,7 @@ impl Sim {
     fn finish_with(&mut self, idx: usize, verdict: Verdict, arches: &[Arch]) -> Vec<Action> {
         let job = self.jobs.remove(idx);
         self.feed(Event::JobFinished {
+            blamed: Default::default(),
             base: Default::default(),
             summary: None,
             stage: job.stage,
@@ -712,6 +713,7 @@ fn t2_is_discarded_and_replanned_after_t1_fails() {
     let late = s.q.step(
         1,
         Event::JobFinished {
+            blamed: Default::default(),
             base: Default::default(),
             summary: None,
             stage: t2,
@@ -1048,6 +1050,7 @@ fn flaky_ok_counts_as_passed() {
     s.tick();
     let job = s.jobs.remove(0);
     let acts = s.feed(Event::JobFinished {
+        blamed: Default::default(),
         base: Default::default(),
         summary: None,
         stage: job.stage,
@@ -1409,6 +1412,7 @@ fn a_leg_of_every_batch_comes_first_and_is_in_the_ledger() {
     assert_eq!(view.stages[0].extra_legs, names(&["rpi5-check"]));
     let job = s.jobs.remove(0);
     let acts = s.feed(Event::JobFinished {
+        blamed: Default::default(),
         base: Default::default(),
         stage: job.stage,
         verdict: Verdict::Fail,
@@ -1442,6 +1446,7 @@ fn a_leg_of_every_batch_comes_first_and_is_in_the_ledger() {
 fn fail_with(s: &mut Sim, real: &[&str], base: &[&str], mergeable: &[&str]) -> Vec<Action> {
     let job = s.jobs.remove(0);
     s.feed(Event::JobFinished {
+        blamed: Default::default(),
         stage: job.stage,
         verdict: Verdict::Fail,
         arches: Arch::ALL.to_vec(),
@@ -1526,6 +1531,7 @@ fn lanes_that_may_merge_are_tested_again_without_the_others() {
     assert_eq!(s.jobs[0].lanes, names(&["b"]));
     let job = s.jobs.remove(0);
     let acts = s.feed(Event::JobFinished {
+        blamed: Default::default(),
         stage: job.stage,
         verdict: Verdict::Pass,
         arches: Arch::ALL.to_vec(),
@@ -1694,6 +1700,7 @@ fn what_no_command_of_a_test_leg_explains_is_not_searched() {
         s.tick();
         let job = s.jobs.remove(0);
         s.feed(Event::JobFinished {
+            blamed: Default::default(),
             base: Default::default(),
             summary: None,
             stage: job.stage,
@@ -1733,6 +1740,7 @@ fn a_try_that_fails_of_something_else_blames_nobody() {
     s.finish_with(0, Verdict::Fail, &Arch::ALL);
     let job = s.jobs.remove(0);
     s.feed(Event::JobFinished {
+        blamed: Default::default(),
         base: Default::default(),
         summary: None,
         stage: job.stage,
@@ -1788,6 +1796,7 @@ fn a_state_from_before_the_search_loads() {
     q.remove("searched");
     for slot in q["slots"].as_array_mut().unwrap() {
         slot.as_object_mut().unwrap().remove("suspect");
+        slot.as_object_mut().unwrap().remove("passed_over");
     }
     let back: Queue = serde_json::from_value(v).unwrap();
     assert_eq!(back, s.q);
@@ -1808,4 +1817,271 @@ fn a_suspect_waits_until_the_others_are_through() {
         .map(|(l, _)| l.as_str())
         .collect();
     assert_eq!(whole, ["bc", "xy", "a", "a"]);
+}
+
+#[test]
+fn lanes_that_fail_alone_get_their_strike_without_a_search() {
+    fn fail(s: &mut Sim, lane: &str) {
+        let job = s.jobs.remove(0);
+        s.feed(Event::JobFinished {
+            blamed: [(lane.to_string(), vec!["x86_64: check:seam".to_string()])].into(),
+            base: Default::default(),
+            summary: None,
+            stage: job.stage,
+            verdict: Verdict::Fail,
+            arches: vec![Arch::X86_64],
+            flaky_ok: false,
+            culprit_commands: vec!["x86_64: check:seam".into()],
+        });
+    }
+    for search_culprit in [false, true] {
+        let mut s = Sim::new(QueueConfig {
+            k_min: 4,
+            search_culprit,
+            ..Default::default()
+        });
+        for l in ["a", "b", "c", "d"] {
+            s.add(l, 0);
+        }
+        s.tick();
+        assert_eq!(s.jobs[0].lanes.len(), 4);
+        fail(&mut s, "b");
+        assert_eq!(s.entry("b").strikes, 1);
+        assert_eq!(s.q.culprit_commands("b"), ["x86_64: check:seam"]);
+        assert_eq!(s.q.batch_size(), 4);
+        // The others go on at once, with everything; then it alone.
+        assert_eq!(s.jobs[0].lanes, ["a", "c", "d"]);
+        assert!(s.jobs[0].only.is_empty());
+        s.finish(0);
+        s.tick();
+        assert_eq!(s.jobs[0].lanes, ["b"]);
+        fail(&mut s, "b");
+        assert_eq!(s.state("b"), EntryState::Removed);
+        for l in ["a", "c", "d"] {
+            assert_eq!((s.state(l), s.entry(l).strikes), (EntryState::Merged, 0));
+        }
+    }
+}
+
+/// A server from before the search would take a try for a whole test and
+/// merge what passes: it must not be able to read the state.
+#[test]
+fn a_try_is_stored_so_that_older_servers_refuse_it() {
+    let mut s = searching(&["a", "b"], 2);
+    s.tick();
+    s.finish_with(0, Verdict::Fail, &Arch::ALL);
+    assert!(!s.jobs[0].only.is_empty());
+    let v = serde_json::to_value(&s.q).unwrap();
+    let old = ["planned", "testing", "passed", "failed", "discarded"];
+    let state = v["stages"][0]["state"].as_str().unwrap();
+    assert!(!old.contains(&state), "{state}");
+    // Clients are told what they know.
+    assert_eq!(s.stages()[0].1, StageState::Testing);
+}
+
+#[test]
+fn a_suspect_waits_for_a_few_batches_only() {
+    let mut s = searching(&["bad", "a"], 2);
+    s.bad.insert("bad".into());
+    s.tick();
+    s.finish(0); // the batch
+    s.finish(0); // [bad] is the culprit
+    let mut order = Vec::new();
+    for i in 0..12 {
+        // There is always more to do.
+        s.add(&format!("x{i}"), 0);
+        s.add(&format!("y{i}"), 0);
+        s.tick();
+        order.push(s.jobs[0].lanes.join(" "));
+        s.finish(0);
+        if s.state("bad") == EntryState::Removed {
+            break;
+        }
+    }
+    let at: Vec<usize> = (0..order.len()).filter(|i| order[*i] == "bad").collect();
+    assert_eq!(at, [4, 8], "{order:?}");
+}
+
+#[test]
+fn a_suspect_of_higher_priority_does_not_wait() {
+    let mut s = searching(&["a"], 2);
+    s.add("bad", 0);
+    s.bad.insert("bad".into());
+    s.tick();
+    s.finish(0);
+    while s.jobs[0].lanes.contains(&"bad".to_string()) || !s.jobs[0].only.is_empty() {
+        s.finish(0);
+    }
+    s.feed(Event::SetPriority {
+        lane: "bad".into(),
+        priority: 5,
+    });
+    s.add("x", 0);
+    s.finish(0);
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, ["bad"]);
+}
+
+#[test]
+fn a_new_commit_is_under_no_suspicion() {
+    let mut s = searching(&["bad", "a"], 2);
+    s.bad.insert("bad".into());
+    s.tick();
+    s.finish(0);
+    s.finish(0);
+    assert_eq!(s.jobs[0].lanes, ["a"]);
+    s.bad.clear();
+    s.add("x", 0);
+    let mut e = new_entry("bad", 0);
+    e.sha = sha(9000);
+    e.branch_tip = Some(sha(9000));
+    s.feed(Event::Add(e));
+    s.finish(0);
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, ["bad", "x"]);
+}
+
+// ----- what a failed batch leaves ------------------------------------------
+
+fn waiting_groups(s: &Sim) -> Vec<(Vec<String>, i32)> {
+    let groups = s.q.view().groups;
+    groups.into_iter().map(|g| (g.lanes, g.priority)).collect()
+}
+
+fn why(s: &Sim) -> String {
+    let train = s.q.view().train.expect("a batch is tested");
+    train.stages[0].why.clone().expect("it says why")
+}
+
+/// a..d (priority 28, 28, 27, 27) in one batch that has just failed; before
+/// its verdict `urgent` was queued.
+fn halved(urgent: &[(&str, i32)]) -> Sim {
+    let cfg = QueueConfig {
+        k_min: 4,
+        ..Default::default()
+    };
+    let mut s = Sim::new(cfg);
+    s.bad.insert("d".into());
+    for (l, p) in [("a", 28), ("b", 28), ("c", 27), ("d", 27)] {
+        s.add(l, p);
+    }
+    s.tick();
+    assert_eq!(s.jobs[0].lanes, ["a", "b", "c", "d"]);
+    for (l, p) in urgent {
+        s.add(l, *p);
+    }
+    s.finish(0);
+    s
+}
+
+#[test]
+fn a_lane_above_the_halves_goes_first_and_the_halves_stay_together() {
+    let mut s = halved(&[("low", 27), ("same", 28), ("fix", 31), ("next", 29)]);
+    assert_eq!(s.jobs[0].lanes, ["fix", "next"]);
+    assert_eq!(
+        why(&s),
+        "priority 31 goes before what a failed batch left (28)"
+    );
+    let two = |a: &str, b: &str, p| (vec![a.to_string(), b.to_string()], p);
+    assert_eq!(waiting_groups(&s), [two("a", "b", 28), two("c", "d", 27)]);
+    s.finish(0);
+    assert_eq!(s.jobs[0].lanes, ["a", "b"], "no lane is above it any more");
+    assert_eq!(why(&s), "left from a failed batch, priority 28");
+    s.finish(0);
+    // `same` is above what is left now.
+    assert_eq!(s.jobs[0].lanes, ["same"]);
+    s.finish(0);
+    assert_eq!(s.jobs[0].lanes, ["c", "d"]);
+    s.finish(0);
+    assert_eq!(s.jobs[0].lanes, ["c"]);
+    s.finish(0);
+    s.finish(0);
+    assert!(waiting_groups(&s).is_empty());
+}
+
+#[test]
+fn a_higher_priority_for_one_lane_moves_its_whole_group() {
+    let mut s = halved(&[("fix", 31)]);
+    assert_eq!(s.jobs[0].lanes, ["fix"]);
+    s.feed(Event::SetPriority {
+        lane: "d".into(),
+        priority: 30,
+    });
+    s.finish(0);
+    assert_eq!(s.jobs[0].lanes, ["c", "d"]);
+}
+
+#[test]
+fn a_lane_that_is_removed_and_queued_again_is_on_its_own() {
+    for remove in [true, false] {
+        let mut s = halved(&[("fix", 31)]);
+        for l in ["a", "b"] {
+            if remove {
+                s.feed(Event::Remove {
+                    lane: l.into(),
+                    reason: "test".into(),
+                    by: "tester".into(),
+                });
+            }
+            s.add(l, 5);
+        }
+        let left = (vec!["c".to_string(), "d".to_string()], 27);
+        assert_eq!(waiting_groups(&s), [left], "removed first: {remove}");
+        s.finish(0);
+        assert_eq!(s.jobs[0].lanes, ["c", "d"]);
+        // Also while its group is being tested.
+        s.feed(Event::Remove {
+            lane: "c".into(),
+            reason: "test".into(),
+            by: "tester".into(),
+        });
+        s.add("c", 1);
+        assert_eq!(s.jobs.last().unwrap().lanes, ["d"]);
+    }
+}
+
+#[test]
+fn a_search_ends_with_a_lane_that_leaves_the_queue() {
+    let cfg = QueueConfig {
+        k_min: 4,
+        search_culprit: true,
+        ..Default::default()
+    };
+    let mut s = Sim::new(cfg);
+    s.bad.insert("d".into());
+    for l in ["a", "b", "c", "d"] {
+        s.add(l, 0);
+    }
+    s.tick();
+    s.finish(0);
+    assert_eq!(s.jobs.last().unwrap().lanes, ["a", "b"], "the first try");
+    assert!(why(&s).starts_with("looks for the lane that fails"));
+    s.feed(Event::Remove {
+        lane: "d".into(),
+        reason: "test".into(),
+        by: "tester".into(),
+    });
+    s.add("d", 0);
+    let job = s.jobs.last().unwrap();
+    assert_eq!((job.lanes.len(), job.only.len()), (2, 0), "whole suite");
+    let rest: Vec<String> = waiting_groups(&s).into_iter().flat_map(|g| g.0).collect();
+    assert_eq!(rest, ["c"], "d is on its own");
+}
+
+#[test]
+fn a_group_without_lanes_does_not_hold_up_the_train() {
+    let mut s = halved(&[("x", 1), ("y", 1), ("z", 1), ("u", 1), ("v", 1)]);
+    // As an older version may have stored it.
+    let mut stored = serde_json::to_value(&s.q).unwrap();
+    let groups = stored["bisect"].as_array_mut().unwrap();
+    groups.push(serde_json::json!([]));
+    groups.push(serde_json::json!(["long-gone"]));
+    s.q = serde_json::from_value(stored).unwrap();
+    s.bad.clear();
+    s.depth = 2;
+    while !waiting_groups(&s).is_empty() || s.jobs[0].lanes == ["c", "d"] {
+        s.finish(0);
+    }
+    s.tick();
+    assert_eq!(s.jobs.len(), 2, "one batch on top of the other");
 }

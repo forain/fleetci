@@ -499,6 +499,7 @@ impl Worker {
                         artifact: None,
                         how: None,
                         copy_failed: None,
+                        failed_checks: vec![],
                         perf: None,
                     };
                     self.outbox

@@ -40,6 +40,11 @@ pub struct QueueEntry {
 pub enum StageState {
     Planned,
     Testing,
+    /// Testing, in the search for the culprit of a failed batch: a pass merges
+    /// nothing. Only in the stored queue, and a state of its own so that a
+    /// server that knows no search refuses it instead of merging. A view says
+    /// `Testing`.
+    Searching,
     Passed,
     Failed,
     /// An earlier stage failed, so this speculative result is void.
@@ -60,6 +65,17 @@ pub struct TrainStage {
     /// The checks the batch needs besides both architectures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_legs: Vec<String>,
+    /// Why these lanes and not others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// Lanes of a failed batch that are still to be tested together.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueGroup {
+    pub lanes: Vec<String>,
+    /// The highest of its lanes: a waiting lane above it goes first.
+    pub priority: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,4 +91,7 @@ pub struct QueueView {
     pub batch_size: u32,
     pub entries: Vec<QueueEntry>,
     pub train: Option<TrainView>,
+    /// In the order in which they are tested.
+    #[serde(default)]
+    pub groups: Vec<QueueGroup>,
 }

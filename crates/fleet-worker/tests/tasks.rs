@@ -943,6 +943,72 @@ async fn an_unknown_or_empty_suite_fails_the_plan() {
     assert!(d.log.contains("lists no commands"), "{}", d.log);
 }
 
+/// Fails when `kernel/main.rs` or `notes.txt` says "seam".
+const SEAM_SH: &str = r#"#!/bin/sh
+echo counting
+grep -h seam kernel/main.rs notes.txt && { echo "seam: 20 (expect 22)"; exit 1; }
+exit 0
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quick_check_fails_the_plan_and_names_the_lane() {
+    let mut h = Host::desk().await;
+    let m = h.mirror();
+    write(&m.join("scripts/seam.sh"), SEAM_SH, true);
+    write(&m.join("notes.txt"), "ok\n", false);
+    let base = commit(&m, "a check");
+    let branch = |name: &str, from: &str, file: &str, text: &str| {
+        git(&m, &["checkout", "-q", "-b", name, from]);
+        write(&m.join(file), text, false);
+        commit(&m, name)
+    };
+    let merge = |lanes: &[&str]| {
+        git(&m, &["checkout", "-q", "--detach", &base]);
+        for l in lanes {
+            git(&m, &["merge", "-q", "--no-ff", "-m", "merge", l]);
+        }
+        git(&m, &["rev-parse", "HEAD"])
+    };
+    let good = branch("good", &base, "x.txt", "fine\n");
+    let bad = branch("bad", &base, "kernel/main.rs", "seam\n");
+    let fine = merge(&[&good]);
+    let tip = merge(&[&good, &bad]);
+    // Main is broken, `repair` mends it and `other` does not.
+    let broken = branch("broken", &base, "notes.txt", "seam\n");
+    let repair = branch("repair", &broken, "notes.txt", "ok\n");
+    let other = branch("other", &broken, "y.txt", "y\n");
+    git(&m, &["checkout", "-q", "main"]);
+
+    let plan = async |h: &mut Host, sha: &str, base: &str, lanes: &[&str]| {
+        h.sha = sha.to_string();
+        let mut s = h.spec(TaskKind::Plan);
+        let checks = "scripts/seam.sh scripts/not-there.sh";
+        s.env.insert(ENV_QUICK_CHECKS.into(), checks.into());
+        s.env.insert(ENV_BASE.into(), base.into());
+        s.env.insert(ENV_LANES.into(), lanes.join(" "));
+        h.run(s).await
+    };
+    let d = plan(&mut h, &fine, &base, &[&good]).await;
+    assert_eq!(d.result.rc, Some(0), "{}", d.log);
+    assert!(d.log.contains("not-there.sh: this commit does not have it"));
+    assert!(!d.log.contains("on the base"), "{}", d.log);
+
+    let d = plan(&mut h, &tip, &base, &[&good, &bad]).await;
+    d.completed();
+    assert_eq!(d.result.rc, Some(4), "{}", d.log);
+    let f = &d.result.failed_checks;
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].check, "scripts/seam.sh");
+    assert_eq!(f[0].lines, ["counting", "seam", "seam: 20 (expect 22)"]);
+    assert!(!f[0].on_base);
+    assert_eq!(f[0].lanes, [Sha::new(bad)]);
+
+    let d = plan(&mut h, &other, &broken, &[&other, &repair]).await;
+    let f = &d.result.failed_checks;
+    assert!(f[0].on_base, "{}", d.log);
+    assert_eq!(f[0].lanes, [Sha::new(other)]);
+}
+
 // ---- build
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

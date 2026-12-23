@@ -31,6 +31,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/", get(fleet_page))
         .route("/events", get(events_page))
         .route("/flow", get(flow_page))
+        .route("/tests", get(tests_page))
         .route("/jobs", get(jobs_page))
         .route("/jobs/{id}", get(job_page))
         .route("/jobs/{id}/logs/{task}", get(log_page))
@@ -185,6 +186,13 @@ async fn job_input(core: &Core, id: &JobId) -> Result<JobPageInput, ApiFail> {
 async fn flow_page(State(core): State<Arc<Core>>) -> Response {
     match core.flow_report(24).await {
         Ok(r) => page(fleet_web::flow_page(&r)),
+        Err(e) => ApiFail::internal(format!("{e:#}")).into_response(),
+    }
+}
+
+async fn tests_page(State(core): State<Arc<Core>>) -> Response {
+    match core.main_tests_view().await {
+        Ok(list) => page(fleet_web::tests_page(&list, core.now())),
         Err(e) => ApiFail::internal(format!("{e:#}")).into_response(),
     }
 }

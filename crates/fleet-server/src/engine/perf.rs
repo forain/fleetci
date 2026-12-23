@@ -52,6 +52,9 @@ pub struct PerfSettings {
     /// A machine is kept from other work for at most this long before the
     /// measurement starts.
     pub drain_max_s: i64,
+    /// Drop a waiting speed test whose lane has moved on to another commit
+    /// or is gone. One that measures already goes on.
+    pub drop_superseded: bool,
 }
 
 impl Default for PerfSettings {
@@ -60,6 +63,7 @@ impl Default for PerfSettings {
             limit: fleet_perf::LIMIT,
             max_s: 3 * 3600,
             drain_max_s: 2700,
+            drop_superseded: false,
         }
     }
 }
@@ -255,6 +259,62 @@ impl Core {
             let find = move || git.branch_of(&prefix, &sha);
             meta.lane = tokio::task::spawn_blocking(find).await.unwrap_or(None);
         }
+    }
+
+    /// Cancels waiting speed tests of commits their lanes have left behind.
+    pub async fn drop_superseded_perf(&self) -> Result<()> {
+        if !self.cfg.perf.drop_superseded {
+            return Ok(());
+        }
+        let Ok(git) = self.git() else {
+            return Ok(());
+        };
+        let waiting: Vec<(JobId, String, fleet_proto::Sha)> = {
+            let eng = self.engine.lock().await;
+            let measures = |j: &JobRec| {
+                j.tasks
+                    .values()
+                    .any(|t| t.spec.kind == TaskKind::PerfRun && t.is_active())
+            };
+            eng.jobs
+                .values()
+                .filter(|j| j.job.spec.kind == JobKind::Perf && !measures(j))
+                // Only what is known to be the lane's own commit.
+                .filter(|j| j.job.spec.lane.is_none() || j.job.spec.lane == j.meta.lane)
+                .filter_map(|j| {
+                    Some((
+                        j.job.id.clone(),
+                        j.meta.lane.clone()?,
+                        j.job.spec.sha.clone(),
+                    ))
+                })
+                .collect()
+        };
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let prefix = self.cfg.queue.lane_ref_prefix.clone();
+        let gone = tokio::task::spawn_blocking(move || {
+            let mut gone = Vec::new();
+            for (job, lane, sha) in waiting {
+                // A lane name that is no branch (a card key) says nothing.
+                match git.rev_parse(&format!("{prefix}{lane}"))? {
+                    Some(tip) if tip != sha && git.is_ancestor(&sha, &tip)? => {
+                        gone.push((job, format!("its lane {lane} is at {} now", tip.short())))
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::Ok(gone)
+        })
+        .await??;
+        for (job, why) in gone {
+            // It may have ended since.
+            if let Err(e) = self.cancel_job(&job, "scheduler", true, &why).await {
+                tracing::info!("{job} is not dropped: {e}");
+            }
+        }
+        Ok(())
     }
 
     /// Takes the speed tests further.

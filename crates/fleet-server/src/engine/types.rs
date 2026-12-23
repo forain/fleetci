@@ -127,6 +127,9 @@ pub struct Leg {
     /// Lanes that could merge in spite of all of `on_base`.
     #[serde(default)]
     pub mergeable: Vec<String>,
+    /// Queue batches: lanes that fail by themselves, and of what.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blamed: BTreeMap<String, Vec<String>>,
 }
 
 impl Leg {
@@ -152,6 +155,7 @@ impl Leg {
             base: None,
             on_base: Vec::new(),
             mergeable: Vec::new(),
+            blamed: BTreeMap::new(),
             awaits: BTreeMap::new(),
             same_as: None,
             perf: None,

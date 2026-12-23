@@ -2117,6 +2117,7 @@ impl Sim {
             artifact: None,
             how: None,
             copy_failed: None,
+            failed_checks: vec![],
             perf: None,
         };
         let report = ShardReport::from_task(&spec, &result);
@@ -2425,6 +2426,7 @@ impl Sim {
             culprits.sort();
             culprits.dedup();
             self.queue_inbox.push_back(Event::JobFinished {
+                blamed: Default::default(),
                 base: Default::default(),
                 summary: None,
                 stage,

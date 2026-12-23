@@ -32,7 +32,7 @@ use crate::store::{self, ArtifactStore, HttpStore, HttpStoreCfg, StoreError};
 use crate::workspace::{CacheNeed, LineObserver, PrepareError, SendError, TaskHooks, Workspace};
 use fleet_proto::{
     Arch, ArtifactFile, ArtifactKind, ArtifactRecord, BuildKey, CommandStatus, InfraCause,
-    KeyInput, MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec, ENV_COMPARE,
+    KeyInput, MachineId, MachinePolicy, PlannedCommand, TaskKind, TaskSpec, ENV_BASE, ENV_COMPARE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -483,6 +483,9 @@ pub struct RunnerReport {
     /// Speed tests: the boots.
     #[serde(default)]
     pub perf: Option<fleet_proto::PerfSamples>,
+    /// Plans: the quick checks that failed.
+    #[serde(default)]
+    pub failed_checks: Vec<fleet_proto::FailedCheck>,
 }
 
 impl RunnerReport {
@@ -734,6 +737,9 @@ type Fail = (InfraCause, String);
 fn other(detail: impl Into<String>) -> Fail {
     (InfraCause::Other, detail.into())
 }
+
+/// Longer than this no quick check may take.
+const QUICK_CHECK_MAX: Duration = Duration::from_secs(300);
 
 fn say(msg: impl AsRef<str>) {
     let out = std::io::stdout();
@@ -1601,6 +1607,162 @@ impl Runner {
         }
     }
 
+    // ---- quick checks
+
+    fn words(&self, env: &str) -> Vec<String> {
+        let v = self.tf.spec.env.get(env);
+        v.map(|s| s.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// Runs the build's own quick checks before anything is built. False
+    /// when one fails; for a queue batch the report then says with which of
+    /// its lanes, each merged onto the base alone, and whether the base
+    /// itself is at fault.
+    fn quick_checks(&mut self, tree: &Path) -> Result<bool, Fail> {
+        let mut failed = Vec::new();
+        for check in self.words(fleet_proto::ENV_QUICK_CHECKS) {
+            match self.quick_check(tree, &check)? {
+                None => say(format!("quick check {check}: this commit does not have it")),
+                Some((true, _)) => say(format!("quick check {check}: ok")),
+                Some((false, lines)) => failed.push(fleet_proto::FailedCheck {
+                    check,
+                    lines,
+                    on_base: false,
+                    lanes: Vec::new(),
+                }),
+            }
+        }
+        if failed.is_empty() {
+            return Ok(true);
+        }
+        if let Some(base) = self.tf.spec.env.get(ENV_BASE).cloned() {
+            let lanes = self.words(fleet_proto::ENV_LANES);
+            if let Err(why) = self.whose(&base, &lanes, &mut failed) {
+                say(format!("note: no lane is named for it: {why}"));
+                for f in &mut failed {
+                    f.on_base = false;
+                    f.lanes.clear();
+                }
+            }
+        }
+        for f in &failed {
+            say(format!("plan FAILED: {}: {}", f.check, f.lines.join(" | ")));
+        }
+        self.report.failed_checks = failed;
+        Ok(false)
+    }
+
+    /// One check in a tree: whether it passed, and its last lines. `None`:
+    /// the tree does not have it.
+    fn quick_check(&self, tree: &Path, check: &str) -> Result<Option<(bool, Vec<String>)>, Fail> {
+        let script = tree.join(check);
+        let plain = Path::new(check)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain {
+            return Err(other(format!(
+                "quick check {check:?} is not a path in the tree"
+            )));
+        }
+        if !script.is_file() {
+            return Ok(None);
+        }
+        let mut cmd = Command::new(&script);
+        cmd.current_dir(tree);
+        self.child_env(&mut cmd, &self.run_id("-quick"));
+        let piped = spawn_piped(cmd).map_err(|e| {
+            other(format!(
+                "cannot start the quick check {check}: {}",
+                e.kind()
+            ))
+        })?;
+        let mut lines = std::collections::VecDeque::new();
+        let t0 = Instant::now();
+        let (rc, stopped) = piped.run(
+            None,
+            |l| {
+                if !l.trim().is_empty() {
+                    lines.push_back(l.chars().take(300).collect::<String>());
+                    if lines.len() > 6 {
+                        lines.pop_front();
+                    }
+                }
+            },
+            || (t0.elapsed() > QUICK_CHECK_MAX).then(|| "too slow".to_string()),
+        );
+        if stopped.is_some() {
+            return Err(other(format!(
+                "the quick check {check} ran for more than {} s",
+                QUICK_CHECK_MAX.as_secs()
+            )));
+        }
+        Ok(Some((rc == 0, lines.into())))
+    }
+
+    /// Runs the failed checks on the base and on each lane merged onto it.
+    fn whose(
+        &self,
+        base: &str,
+        lanes: &[String],
+        failed: &mut [fleet_proto::FailedCheck],
+    ) -> Result<(), String> {
+        let mirror = expand_home(&self.tf.cfg.mirror);
+        let dir = self.tf.workspace.join("quick-checks");
+        let index = self.tf.workspace.join("quick-checks.index");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // One tree for all: only what differs from the last one is written.
+        let fill = |tree: &str| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&mirror)
+                .arg("--work-tree")
+                .arg(&dir)
+                .args(["read-tree", "--reset", "-u", tree])
+                .env("GIT_INDEX_FILE", &index)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("cannot run git: {}", e.kind()))?;
+            match out.status.success() {
+                true => Ok(()),
+                false => Err(format!(
+                    "git read-tree: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+            }
+        };
+        let ask = |check: &str| {
+            let r = self.quick_check(&dir, check).map_err(|(_, d)| d)?;
+            Ok::<bool, String>(r.is_some_and(|(ok, _)| !ok))
+        };
+        say(format!(
+            "the same on the base {}",
+            &base[..10.min(base.len())]
+        ));
+        fill(&format!("{base}^{{tree}}"))?;
+        for f in failed.iter_mut() {
+            f.on_base = ask(&f.check)?;
+        }
+        for lane in lanes {
+            // The batch's merge went through, so this one can only fail for
+            // a git that is too old.
+            let out = buildkey::git(&mirror, &["merge-tree", "--write-tree", base, lane])?;
+            let text = String::from_utf8_lossy(&out);
+            let tree = text.lines().next().unwrap_or("").trim();
+            say(format!(
+                "the same on the base with {} alone",
+                &lane[..10.min(lane.len())]
+            ));
+            fill(tree)?;
+            for f in failed.iter_mut() {
+                if ask(&f.check)? {
+                    f.lanes.push(fleet_proto::Sha::new(lane.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     // ---- plan
 
     fn plan(&mut self) -> Result<i32, Fail> {
@@ -1608,6 +1770,12 @@ impl Runner {
         self.key(&tree)?;
         if self.tf.spec.env.contains_key(fleet_proto::ENV_KEY_ONLY) {
             return Ok(0);
+        }
+        if !self.quick_checks(&tree)? {
+            return Ok(4);
+        }
+        if self.tf.spec.env.contains_key(fleet_proto::ENV_LIST_SUITES) {
+            return self.all_suites(&tree);
         }
         let asked: Vec<String> = self
             .tf
@@ -1728,6 +1896,63 @@ impl Runner {
                 apart.join(", ")
             ));
         }
+        self.report.planned = planned;
+        Ok(0)
+    }
+
+    /// Every suite the harness has, each with all of its commands.
+    fn all_suites(&mut self, tree: &Path) -> Result<i32, Fail> {
+        // There is no list mode for suites; the harness names them all when
+        // it is asked for one it does not have.
+        let mut cmd = self.harness_cmd(tree, "fleet-list", &["--suite".into(), "?".into()], false);
+        cmd.arg("--list").stdin(std::process::Stdio::null());
+        self.child_env(&mut cmd, &self.run_id("-list"));
+        let out = cmd
+            .output()
+            .map_err(|e| other(format!("cannot start the harness: {}", e.kind())))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some((_, known)) = text
+            .lines()
+            .find(|l| l.starts_with("unknown suite"))
+            .and_then(|l| l.split_once("known: "))
+        else {
+            say("plan FAILED: the harness does not name its suites");
+            return Ok(3);
+        };
+        let arch_only = self.arch_only(tree).unwrap_or_default();
+        let mut planned = Vec::new();
+        for suite in known.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let cmds = match self.list(tree, &["--suite".to_string(), suite.to_string()]) {
+                Ok(c) => c,
+                Err((_, why)) => {
+                    say(format!("note: suite {suite} is left out: {why}"));
+                    continue;
+                }
+            };
+            let mut seen = BTreeSet::new();
+            for name in cmds {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let script = name
+                    .strip_prefix("host:")
+                    .and_then(|r| r.split_whitespace().next());
+                let not_applicable = script
+                    .and_then(|s| arch_only.get(s))
+                    .filter(|a| a.as_str() != self.arch())
+                    .map(|a| format!("{a} only"));
+                planned.push(PlannedCommand {
+                    not_applicable,
+                    repeat: 1,
+                    self_boots: false,
+                    needs_cargo: false,
+                    boot_group: suite.to_string(),
+                    suite: suite.to_string(),
+                    name,
+                });
+            }
+        }
+        say(format!("listed {} commands", planned.len()));
         self.report.planned = planned;
         Ok(0)
     }

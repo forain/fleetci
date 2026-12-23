@@ -698,6 +698,7 @@ impl Db {
                     command,
                     arch: a,
                     hosts: Vec::new(),
+                    never: Vec::new(),
                 })
                 .hosts
                 .push(HostTries {
@@ -720,6 +721,55 @@ impl Db {
             )
         });
         Ok(out)
+    }
+
+    /// Tries and failures of one command per machine since `since`, and the
+    /// jobs in which it failed there and passed on another machine.
+    pub async fn tries_of_command(
+        &self,
+        command: &str,
+        arch: Arch,
+        since: Ts,
+    ) -> Result<Vec<(HostTries, Vec<String>)>> {
+        let rows = sqlx::query(
+            "SELECT c.ran_host,
+                    SUM(c.prior_failures + (c.status IN ('fail', 'timeout'))),
+                    SUM(c.prior_failures + 1)
+             FROM commands c JOIN tasks t ON c.task_id = t.id
+             WHERE c.name = ?1 AND t.arch = ?2 AND t.created >= ?3 AND t.kind = 'test-shard'
+               AND c.status IN ('ok', 'fail', 'timeout') AND c.ran_host <> ''
+               AND json_extract(t.meta, '$.taken_from') IS NULL
+             GROUP BY 1 ORDER BY 1",
+        )
+        .bind(command)
+        .bind(arch.as_str())
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        let jobs = sqlx::query(
+            "SELECT DISTINCT machine, job_id FROM flakes
+             WHERE command = ?1 AND arch = ?2 AND ts >= ?3 AND machine IS NOT NULL",
+        )
+        .bind(command)
+        .bind(arch.as_str())
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        let jobs: Vec<(String, String)> = jobs.iter().map(|r| (r.get(0), r.get(1))).collect();
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let machine: String = r.get(0);
+                let mine = jobs.iter().filter(|(m, _)| *m == machine);
+                let mine = mine.map(|(_, j)| j.clone()).collect();
+                let h = HostTries {
+                    machine: MachineId::new(machine),
+                    failures: r.get::<i64, _>(1) as u32,
+                    tries: r.get::<i64, _>(2) as u32,
+                };
+                (h, mine)
+            })
+            .collect())
     }
 
     // ---------------------------------------------------------- build keys

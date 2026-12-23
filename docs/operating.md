@@ -187,6 +187,9 @@ must be its tip. The message becomes the merge commit's.
    fails there too is main's fault: no lane gets a strike, and the event `queue.base-broken` names
    it. Otherwise the batch is halved and each half is tested, until a lane fails alone. That is a
    strike; after `max_strikes` (2) the lane is removed. New commits need `fleet queue add` again.
+   The halves keep their place by priority: a waiting lane above the highest of a half goes first.
+   `fleet queue` lists what is left of failed batches and why the present batch was chosen. A lane
+   that is removed, or added again, no longer belongs to its half.
 5. After 3 clean batches *K* doubles, up to `k_max`; after a failure it falls back to `k_min`.
    `fleet queue batch-size 6` fixes it, `auto` gives it back.
 
@@ -242,7 +245,36 @@ While a machine is emptied and measured it does nothing else, so:
 - INCONCLUSIVE again and again is the machine (heat, a running desktop session) or the command (too
   short). More `--pairs` helps against noise, not against drift.
 
+## Tests that no batch runs
+
+The merge queue runs only some suites, so that a merge does not take hours. With
+`main_tests.every_hours` the others are run on main by themselves:
+
+- FleetCI asks the harness for all its suites and runs those with a test that no batch runs, the
+  longest untested first.
+- They use machines with nothing else to do and give them back at once. A suite that has waited
+  twice as long as it should also runs beside other work, one at a time.
+- Suites that need something special get it from `[[main_tests.options]]`: a kernel configuration, a
+  switch of the harness, only machines that have a GPU. `leave_out` names what cannot run here.
+- A failure counts against main if the suite has passed on that machine before, or if it fails on two
+  machines. Then there is an alert. Lanes and the queue are not touched.
+
+The page Tests and `fleet tests` show every test with the time since it last passed on main;
+`fleet tests --older 7` shows what needs a look. Tests that have not passed for `alert_days` raise an
+alert.
+
 ## Backup and recovery
+
+**Going back to an older version**: while the queue looks for the lane at fault in a failed batch, a
+server older than 0.2.24 cannot read the queue's state and says so. Pause the queue and let the search
+end first, or go forward again. An older server also refuses settings it does not know: take
+`[main_tests]`, `tasks.quick_checks` and `perf.drop_superseded` out of `server.toml` before.
+
+**Switching on what is new**: update the server, then all workers, then set `tasks.quick_checks` and
+`main_tests.every_hours`. An older worker ignores both.
+
+**Coming from 0.2.23**: look for a batch in testing whose job has already finished. The update does not
+free it; remove one of its lanes and add it again.
 
 Back up the database, `server.toml` and `ca/`. The database can be copied while the server runs, but
 never with `cp`: part of it is in `fleet.db-wal`.
@@ -336,3 +368,6 @@ On the start page, in `fleet status` and in `fleet events --type alert`.
 | `alert.queue-stands` | no progress for half an hour | `fleet flow` |
 | `alert.queue-checkout` | main moved, the files of the checkout did not | run the command in the alert |
 | `alert.server-disk` | the server's disk fills up | make room |
+| `alert.main-test` | a suite outside the queue's run fails on main | the job named there |
+| `alert.main-tests-stale` | tests that have not passed on main for `alert_days` | `fleet tests --older 7` |
+| `alert.never-passes` | in two jobs or more a test failed at every try on all machines of a class, and passed elsewhere at the same commits: not a flaky test | install what it needs there, or a `[[skip]]` for that machine |

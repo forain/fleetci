@@ -190,7 +190,7 @@ impl Core {
     }
 
     /// Ends a job whose leg `cause` has failed, if other legs still run.
-    async fn fail_fast(&self, eng: &mut Engine, job: &JobId, cause: &str) -> Result<()> {
+    pub(super) async fn fail_fast(&self, eng: &mut Engine, job: &JobId, cause: &str) -> Result<()> {
         let Some(rec) = eng.jobs.get_mut(job) else {
             return Ok(()); // it was the last leg
         };
@@ -368,6 +368,8 @@ impl Core {
                 }
             }
         }
+        out.extend(self.main_test_alerts().await.unwrap_or_default());
+        out.extend(self.never_alerts().await.unwrap_or_default());
         if self.cfg.queue.rpi5_nightly_hours == 0 {
             return out;
         }

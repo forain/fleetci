@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Tests · FleetCI{% endblock %}
+{% block main %}
+{% if rows.is_empty() %}<p class="empty">Nothing is known yet. The scheduled run of main's tests is off (<span class="mono">main_tests.every_hours</span>) or has not listed them.</p>{% else %}
+<p class="summary">{{ all }} tests of main · {{ never }} never passed · {{ old }} not for more than 7 days · {{ other }} do not apply or are left out</p>
+<div class="scroll"><table class="events"><thead><tr><th>Test</th><th>Suite</th><th>Arch</th><th>Passed</th><th>Ran</th><th>Last result</th><th>Run by</th><th></th></tr></thead><tbody>
+{% for r in rows %}<tr{% if !r.t.applies %} class="dim"{% endif %}><td class="cmd mono">{{ r.t.command }}</td><td>{{ r.t.suite }}</td><td>{{ r.t.arch.as_str() }}</td><td class="num">{{ r.passed }}</td><td class="num">{{ r.ran }}</td><td>{% if r.t.result != "" %}<span class="pill {{ r.class }}">{{ r.t.result }}</span>{% endif %}{% if let Some(j) = r.t.job %} <a href="/jobs/{{ j }}">{{ j }}</a>{% endif %}</td><td>{% if r.t.in_queue %}queue{% else %}schedule{% endif %}{% if let Some(j) = r.t.running %}, <a href="/jobs/{{ j }}">now</a>{% endif %}</td><td class="detail">{% if let Some(n) = r.t.note %}{{ n }}{% endif %}</td></tr>
+{% endfor %}</tbody></table></div>{% endif %}
+{% endblock %}
+{% block script %}<script>document.getElementById("conn").textContent = "as of loading";</script>{% endblock %}

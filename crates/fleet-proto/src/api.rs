@@ -171,11 +171,20 @@ pub struct MachineFlakes {
     pub command: String,
     pub arch: Arch,
     pub hosts: Vec<HostTries>,
+    /// Machines of a class on which it has not passed at all, while other
+    /// machines passed it at the same commits: no flaky test, but a machine
+    /// that lacks something, or a fault that shows only there.
+    #[serde(default)]
+    pub never: Vec<MachineId>,
 }
 
 impl MachineFlakes {
     /// `fails on pi2 only`, when others tried it and it never failed there.
     pub fn pattern(&self) -> String {
+        if !self.never.is_empty() {
+            let names: Vec<&str> = self.never.iter().map(|m| m.as_str()).collect();
+            return format!("never passes on {}", names.join(", "));
+        }
         let bad: Vec<&HostTries> = self.hosts.iter().filter(|h| h.failures > 0).collect();
         match bad[..] {
             [one] if self.hosts.len() > 1 => format!("fails on {} only", one.machine),
@@ -184,6 +193,27 @@ impl MachineFlakes {
             _ => format!("fails on {} of {} machines", bad.len(), self.hosts.len()),
         }
     }
+}
+
+/// A test of main and its age (`GET /main-tests`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MainTestView {
+    pub arch: Arch,
+    pub suite: String,
+    pub command: String,
+    /// A batch of the merge queue runs it.
+    pub in_queue: bool,
+    /// When it last ran on main, and when it last passed there.
+    pub last_run: Option<Ts>,
+    pub last_pass: Option<Ts>,
+    /// `passed`, `failed`, `skipped`, or nothing.
+    pub result: String,
+    pub job: Option<JobId>,
+    /// The job that runs its suite now.
+    pub running: Option<JobId>,
+    /// False for what is not run on this architecture, or left out.
+    pub applies: bool,
+    pub note: Option<String>,
 }
 
 /// Counts over the planned commands of a leg or a job.

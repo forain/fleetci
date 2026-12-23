@@ -216,6 +216,7 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
         artifact: None,
         how: None,
         copy_failed: None,
+        failed_checks: vec![],
         perf: None,
     };
     match spec.kind {

@@ -427,6 +427,7 @@ impl Core {
             artifact: None,
             how: None,
             copy_failed: None,
+            failed_checks: vec![],
             perf: None,
         });
         if let (Some(r), Some(from)) = (&mut t.result, &t.meta.taken_from) {

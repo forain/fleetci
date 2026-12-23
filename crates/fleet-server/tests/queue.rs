@@ -315,6 +315,86 @@ async fn a_culprit_is_searched_with_the_failed_command_only() {
     assert!(ledger.contains("found: bad fails aarch64: t2"), "{ledger}");
 }
 
+/// The plan step finds a check failing wherever `bad` is in.
+fn fail_quick_check(r: &Rig, bad: Sha, on_base: bool) {
+    let git = r.repo.git.clone();
+    r.f.set_hook(move |_, s, res| {
+        if s.kind == TaskKind::Plan && git.is_ancestor(&bad, &s.sha).unwrap_or(false) {
+            assert_eq!(s.env[fleet_proto::ENV_QUICK_CHECKS], "scripts/seam.sh");
+            let lanes = &s.env[fleet_proto::ENV_LANES];
+            let guilty = lanes
+                .split_whitespace()
+                .filter(|l| on_base || *l == bad.as_str());
+            res.rc = Some(4);
+            res.planned.clear();
+            res.failed_checks = vec![fleet_proto::FailedCheck {
+                check: "scripts/seam.sh".into(),
+                lines: vec!["seam: 20 (expect 22)".into()],
+                on_base,
+                lanes: guilty.map(Sha::new).collect(),
+            }];
+        }
+        Do::Send
+    });
+}
+
+#[tokio::test]
+async fn a_failed_quick_check_strikes_its_lane_and_builds_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig_with(tmp.path(), QueueMode::Live, |c| {
+        c.queue.tuning.k_min = 3;
+        c.tasks.quick_checks = vec!["scripts/seam.sh".into()];
+    })
+    .await;
+    post(&r.f.core, "/api/v1/queue/pause", r#"{"reason": "test"}"#).await;
+    let mut shas = Vec::new();
+    for n in ["a", "bad", "c"] {
+        let sha = r.lane(n, &[(n, b"x\n")], n);
+        r.add(n, &sha, &format!("Merge lane {n}")).await;
+        shas.push(sha);
+    }
+    fail_quick_check(&r, shas[1].clone(), false);
+    post(&r.f.core, "/api/v1/queue/resume", "{}").await;
+    r.settle().await;
+    for n in ["a", "c"] {
+        let e = r.entry(n).await;
+        assert_eq!((e.state, e.strikes), (EntryState::Merged, 0), "{n}");
+    }
+    let e = r.entry("bad").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Removed, 2));
+    let jobs = r.jobs(false).await;
+    let failed = |j: &&Job| j.verdict == Some(Verdict::Fail);
+    assert_eq!(
+        jobs.iter().filter(failed).count(),
+        2,
+        "the batch gives it a strike, and it alone the second one"
+    );
+    assert_eq!(jobs.len(), 3);
+    for j in jobs.iter().filter(failed) {
+        assert!(r.f.offers_of(&j.id, TaskKind::TestShard).is_empty());
+        let res = r.f.result(&j.id).await;
+        let notes: Vec<String> = res.legs.iter().filter_map(|l| l.note.clone()).collect();
+        let why = "scripts/seam.sh failed: seam: 20 (expect 22); it fails with bad alone";
+        assert!(notes.iter().any(|n| n.contains(why)), "{notes:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_quick_check_that_main_fails_too_strikes_nobody() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig_with(tmp.path(), QueueMode::Live, |c| {
+        c.tasks.quick_checks = vec!["scripts/seam.sh".into()];
+    })
+    .await;
+    fail_quick_check(&r, r.base.clone(), true);
+    let sha = r.lane("a", &[("a", b"x\n")], "a");
+    r.add("a", &sha, "Merge lane a").await;
+    r.rest().await;
+    let e = r.entry("a").await;
+    assert_eq!((e.state, e.strikes), (EntryState::Waiting, 0));
+    assert!(e.reason.unwrap().contains("fail(s) on main"));
+}
+
 #[tokio::test]
 async fn shadow_mode_records_the_verdict_and_moves_no_ref() {
     let tmp = tempfile::tempdir().unwrap();

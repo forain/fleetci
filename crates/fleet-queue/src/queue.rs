@@ -3,11 +3,12 @@
 use std::collections::VecDeque;
 
 use fleet_proto::{
-    Arch, EntryState, JobId, QueueEntry, QueueView, Sha, StageState, TrainStage, TrainView, Ts,
-    Verdict,
+    Arch, EntryState, JobId, QueueEntry, QueueGroup, QueueView, Sha, StageState, TrainStage,
+    TrainView, Ts, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 use crate::glob::glob_match;
 
@@ -237,6 +238,10 @@ pub enum Event {
         /// Failures the base has too. Not in `culprit_commands`.
         #[serde(default)]
         base: BaseReport,
+        /// Lanes that fail by themselves on the base, with what of: a batch
+        /// of several needs no search for its culprit then.
+        #[serde(default)]
+        blamed: BTreeMap<String, Vec<String>>,
     },
     /// The server could not perform an [`Action::FastForward`].
     FastForwardRefused {
@@ -306,6 +311,9 @@ pub enum QueueError {
     Invalid(String),
 }
 
+/// So many batches of others go before an entry that is under suspicion.
+const SUSPECT_WAIT: u32 = 3;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Slot {
     entry: QueueEntry,
@@ -321,9 +329,12 @@ struct Slot {
     /// main moves would say the same.
     #[serde(default)]
     base_hold: Option<Sha>,
-    /// A search named it: tested alone, after the others.
+    /// Found to fail its batch: tested alone, after the others.
     #[serde(default)]
     suspect: bool,
+    /// Batches formed without it for that reason.
+    #[serde(default)]
+    passed_over: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -345,10 +356,15 @@ struct Stage {
     summary: Option<String>,
     #[serde(default)]
     on_base: BaseReport,
+    #[serde(default)]
+    blamed: BTreeMap<String, Vec<String>>,
     /// Part of a search: runs only the commands searched for and never
     /// merges.
     #[serde(default)]
     search: bool,
+    /// Why these lanes, for people.
+    #[serde(default)]
+    why: Option<String>,
 }
 
 /// The search for the entry of a failed batch that makes `commands` fail:
@@ -374,6 +390,10 @@ impl Search {
 }
 
 impl Stage {
+    fn testing(&self) -> bool {
+        matches!(self.state, StageState::Testing | StageState::Searching)
+    }
+
     /// `; ALSO FAIL ON MAIN: ...`: never merged or struck without a word.
     fn base_note(&self) -> String {
         if self.on_base.commands.is_empty() {
@@ -605,9 +625,13 @@ impl Queue {
                         lanes: s.lanes.clone(),
                         tip: s.tip.clone(),
                         job: s.job.clone(),
-                        state: s.state,
+                        state: match s.state {
+                            StageState::Searching => StageState::Testing,
+                            s => s,
+                        },
                         job_state: None,
                         extra_legs: s.extra_legs.clone(),
+                        why: s.why.clone(),
                     })
                     .collect(),
             }),
@@ -618,7 +642,50 @@ impl Queue {
             batch_size: self.batch_size(),
             entries,
             train,
+            groups: self.groups(),
         }
+    }
+
+    fn is_waiting(&self, lane: &str) -> bool {
+        self.active(lane)
+            .is_some_and(|i| self.slots[i].entry.state == EntryState::Waiting)
+    }
+
+    /// What is left of failed batches, the highest priority first, else in
+    /// the order of the work list.
+    fn groups(&self) -> Vec<QueueGroup> {
+        let mut all: Vec<QueueGroup> = Vec::new();
+        for g in &self.bisect {
+            let lanes: Vec<String> = g.iter().filter(|l| self.is_waiting(l)).cloned().collect();
+            let of = |l: &String| self.active(l).map(|i| self.slots[i].entry.priority);
+            if let Some(priority) = lanes.iter().filter_map(of).max() {
+                all.push(QueueGroup { lanes, priority });
+            }
+        }
+        all.sort_by_key(|g| std::cmp::Reverse(g.priority));
+        all
+    }
+
+    /// The lane goes its own way: it is no longer tested with what was left
+    /// of its failed batch.
+    fn leave_group(&mut self, lane: &str) {
+        for g in &mut self.bisect {
+            g.retain(|l| l != lane);
+        }
+        self.bisect.retain(|g| !g.is_empty());
+    }
+
+    /// The same for a lane that left the queue. A search among its batch
+    /// ends with it, even if it is queued again at once.
+    fn gone(&mut self, lane: &str, out: &mut Vec<Action>) {
+        let has = |s: &Search| s.lanes.iter().any(|l| l.lane == lane);
+        if self.search.as_ref().is_some_and(has) {
+            if self.stages.first().is_some_and(|s| s.search) {
+                self.discard_from(0, "a lane of the search left the queue", out);
+            }
+            self.end_search_split("its lanes changed", out);
+        }
+        self.leave_group(lane);
     }
 
     /// Requests whose answers are still owed: after a restart the server
@@ -629,7 +696,9 @@ impl Queue {
         for st in &self.stages {
             match (st.state, &st.tip, &st.job) {
                 (StageState::Planned, _, _) => out.push(self.test_merge_action(st)),
-                (StageState::Testing, Some(_), None) => out.push(self.start_job_action(st)),
+                (StageState::Testing | StageState::Searching, Some(_), None) => {
+                    out.push(self.start_job_action(st))
+                }
                 _ => {}
             }
         }
@@ -649,6 +718,7 @@ impl Queue {
                 self.pull_from_train(&lane, "an entry of the stage was removed", &mut out);
                 let sha = self.slots[i].entry.sha.clone();
                 self.remove_slot(i, reason.clone());
+                self.gone(&lane, &mut out);
                 record(
                     &mut out,
                     "queue.remove",
@@ -669,6 +739,7 @@ impl Queue {
                 };
                 self.pull_from_train(&lane, "an entry's branch moved", &mut out);
                 self.remove_slot(i, reason.clone());
+                self.gone(&lane, &mut out);
                 ledger(&mut out, format!("skip {lane} {}: {reason}", s8(&sha)));
                 record(
                     &mut out,
@@ -736,7 +807,7 @@ impl Queue {
             } => self.on_test_merge(stage, outcomes, tip, changed_paths, &mut out)?,
             Event::JobStarted { stage, job } => {
                 if let Some(st) = self.stages.iter_mut().find(|s| s.id == stage) {
-                    if st.state == StageState::Testing {
+                    if st.testing() {
                         st.job = Some(job);
                     }
                 }
@@ -749,10 +820,12 @@ impl Queue {
                 culprit_commands,
                 summary,
                 base,
+                blamed,
             } => {
                 if let Some(st) = self.stages.iter_mut().find(|s| s.id == stage) {
                     st.summary = summary;
                     st.on_base = base;
+                    st.blamed = blamed;
                 }
                 self.on_job_finished(stage, verdict, arches, flaky_ok, culprit_commands, &mut out)
             }
@@ -819,6 +892,8 @@ impl Queue {
                 slot.entry.strikes = 0;
                 slot.culprit.clear();
                 slot.hold_main = None;
+                slot.suspect = false;
+                slot.passed_over = 0;
             }
             // Adding it again is asking for another try.
             slot.base_hold = None;
@@ -828,6 +903,7 @@ impl Queue {
             slot.entry.priority = new.priority;
             slot.entry.added_by = new.added_by;
             slot.entry.card_key = new.card_key;
+            self.leave_group(&new.lane);
             record(out, "queue.replace", detail);
             return Ok(());
         }
@@ -851,6 +927,7 @@ impl Queue {
             culprit: Vec::new(),
             base_hold: None,
             suspect: false,
+            passed_over: 0,
         });
         record(out, "queue.add", detail);
         Ok(())
@@ -925,7 +1002,7 @@ impl Queue {
             for lane in &st.lanes {
                 self.set_state(lane, EntryState::Waiting);
             }
-            if st.tip.is_some() && st.state == StageState::Testing {
+            if st.tip.is_some() && st.testing() {
                 out.push(Action::CancelJob {
                     stage: st.id,
                     job: st.job.clone(),
@@ -1108,7 +1185,11 @@ impl Queue {
         st.lanes = kept;
         st.tip = Some(tip.clone());
         st.extra_legs = legs;
-        st.state = StageState::Testing;
+        st.state = if st.search {
+            StageState::Searching
+        } else {
+            StageState::Testing
+        };
         ledger(
             out,
             format!(
@@ -1149,7 +1230,7 @@ impl Queue {
         let Some(idx) = self.stages.iter().position(|s| s.id == stage) else {
             return;
         };
-        if self.stages[idx].state != StageState::Testing {
+        if !self.stages[idx].testing() {
             return;
         }
         if self.stages[idx].search && verdict != Verdict::Cancelled {
@@ -1420,6 +1501,9 @@ impl Queue {
         if st.on_base.only && !st.on_base.commands.is_empty() {
             return self.base_failed_head(st, out);
         }
+        if st.lanes.len() > 1 && st.lanes.iter().any(|l| st.blamed.contains_key(l)) {
+            return self.blamed_head(st, out);
+        }
         if !st.bisect {
             self.clean = 0;
             let floor = self.cfg.k_min.max(1);
@@ -1466,12 +1550,55 @@ impl Queue {
             return;
         }
         // A single entry failed alone: it is a culprit.
-        let lane = &st.lanes[0];
+        self.strike(&st, &st.lanes[0], &st.culprit, out);
+    }
+
+    /// The job itself has shown which lanes fail alone: each gets its strike
+    /// now, and the others are tested again without them. The batch size
+    /// stays: nothing was learned about it.
+    fn blamed_head(&mut self, st: Stage, out: &mut Vec<Action>) {
+        let (bad, rest): (Vec<String>, Vec<String>) = st
+            .lanes
+            .iter()
+            .cloned()
+            .partition(|l| st.blamed.contains_key(l));
+        record(
+            out,
+            "queue.batch-failed",
+            json!({"stage": st.id, "lanes": st.lanes, "base": st.base, "tip": st.tip, "job": st.job,
+                   "commands": st.culprit, "blamed": st.blamed}),
+        );
+        for lane in &st.lanes {
+            self.set_state(lane, EntryState::Waiting);
+        }
+        for lane in &bad {
+            if let Some(i) = self.active(lane) {
+                self.slots[i].suspect = true;
+            }
+            self.strike(&st, lane, &st.blamed[lane], out);
+        }
+        ledger(
+            out,
+            format!(
+                "batch of {} failed of [{}] alone, [{}] again without",
+                st.lanes.len(),
+                lanes_fmt(&bad),
+                lanes_fmt(&rest)
+            ),
+        );
+        if !rest.is_empty() {
+            self.bisect.push_front(rest);
+        }
+    }
+
+    /// `lane` failed by itself, of `commands`.
+    fn strike(&mut self, st: &Stage, lane: &str, commands: &[String], out: &mut Vec<Action>) {
         let Some(i) = self.active(lane) else { return };
         let max = self.cfg.max_strikes.max(1);
         let slot = &mut self.slots[i];
         slot.entry.strikes += 1;
-        slot.culprit = st.culprit.clone();
+        slot.passed_over = 0;
+        slot.culprit = commands.to_vec();
         let (sha, strikes) = (slot.entry.sha.clone(), slot.entry.strikes);
         ledger(
             out,
@@ -1485,7 +1612,7 @@ impl Queue {
         record(
             out,
             "queue.strike",
-            json!({"lane": lane, "sha": sha, "strikes": strikes, "of": max, "commands": st.culprit, "job": st.job}),
+            json!({"lane": lane, "sha": sha, "strikes": strikes, "of": max, "commands": commands, "job": st.job}),
         );
         if strikes >= max {
             let reason = format!("{max} strikes");
@@ -1495,7 +1622,7 @@ impl Queue {
             record(
                 out,
                 "queue.remove",
-                json!({"lane": lane, "sha": sha, "reason": reason, "commands": st.culprit, "job": st.job, "strike": true}),
+                json!({"lane": lane, "sha": sha, "reason": reason, "commands": commands, "job": st.job, "strike": true}),
             );
         } else {
             slot.entry.state = EntryState::Waiting;
@@ -1598,6 +1725,7 @@ impl Queue {
         for lane in &lanes {
             self.set_state(lane, EntryState::Testing);
         }
+        let why = format!("looks for the lane that fails {}", s.commands.join(", "));
         let st = Stage {
             id: StageId(self.next_stage),
             base: main.clone(),
@@ -1612,7 +1740,9 @@ impl Queue {
             flaky_ok: false,
             summary: None,
             on_base: BaseReport::default(),
+            blamed: BTreeMap::new(),
             search: true,
+            why: Some(why),
         };
         self.next_stage += 1;
         out.push(self.test_merge_action(&st));
@@ -1653,7 +1783,9 @@ impl Queue {
     /// Gives the search up: halves with the whole suite, as without it.
     fn end_search_split(&mut self, why: &str, out: &mut Vec<Action>) {
         let Some(s) = self.search.take() else { return };
-        let names = s.names(..s.lanes.len());
+        let still = |l: &&LaneRef| self.sha_of(&l.lane).as_ref() == Some(&l.sha);
+        let names = s.lanes.iter().filter(still);
+        let names: Vec<String> = names.map(|l| l.lane.clone()).collect();
         let (a, b) = names.split_at(names.len().div_ceil(2));
         ledger(out, format!("search given up ({why}), splitting"));
         record(
@@ -1703,6 +1835,11 @@ impl Queue {
             return;
         };
         loop {
+            // A group whose lanes are all gone must not count as one that is
+            // still to be tested.
+            let mut left = std::mem::take(&mut self.bisect);
+            left.retain(|g| g.iter().any(|l| self.is_waiting(l)));
+            self.bisect = left;
             if self.paused || self.stages.len() >= self.depth_limit as usize {
                 return;
             }
@@ -1729,34 +1866,71 @@ impl Queue {
                     }
                 }
             };
-            let waiting = |q: &Self, lane: &str| {
-                q.active(lane)
-                    .is_some_and(|i| q.slots[i].entry.state == EntryState::Waiting)
-            };
-            let (lanes, bisect) = if let Some(group) = self.bisect.pop_front() {
-                let group: Vec<String> = group.into_iter().filter(|l| waiting(self, l)).collect();
-                if group.is_empty() {
-                    continue;
-                }
-                (group, true)
+            let mut passed: Vec<u64> = Vec::new();
+            let groups = self.groups();
+            let mut cands: Vec<&Slot> = self
+                .slots
+                .iter()
+                .filter(|s| {
+                    s.entry.state == EntryState::Waiting
+                        && s.hold_main.as_ref() != Some(&main)
+                        && s.base_hold.as_ref() != Some(&main)
+                })
+                .collect();
+            cands.sort_by_key(|s| (std::cmp::Reverse(s.entry.priority), s.seq));
+            if let Some(g) = groups.first() {
+                // What a failed batch has left keeps its place by priority:
+                // only lanes above it go first, and not mixed with it.
+                cands.retain(|s| {
+                    s.entry.priority > g.priority
+                        && !groups.iter().any(|g| g.lanes.contains(&s.entry.lane))
+                });
+            }
+            let (lanes, bisect, why) = if let (Some(g), true) = (groups.first(), cands.is_empty()) {
+                let g = g.clone();
+                let same = |l: &Vec<String>| {
+                    let mut l = l.iter().filter(|l| self.is_waiting(l));
+                    g.lanes.iter().all(|x| l.next() == Some(x)) && l.next().is_none()
+                };
+                let i = self.bisect.iter().position(same);
+                self.bisect.remove(i.expect("groups() read it there"));
+                let why = format!("left from a failed batch, priority {}", g.priority);
+                (g.lanes, true, why)
             } else {
-                let mut cands: Vec<&Slot> = self
-                    .slots
-                    .iter()
-                    .filter(|s| {
-                        s.entry.state == EntryState::Waiting
-                            && s.hold_main.as_ref() != Some(&main)
-                            && s.base_hold.as_ref() != Some(&main)
-                    })
-                    .collect();
-                cands.sort_by_key(|s| (std::cmp::Reverse(s.entry.priority), s.seq));
+                let mut why = match (cands.first(), groups.first()) {
+                    (Some(s), Some(g)) => format!(
+                        "priority {} goes before what a failed batch left ({})",
+                        s.entry.priority, g.priority
+                    ),
+                    (Some(s), None) => {
+                        format!(
+                            "first by priority and age, from priority {}",
+                            s.entry.priority
+                        )
+                    }
+                    (None, _) => String::new(),
+                };
                 // Entries under suspicion do not spoil a batch of others.
-                let under = |s: &&Slot| s.suspect || s.entry.strikes > 0;
-                if self.cfg.search_culprit && cands.iter().any(under) {
-                    if cands.iter().all(under) {
-                        cands.truncate(1);
-                    } else {
-                        cands.retain(|s| !under(s));
+                let search = self.cfg.search_culprit;
+                let under = |s: &&Slot| s.suspect || (search && s.entry.strikes > 0);
+                if cands.iter().any(under) {
+                    let others = cands.iter().filter(|s| !under(s));
+                    let first = others.map(|s| s.entry.priority).max();
+                    // Unless it goes first anyhow, or has waited enough.
+                    let turn = cands.iter().position(|s| {
+                        under(s)
+                            && (first.is_none_or(|p| s.entry.priority > p)
+                                || s.passed_over >= SUSPECT_WAIT)
+                    });
+                    match turn {
+                        Some(i) => {
+                            cands = vec![cands[i]];
+                            why = "tested alone: it failed, or made its batch fail".into();
+                        }
+                        None => {
+                            passed = cands.iter().filter(|s| under(s)).map(|s| s.seq).collect();
+                            cands.retain(|s| !under(s));
+                        }
                     }
                 }
                 let lanes: Vec<String> = cands
@@ -1767,8 +1941,11 @@ impl Queue {
                 if lanes.is_empty() {
                     return;
                 }
-                (lanes, false)
+                (lanes, false, why)
             };
+            for s in self.slots.iter_mut().filter(|s| passed.contains(&s.seq)) {
+                s.passed_over += 1;
+            }
             if self.stages.is_empty() {
                 self.train_id += 1;
             }
@@ -1792,7 +1969,9 @@ impl Queue {
                 flaky_ok: false,
                 summary: None,
                 on_base: BaseReport::default(),
+                blamed: BTreeMap::new(),
                 search: false,
+                why: Some(why),
             };
             self.next_stage += 1;
             out.push(self.test_merge_action(&st));

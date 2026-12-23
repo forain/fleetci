@@ -221,6 +221,7 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
         artifact: None,
         how: None,
         copy_failed: None,
+        failed_checks: vec![],
         perf: None,
     };
     if !done {
@@ -692,6 +693,12 @@ async fn the_queue_commands() {
             "3",
         ])
         .await;
+    let line = format!(
+        "x {} is in the queue, priority 3, waiting\n",
+        &lane.as_str()[..10]
+    );
+    assert_eq!(out, line, "one line about what changed");
+    let out = r.ok(&["queue"]).await;
     assert!(
         out.contains("LANE  SHA         STATE    PRIO  STRIKES  BY        DESC / REASON\n"),
         "{out}"
@@ -718,8 +725,14 @@ async fn the_queue_commands() {
     assert_eq!(q.mode, "off");
 
     let out = r.ok(&["queue", "pause", "--reason", "release day"]).await;
+    assert_eq!(out, "the queue is paused (release day (by cli-user))\n");
+    let out = r.ok(&["queue"]).await;
     assert!(out.contains("PAUSED (release day (by cli-user))"), "{out}");
-    assert!(!r.ok(&["queue", "resume"]).await.contains("PAUSED"));
+    let out = r.ok(&["queue", "resume", "--list"]).await;
+    assert!(
+        out.contains("batch size") && !out.contains("PAUSED"),
+        "{out}"
+    );
     assert!(r
         .ok(&["queue", "batch-size", "5"])
         .await
@@ -1035,7 +1048,9 @@ async fn a_speed_test_from_the_request_to_the_queue_entry() {
     let v: JobResult = serde_json::from_str(&out).unwrap();
     assert_eq!(v.perf.unwrap().boots.len(), 26);
     // Its lane was found by the branch, and its queue entry shows it.
-    let out = r.ok(&["queue", "add", "fast", x, "fast: x"]).await;
+    let out = r
+        .ok(&["queue", "add", "fast", x, "fast: x", "--list"])
+        .await;
     let line = out.lines().find(|l| l.contains(&job)).unwrap();
     assert!(
         line.contains("fast  x86_64") && line.contains("1 slower"),

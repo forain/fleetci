@@ -75,6 +75,9 @@ pub struct ServerConfig {
     /// Speed tests (`fleet perf`).
     #[serde(default)]
     pub perf: crate::engine::perf::PerfSettings,
+    /// The scheduled run of main's tests that no batch runs.
+    #[serde(default)]
+    pub main_tests: crate::engine::main_tests::MainTests,
     /// The merge queue (design 12).
     #[serde(default)]
     pub queue: QueueSettings,
@@ -244,6 +247,11 @@ pub struct TaskDefaults {
     /// behind fails there, and not only in the merge queue. 0: none. Needs
     /// `guest_test_paths` and `queue.git_dir`.
     pub new_commands_alone: u32,
+    /// Scripts of the repository that the build runs first and that need
+    /// nothing built. The plan step runs them, so a commit that fails one is
+    /// refused in seconds; in a queue batch the lanes that fail one alone
+    /// get their strike without a search.
+    pub quick_checks: Vec<String>,
 }
 
 /// One entry of [`TaskDefaults::accepted_skips`].
@@ -298,6 +306,7 @@ impl Default for TaskDefaults {
     fn default() -> Self {
         Self {
             default_suites: Vec::new(),
+            quick_checks: Vec::new(),
             plan_timeout_s: 900,
             build_timeout_s: 7200,
             fetch_timeout_s: 3600,
@@ -522,6 +531,7 @@ impl ServerConfig {
             skip: Vec::new(),
             tasks: TaskDefaults::default(),
             perf: Default::default(),
+            main_tests: Default::default(),
             queue: QueueSettings::default(),
             hygiene: HygieneConfig::default(),
             artifacts: ArtifactConfig::default(),
@@ -667,6 +677,7 @@ impl ServerConfig {
                 );
             }
         }
+        self.main_tests.validate(|m| self.machine(m).is_some())?;
         for p in &self.hygiene.attribution_patterns {
             regex::Regex::new(p).with_context(|| format!("hygiene.attribution_patterns {p:?}"))?;
         }
@@ -844,7 +855,7 @@ mod tests {
             .policy
             .protected_paths
             .iter()
-            .any(|p| p == "/hdexterno"));
+            .any(|p| p == "/path/to/backups"));
         assert!(!cfg.scrub.drop_line.is_empty());
     }
 

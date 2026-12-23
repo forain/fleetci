@@ -540,6 +540,7 @@ pub async fn supervise(mut a: SuperviseArgs) {
         artifact: None,
         how: None,
         copy_failed: None,
+        failed_checks: vec![],
         perf: None,
     };
     if let Some(obs) = &mut pump.observer {

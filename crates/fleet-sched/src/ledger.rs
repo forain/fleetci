@@ -1219,6 +1219,7 @@ mod tests {
             artifact: None,
             how: None,
             copy_failed: None,
+            failed_checks: vec![],
             perf: None,
         };
         let rep = ShardReport::from_task(&q.spec, &r);

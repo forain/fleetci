@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 
 mod flow;
 mod jobs;
+mod main_tests;
 pub use flow::*;
 pub use jobs::*;
+pub use main_tests::*;
 
 pub use askama::Error;
 

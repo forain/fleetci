@@ -11,8 +11,8 @@ use clap::Subcommand;
 use fleet_proto::{
     ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, EvidenceInfo, FlakeView,
     FlowReport, Job, JobDetail, JobResult, JobState, LedgerRow, LegView, LogChunk, LogInfo,
-    MachineFlakes, PerfReport, PushCheckReport, PushDone, QueueStatus, StageState, TrainStage, Ts,
-    Verdict, WaitResult,
+    MachineFlakes, MainTestView, PerfReport, PushCheckReport, PushDone, QueueStatus, StageState,
+    TrainStage, Ts, Verdict, WaitResult,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -215,6 +215,12 @@ pub enum WorkCmd {
         #[arg(long, default_value_t = 24)]
         hours: u32,
     },
+    /// Every test of main and how long ago it passed there, the oldest first.
+    Tests {
+        /// Only those without a pass for so many days.
+        #[arg(long, default_value_t = 0, value_name = "DAYS")]
+        older: u32,
+    },
     /// Commands that failed and then passed on a re-run, and how every
     /// command that failed in the last 7 days did on each machine.
     Flakes {
@@ -241,19 +247,35 @@ pub enum QueueCmd {
         priority: i32,
         #[arg(long = "card", value_name = "KEY")]
         card: Option<String>,
+        /// Show the whole queue afterwards.
+        #[arg(long)]
+        list: bool,
     },
     /// Take a lane out of the queue.
     Rm {
         lane: String,
+        /// Show the whole queue afterwards.
+        #[arg(long)]
+        list: bool,
     },
     Pause {
         #[arg(long)]
         reason: Option<String>,
+        /// Show the whole queue afterwards.
+        #[arg(long)]
+        list: bool,
     },
-    Resume,
+    Resume {
+        /// Show the whole queue afterwards.
+        #[arg(long)]
+        list: bool,
+    },
     /// Fix the batch size, or `auto` for the adaptive one.
     BatchSize {
         k: String,
+        /// Show the whole queue afterwards.
+        #[arg(long)]
+        list: bool,
     },
     /// What the queue did.
     History {
@@ -263,13 +285,9 @@ pub enum QueueCmd {
         limit: u32,
     },
     /// Run the push gate on a commit. Exit: 0 clean, 1 findings.
-    PushCheck {
-        sha: String,
-    },
+    PushCheck { sha: String },
     /// Record that the commit was pushed (after a clean push-check).
-    PushDone {
-        sha: String,
-    },
+    PushDone { sha: String },
 }
 
 /// Ids and names that go into a URL path.
@@ -674,6 +692,15 @@ pub fn queue_text(q: &QueueStatus) -> String {
                     format!("  + {}", st.extra_legs.join(" "))
                 },
             );
+            if let Some(why) = &st.why {
+                s += &format!("     {why}\n");
+            }
+        }
+    }
+    if !q.view.groups.is_empty() {
+        s += "left from failed batches, tested together (a waiting lane with a higher priority goes first):\n";
+        for g in &q.view.groups {
+            s += &format!("  [{}]  priority {}\n", g.lanes.join(" "), g.priority);
         }
     }
     let rows: Vec<Vec<String>> = q
@@ -854,6 +881,34 @@ pub fn flow_text(r: &FlowReport) -> String {
         .map(|l| vec![l.lane.clone(), l.running.to_string(), l.queued.to_string()])
         .collect();
     s + "\n" + &table(&["LANE", "RUNNING", "QUEUED"], &rows)
+}
+
+pub fn main_tests_table(list: &[MainTestView], now: Ts) -> String {
+    if list.is_empty() {
+        return "none (the scheduled run of main's tests may be off)\n".to_string();
+    }
+    let age = |t: Option<Ts>| match t.map(|t| now - t) {
+        None => "never".to_string(),
+        Some(s) if s >= 86_400 => format!("{}d", s / 86_400),
+        Some(s) => format!("{}h", s / 3600),
+    };
+    let mut out = String::from("PASSED  RAN     ARCH     SUITE             RESULT   TEST\n");
+    for t in list {
+        let result = if t.applies { t.result.as_str() } else { "-" };
+        out += &format!(
+            "{:<7} {:<7} {:<8} {:<17} {:<8} {}{}\n",
+            age(t.last_pass),
+            age(t.last_run),
+            t.arch.as_str(),
+            t.suite,
+            result,
+            t.command,
+            t.note
+                .as_ref()
+                .map_or(String::new(), |n| format!("  ({n})"))
+        );
+    }
+    out
 }
 
 pub fn machine_flakes_table(list: &[MachineFlakes]) -> String {
@@ -1512,6 +1567,18 @@ pub async fn run(
                 exit::OK
             })
         }
+        WorkCmd::Tests { older } => {
+            let mut list: Vec<MainTestView> = client.get("/main-tests", &[]).await?;
+            let now = server_now(client).await;
+            let before = now - i64::from(*older) * 86_400;
+            list.retain(|t| *older == 0 || t.applies && t.last_pass.is_none_or(|p| p < before));
+            if json_out {
+                put_json(out, &list)?;
+            } else {
+                w(out, main_tests_table(&list, now))?;
+            }
+            Ok(exit::OK)
+        }
         WorkCmd::Flakes { chronic, machines } => {
             let q: Vec<(&str, String)> = if *chronic {
                 vec![("chronic", "1".to_string())]
@@ -1581,6 +1648,14 @@ async fn queue(
         }
         Ok(exit::OK)
     };
+    // One line about what changed; the list on request.
+    let done = |out: &mut dyn Write, q: &QueueStatus, list: bool, line: String| {
+        if json_out || list {
+            return show(out, q);
+        }
+        w(out, format!("{line}\n"))?;
+        Ok(exit::OK)
+    };
     match cmd {
         QueueCmd::List => show(out, &client.get("/queue", &[]).await?),
         QueueCmd::Add {
@@ -1589,34 +1664,54 @@ async fn queue(
             desc,
             priority,
             card,
+            list,
         } => {
             let body = json!({"lane": lane, "sha": sha, "desc": desc, "priority": priority, "card_key": card});
-            show(out, &client.post("/queue", &body).await?)
+            let q: QueueStatus = client.post("/queue", &body).await?;
+            let mut live = q.view.entries.iter();
+            let e = live.find(|e| {
+                e.lane == *lane && matches!(e.state, EntryState::Waiting | EntryState::Testing)
+            });
+            let line = match e {
+                Some(e) => format!(
+                    "{lane} {} is in the queue, priority {}, {}",
+                    short(e.sha.as_str()),
+                    e.priority,
+                    kebab(&e.state)
+                ),
+                None => format!("{lane} is not in the queue: see fleet queue"),
+            };
+            done(out, &q, *list, line)
         }
-        QueueCmd::Rm { lane } => {
+        QueueCmd::Rm { lane, list } => {
             if lane.is_empty() || lane.contains("..") || lane.contains(['?', '#', '%']) {
                 return Err(CliError::usage(format!("lane name {lane:?} is not usable")));
             }
-            show(out, &client.delete(&format!("/queue/{lane}")).await?)
+            let q = client.delete(&format!("/queue/{lane}")).await?;
+            done(out, &q, *list, format!("{lane} is removed from the queue"))
         }
-        QueueCmd::Pause { reason } => show(
-            out,
-            &client
-                .post("/queue/pause", &json!({"reason": reason}))
-                .await?,
-        ),
-        QueueCmd::Resume => show(out, &client.post("/queue/resume", &json!({})).await?),
-        QueueCmd::BatchSize { k } => {
+        QueueCmd::Pause { reason, list } => {
+            let body = json!({"reason": reason});
+            let q: QueueStatus = client.post("/queue/pause", &body).await?;
+            let why = q.pause_reason.as_deref().unwrap_or("no reason given");
+            let line = format!("the queue is paused ({why})");
+            done(out, &q, *list, line)
+        }
+        QueueCmd::Resume { list } => {
+            let q = client.post("/queue/resume", &json!({})).await?;
+            done(out, &q, *list, "the queue goes on".into())
+        }
+        QueueCmd::BatchSize { k, list } => {
             let k: Option<u32> = match k.as_str() {
                 "auto" => None,
                 n => Some(n.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
                     CliError::usage(format!("batch size {n:?}: want a number from 1, or auto"))
                 })?),
             };
-            show(
-                out,
-                &client.post("/queue/batch-size", &json!({"k": k})).await?,
-            )
+            let body = json!({"k": k});
+            let q: QueueStatus = client.post("/queue/batch-size", &body).await?;
+            let line = format!("batch size {}", q.view.batch_size);
+            done(out, &q, *list, line)
         }
         QueueCmd::History { since, limit } => {
             let events: Vec<Event> = client

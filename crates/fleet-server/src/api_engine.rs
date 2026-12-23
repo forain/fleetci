@@ -72,6 +72,7 @@ pub fn routes() -> Router<Arc<Core>> {
         .route("/artifacts/{key}/manifest", get(artifact_manifest))
         .route("/artifacts/{key}/{action}", post(artifact_action))
         .route("/flow", get(flow))
+        .route("/main-tests", get(main_tests))
         .route("/flakes", get(list_flakes))
         .route("/flakes/machines", get(list_machine_flakes))
 }
@@ -194,6 +195,7 @@ async fn create_job(
                 "a lane run needs its suites (--suite, repeat for several): the merge queue does the full test of every lane; to run everything here all the same, say --full",
             ));
         }
+        c.known_suites(&spec).await?;
         Ok(c.create_job(spec, &actor, JobMeta::default()).await?)
     })
     .await
@@ -620,10 +622,24 @@ async fn flow(
     Ok(Json(r.map_err(internal)?))
 }
 
+/// Every test of main with its age.
+async fn main_tests(
+    State(core): State<Arc<Core>>,
+) -> ApiResult<Json<Vec<fleet_proto::MainTestView>>> {
+    Ok(Json(core.main_tests_view().await.map_err(internal)?))
+}
+
 /// The last 7 days, per command and machine.
 async fn list_machine_flakes(State(core): State<Arc<Core>>) -> ApiResult<Json<Vec<MachineFlakes>>> {
     let list = core.db().machine_flakes(core.now() - WEEK_S).await;
-    Ok(Json(list.map_err(internal)?))
+    let mut list = list.map_err(internal)?;
+    for f in &mut list {
+        if f.hosts.iter().any(|h| h.failures == h.tries) {
+            let on = core.never_on(&f.command, f.arch).await.map_err(internal)?;
+            f.never = on.into_iter().map(|h| h.machine).collect();
+        }
+    }
+    Ok(Json(list))
 }
 
 async fn list_flakes(

@@ -195,6 +195,15 @@ pub const ENV_KEY_SALT: &str = "FLEET_KEY_SALT";
 /// Environment variable of the plans, builds and transfers of a speed test:
 /// which side they are for, `base` or `commit`.
 pub const ENV_PERF_SIDE: &str = "FLEET_PERF_SIDE";
+/// Environment variable of a plan: the scripts to run in the tree before
+/// anything is built, separated by spaces.
+pub const ENV_QUICK_CHECKS: &str = "FLEET_QUICK_CHECKS";
+/// Environment variable of a queue batch's plan: the commits of its lanes,
+/// separated by spaces.
+pub const ENV_LANES: &str = "FLEET_LANES";
+/// Environment variable of a plan that lists the commands of every suite the
+/// harness has. Its result is no plan to run.
+pub const ENV_LIST_SUITES: &str = "FLEET_LIST_SUITES";
 /// Environment variable of a plan that only has to tell the build key.
 pub const ENV_KEY_ONLY: &str = "FLEET_KEY_ONLY";
 
@@ -515,6 +524,24 @@ pub struct TaskResult {
     /// `PerfRun` tasks: every boot with its numbers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perf: Option<crate::PerfSamples>,
+    /// `Plan` tasks: the quick checks the commit fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_checks: Vec<FailedCheck>,
+}
+
+/// A script of `tasks.quick_checks` that failed at the commit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FailedCheck {
+    pub check: String,
+    /// The last lines it wrote.
+    pub lines: Vec<String>,
+    /// Queue batches: it fails on the batch's base as well.
+    #[serde(default)]
+    pub on_base: bool,
+    /// Queue batches: the lanes with which it fails when each is merged onto
+    /// the base alone. Normally all of them if the base fails.
+    #[serde(default)]
+    pub lanes: Vec<Sha>,
 }
 
 /// One pinned input of a build key (design 8.1).

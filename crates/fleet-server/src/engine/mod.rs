@@ -20,6 +20,8 @@ pub mod extra;
 pub mod flow;
 pub mod flow_report;
 pub mod lanes;
+pub mod main_tests;
+mod never;
 pub mod perf;
 pub mod same;
 pub mod sched;
@@ -27,13 +29,14 @@ pub mod shown;
 pub mod store;
 pub mod types;
 pub mod views;
+mod why;
 
 use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{
     Accel, Arch, BuildKey, Exclusive, ImagePolicy, Job, JobId, JobKind, JobSpec, JobState,
     MachineId, MachineTag, Requirements, ServerMsg, Sha, TaskId, TaskKind, TaskSpec, TaskState, Ts,
-    Verdict, ENV_BASE, ENV_CHECK, LEASE_GRACE_S,
+    Verdict, ENV_BASE, ENV_CHECK, ENV_LANES, ENV_QUICK_CHECKS, LEASE_GRACE_S,
 };
 use fleet_sched::{DurationHistory, LocalArtifact, SkipLists, SpeedFactors, Waiting};
 use serde_json::json;
@@ -398,6 +401,15 @@ impl Core {
         }
         if let (TaskKind::Check | TaskKind::Build, Some(b)) = (kind, &job.meta.base) {
             env.insert(ENV_BASE.to_string(), b.to_string());
+        }
+        // Once per architecture: the other legs have the same tree.
+        if kind == TaskKind::Plan && leg == arch.as_str() && !td.quick_checks.is_empty() {
+            env.insert(ENV_QUICK_CHECKS.to_string(), td.quick_checks.join(" "));
+            if let Some(b) = &job.meta.base {
+                let lanes: Vec<&str> = job.meta.lane_shas.values().map(|s| s.as_str()).collect();
+                env.insert(ENV_BASE.to_string(), b.to_string());
+                env.insert(ENV_LANES.to_string(), lanes.join(" "));
+            }
         }
         if let Some(c) = &spec.cmdline {
             env.insert("FLEET_CMDLINE".to_string(), c.clone());
@@ -974,6 +986,11 @@ impl Core {
     }
 }
 
+/// What a leg failed of is its build or a quick check, no test.
+pub(crate) fn no_command(c: &str) -> bool {
+    c.starts_with("build:") || c.starts_with("check:")
+}
+
 fn compares(spec: &JobSpec) -> bool {
     spec.env.contains_key(fleet_proto::ENV_COMPARE)
 }
@@ -995,7 +1012,7 @@ fn bad_by_leg(rec: &JobRec) -> (BTreeMap<String, Vec<String>>, Vec<Arch>) {
             continue;
         }
         // A failed build is not a command: the whole leg runs again.
-        let cmds: Vec<String> = if leg.failed.iter().any(|c| c.starts_with("build:")) {
+        let cmds: Vec<String> = if leg.failed.iter().any(|c| no_command(c)) {
             vec!["*".to_string()]
         } else {
             bad

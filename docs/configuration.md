@@ -124,6 +124,7 @@ Stopped lane work is queued again and loses no try.
 | Key | Default | |
 |---|---|---|
 | `default_suites` | `[]` | suites of a job that names none |
+| `quick_checks` | `[]` | scripts of the repository that need nothing built; the plan step runs them and refuses a commit that fails one. They must not call git: each lane is looked at in a plain copy of the files. In a queue batch the lanes that fail one alone get their strike without a search |
 | `guest_test_paths` | `[]` | directories with the tests that run in the guest and their harness: such a result is taken over when the images and these are the same. Without it only results of the same whole tree are |
 | `new_commands_alone` | 12 | in a lane run up to so many new or changed guest tests get a boot of their own; 0: none |
 | `exclusive_commands` | `[]` | commands or suites that run while nothing else runs on the machine |
@@ -175,6 +176,7 @@ has to pass elsewhere, or the leg has no pass.
 
 | Key | Default | |
 |---|---|---|
+| `search_culprit` | `false` | after a failed batch, run only the failed commands on parts of it until the lane at fault is found, in place of halving the batch |
 | `k_min`, `k_max` | 2, 40 | batch size at the start and after a failure, and the largest |
 | `clean_batches_to_grow` | 3 | so many passes in a row, then the size grows |
 | `growth` | `"double"` | how it grows |
@@ -199,7 +201,23 @@ the built-in list.
 ### `[perf]`
 
 `limit` (0.02: may be 2 % slower), `max_s` (10800: a measurement ends after this), `drain_max_s`
-(2700: a machine that cannot be emptied in this time goes back to other work for half an hour).
+(2700: a machine that cannot be emptied in this time goes back to other work for half an hour),
+`drop_superseded` (`false`: whether a waiting speed test goes when its lane has moved on to a commit
+on top of it).
+
+### `[main_tests]`
+
+The scheduled run of main's tests that no batch of the merge queue runs.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `every_hours` | 0 | each such suite is run this often; 0 is off. Until twice this time has gone by it gets only a machine nobody else wants; after that it runs beside other work, one suite at a time. For a suite that never ran the time counts from when the server first saw it |
+| `alert_days` | 7 | an alert for tests that have not passed on main for so long; 0 is off |
+| `offers` | `{}` | what a suite may need, and the machines that have it: `{ gpu = ["host-a"] }` |
+
+`[[main_tests.options]]` says how some suites are run: `suites` (the names), `arches` (empty: both),
+`kcfg` (as `fleet run --kcfg`), `env` (environment of the harness), `needs` (names from `offers`),
+`leave_out` (a reason; the suite is listed but not run).
 
 ### `[artifacts]`
 

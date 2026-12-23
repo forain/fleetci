@@ -980,7 +980,12 @@ impl Core {
                     only: base.only && culprit_commands.is_empty(),
                     ..base
                 };
+                let mut blamed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (lane, of) in rec.legs.values().flat_map(|l| &l.blamed) {
+                    blamed.entry(lane.clone()).or_default().extend(of.clone());
+                }
                 let ev = Event::JobFinished {
+                    blamed,
                     base,
                     summary: (summary.planned > 0).then(|| summary.text()),
                     stage: StageId(stage),

@@ -109,6 +109,7 @@ pi2    = ["pi2"]
 [perf]
 limit       = 0.02     # a commit may be this much slower than its base
 max_s       = 10800    # a measurement ends after this long
+drop_superseded = false  # true: drop a waiting speed test when its lane has moved on
 drain_max_s = 2700     # when the last thing that began on its machine runs longer than
                        # this, the machine is given back to other work for half an hour
 
@@ -127,6 +128,11 @@ guest_test_paths    = ["tests/harness"]
 # a test that needs what another one leaves behind then fails there, and not
 # only in the merge queue. 0: none.
 new_commands_alone  = 12
+# Scripts of the repository that the build starts with and that need nothing
+# built. The plan step runs them: a commit that fails one is refused in seconds
+# and not built. In a queue batch each lane is then tried alone, and those that
+# fail get their strike without a search. One that a commit lacks is left out.
+quick_checks        = []      # ["scripts/check-seams.sh"]
 plan_timeout_s      = 900
 build_timeout_s     = 7200
 fetch_timeout_s     = 3600
@@ -443,3 +449,15 @@ protected_paths     = [
   "/userdata",   # Batocera user and game data
   "/boot",       # Batocera system
 ]
+
+# Main's tests that no batch runs, on machines with nothing else to do. A suite
+# that waited for twice this time also runs beside other work, one at a time.
+[main_tests]
+every_hours = 0     # 48: each of them every other day
+alert_days  = 7     # an alert for what has not passed on main for so long
+# offers = { gpu = ["desktop"] }
+
+# [[main_tests.options]]
+# suites = ["drm"]
+# env    = { WITH_GPU = "1" }   # the harness's own switch
+# needs  = ["gpu"]

@@ -5,6 +5,7 @@
 //! from nothing else (design 8.4): no log line is ever read here.
 
 use super::types::{task_order, wire_name, LegState, TaskRow};
+use super::why;
 use super::{builder_tag, tester_tag, Engine, CHRONIC_AT, LEASE_S, REFUSAL_BACKOFF_S, WEEK_S};
 use crate::hub::Core;
 use anyhow::Result;
@@ -58,6 +59,7 @@ fn infra_result(
         artifact: None,
         how: None,
         copy_failed: None,
+        failed_checks: vec![],
         perf: None,
     }
 }
@@ -787,17 +789,27 @@ impl Core {
         let leg_name = t.meta.leg.clone();
         let ok = r.outcome == TaskOutcome::Completed && r.rc == Some(0);
         if !ok {
+            if !r.failed_checks.is_empty() {
+                return self.quick_check_failed(eng, t, r, now).await;
+            }
             if r.outcome == TaskOutcome::Completed && r.rc.is_some() {
                 // The planner says why only in its log (an unknown or empty
                 // suite, a scan that failed): show the end of it.
-                let tail = self.log_tail(t.id(), 6).await;
+                let why = match self.log_text(t.id()).await {
+                    Ok(Some(log)) => why::plan(&log).map(|w| format!("; {w}")),
+                    _ => None,
+                };
+                let why = match why {
+                    Some(w) => w,
+                    None => self.log_tail(t.id(), 6).await,
+                };
                 return self
                     .finish_leg(
                         eng,
                         &job_id,
                         &leg_name,
                         Verdict::InfraError,
-                        Some(format!("the plan step failed ({}){tail}", outcome_text(r))),
+                        Some(format!("the plan step failed ({}){why}", outcome_text(r))),
                         now,
                     )
                     .await;
@@ -832,6 +844,12 @@ impl Core {
                 .await;
         };
         self.db.save_build_key(&key, &r.key_inputs, now).await?;
+        if t.spec.env.contains_key(fleet_proto::ENV_LIST_SUITES) {
+            // The task's result is the answer: `main_tests` reads it there.
+            return self
+                .finish_leg(eng, &job_id, &leg_name, Verdict::Pass, None, now)
+                .await;
+        }
         let mut planned = r.planned.clone();
         self.new_ones_alone(eng, &job_id, &leg_name, &mut planned)
             .await?;
@@ -846,6 +864,20 @@ impl Core {
             return Ok(());
         }
         leg.key = Some(key.clone());
+        // A try of the queue's search for what the build or a quick check
+        // failed of: the checks have just passed, and no test is asked for.
+        if let Some(o) = only
+            .as_ref()
+            .filter(|o| o.iter().all(|c| super::no_command(c)))
+        {
+            if o.iter().any(|c| c.starts_with("build:")) {
+                leg.build_only = true;
+            } else {
+                return self
+                    .finish_leg(eng, &job_id, &leg_name, Verdict::Pass, None, now)
+                    .await;
+            }
+        }
         if leg.build_only {
             leg.state = LegState::Building;
             let board = leg.board.clone();
@@ -880,6 +912,13 @@ impl Core {
                 ));
             }
             planned.retain(|p| only.contains(&p.name));
+            // A try of the queue's search, which never merges: tests that
+            // only a later lane brings do not fail here.
+            if planned.is_empty() && job.meta.stage.is_some() {
+                return self
+                    .finish_leg(eng, &job_id, &leg_name, Verdict::Pass, note, now)
+                    .await;
+            }
         }
         if planned.is_empty() {
             // The earlier "empty argument list, test nothing, PASS" bug.
@@ -928,6 +967,89 @@ impl Core {
         }
         self.make_shards(eng, &job_id, &leg_name, planned, vec![], None, false, now)
             .await
+    }
+
+    /// A quick check failed in the plan step: the commit is at fault, no
+    /// other machine need say so, and nothing is built.
+    async fn quick_check_failed(
+        &self,
+        eng: &mut Engine,
+        t: &TaskRow,
+        r: &TaskResult,
+        now: Ts,
+    ) -> Result<()> {
+        let (job_id, leg_name) = (t.spec.job.clone(), t.meta.leg.clone());
+        let Some(job) = eng.jobs.get_mut(&job_id) else {
+            return Ok(());
+        };
+        let (base, lane_shas) = (job.meta.base.clone(), job.meta.lane_shas.clone());
+        let Some(leg) = job.legs.get_mut(&leg_name) else {
+            return Ok(());
+        };
+        if leg.state != LegState::Planning {
+            return Ok(());
+        }
+        let mut notes = Vec::new();
+        let mut mergeable: Vec<String> = lane_shas.keys().cloned().collect();
+        for f in &r.failed_checks {
+            let command = format!("check:{}", f.check);
+            leg.failed.push(command.clone());
+            let mut note = format!("{} failed: {}", f.check, f.lines.join(" | "));
+            let guilty: Vec<&String> = lane_shas
+                .iter()
+                .filter(|(_, sha)| f.lanes.contains(sha))
+                .map(|(l, _)| l)
+                .collect();
+            // On a base that fails it too, a lane without it is the repair:
+            // it may merge without the others.
+            if f.on_base {
+                mergeable.retain(|l| !guilty.contains(&l));
+            }
+            for l in guilty.iter().filter(|_| !f.on_base) {
+                let of = leg.blamed.entry(l.to_string()).or_default();
+                of.push(format!("{leg_name}: {command}"));
+            }
+            if !guilty.is_empty() && !f.on_base {
+                let names: Vec<&str> = guilty.iter().map(|l| l.as_str()).collect();
+                note += &format!("; it fails with {} alone", names.join(", "));
+            }
+            if let (true, Some(base)) = (f.on_base, &base) {
+                let tries = || {
+                    vec![fleet_proto::HostTries {
+                        machine: r.machine.clone(),
+                        failures: 1,
+                        tries: 1,
+                    }]
+                };
+                let finding = fleet_proto::BaseFinding {
+                    command,
+                    base: base.clone(),
+                    outcome: fleet_proto::BaseOutcome::FailsToo,
+                    lane: tries(),
+                    on_base: tries(),
+                    passed_on: Vec::new(),
+                    tolerated: false,
+                    jobs: Vec::new(),
+                };
+                note += "; it fails on the base too";
+                leg.on_base.push(finding);
+            }
+            notes.push(note);
+        }
+        if !leg.on_base.is_empty() {
+            leg.mergeable = mergeable;
+        }
+        self.finish_leg(
+            eng,
+            &job_id,
+            &leg_name,
+            Verdict::Fail,
+            Some(notes.join("; ")),
+            now,
+        )
+        .await?;
+        // The other legs have the same tree and would say the same.
+        self.fail_fast(eng, &job_id, &leg_name).await
     }
 
     /// The host classes that test `arch`, best first: classes with an online
@@ -1321,10 +1443,13 @@ impl Core {
 
         if completed && r.rc.is_some() && t.spec.kind == TaskKind::Build {
             // The build ran and failed: the commit does not build.
+            let log = self.log_text(&id).await.ok().flatten();
+            let why = log.and_then(|l| why::build(&l)).unwrap_or_default();
             let mut note = format!(
-                "{what} failed on {} ({}), task {id}",
+                "{what} failed on {} ({}), task {id}{}{why}",
                 r.machine,
-                outcome_text(r)
+                outcome_text(r),
+                if why.is_empty() { "" } else { ": " },
             );
             if let (None, Some(key)) = (&t.spec.board, &t.spec.key) {
                 let failed = super::builders::Failed {
@@ -2290,6 +2415,7 @@ impl Core {
         let mut summary = LedgerSummary::default();
         rec.legs.values().for_each(|l| summary.add(&l.summary));
         self.db.save_job(&rec.job, &rec.meta).await?;
+        self.note_main_results(&rec);
 
         if matches!(verdict, Verdict::Pass | Verdict::Fail) {
             for leg in rec.legs.values() {
@@ -2324,6 +2450,7 @@ impl Core {
                         json!({"leg": leg.leg, "command": cmd, "failures": failures, "tries": tries}),
                     )
                     .await?;
+                    self.note_never(cmd, leg.arch, id).await?;
                 }
             }
             if rec.legs.values().any(|l| !l.flaky_ok.is_empty()) {
