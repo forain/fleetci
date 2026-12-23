@@ -20,6 +20,8 @@ x86_64 or arm64) and connects out to it, so workers need no open ports.
 - **Sends only what changed** of a disk image: blocks are matched by content.
 - **Merge queue** with batches, bisection of failures and speculative trains.
   What fails on main as well, on the same machine, strikes no lane.
+  With `search_culprit` the lane to blame is found with the failed commands
+  only; what merges has still passed every test.
 - **Limits per lane**, so that many lane runs do not hold up the merge queue,
   which goes first and may have lane work stopped and queued again. A machine
   that nobody else wants takes shards over the limit; they are stopped first.

@@ -143,6 +143,8 @@ impl Core {
         if !self.cfg.queue.base_check
             || rec.job.spec.kind != JobKind::QueueBatch
             || leg.base.is_some()
+            // A search for a culprit: that batch has asked the base already.
+            || !rec.meta.only.is_empty()
             || leg.failed.is_empty()
             // The harness or a build failed: main has no such command.
             || !leg.failed.iter().all(is_command)

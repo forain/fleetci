@@ -2262,7 +2262,8 @@ impl Sim {
                     return;
                 }
                 if v.outcome == LedgerOutcome::Fail {
-                    self.jobs[j].culprits.extend(v.failed.iter().cloned());
+                    let name = |c: &String| format!("{}: {c}", arch.as_str());
+                    self.jobs[j].culprits.extend(v.failed.iter().map(name));
                     self.end_leg(
                         j,
                         arch,
@@ -2509,10 +2510,11 @@ impl Sim {
                     tip,
                     lanes,
                     arches,
+                    only,
                     ..
                 } => {
                     changed = true;
-                    let j = self.batch_job(stage, &tip, &lanes, &arches);
+                    let j = self.batch_job(stage, &tip, &lanes, &arches, &only);
                     self.queue_inbox.push_back(Event::JobStarted {
                         stage,
                         job: self.jobs[j].id.clone(),
@@ -2542,7 +2544,14 @@ impl Sim {
         changed
     }
 
-    fn batch_job(&mut self, stage: StageId, tip: &Sha, lanes: &[String], arches: &[Arch]) -> usize {
+    fn batch_job(
+        &mut self,
+        stage: StageId,
+        tip: &Sha,
+        lanes: &[String],
+        arches: &[Arch],
+        only: &[String],
+    ) -> usize {
         self.batch_jobs += 1;
         let mut failing = BTreeSet::new();
         for lane in lanes {
@@ -2555,7 +2564,7 @@ impl Sim {
             }
             // The lane's culprit: one fixed command on one architecture.
             let h = hash64(lane);
-            let arch = arches[(h >> 40) as usize % arches.len().max(1)];
+            let arch = Arch::ALL[(h >> 40) as usize % Arch::ALL.len()];
             if let Some(cmds) = self.queue_commands.get(&arch).filter(|c| !c.is_empty()) {
                 failing.insert((arch, cmds[h as usize % cmds.len()].name.clone()));
             }
@@ -2568,7 +2577,12 @@ impl Sim {
             arches: arches.to_vec(),
             commands: arches
                 .iter()
-                .map(|a| (*a, self.queue_commands.get(a).cloned().unwrap_or_default()))
+                .map(|a| {
+                    let mut c = self.queue_commands.get(a).cloned().unwrap_or_default();
+                    let name = |c: &PlannedCommand| format!("{}: {}", a.as_str(), c.name);
+                    c.retain(|c| only.is_empty() || only.contains(&name(c)));
+                    (*a, c)
+                })
                 .collect(),
             failing,
             flaky: BTreeMap::new(),

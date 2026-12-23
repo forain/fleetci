@@ -67,15 +67,17 @@ pub struct NightReport {
 
 impl Night {
     pub fn run(&self, rules: Rules, seed: u64) -> Sim {
-        self.run_with(rules, seed, &serde_json::Map::new())
+        self.run_with(rules, seed, &Default::default(), &Default::default())
     }
 
-    /// [`Night::run`] with single scheduler settings changed.
+    /// [`Night::run`] with single settings of the scheduler and of the
+    /// merge queue changed.
     pub fn run_with(
         &self,
         rules: Rules,
         seed: u64,
         set: &serde_json::Map<String, serde_json::Value>,
+        queue: &serde_json::Map<String, serde_json::Value>,
     ) -> Sim {
         let mut truth = Truth::new(30.0);
         for m in &self.measured {
@@ -110,6 +112,13 @@ impl Night {
                 v[k] = x.clone();
             }
             cfg.sched = serde_json::from_value(v).expect("settings of the scheduler");
+        }
+        if !queue.is_empty() {
+            let mut v = serde_json::to_value(&cfg.queue).expect("plain data");
+            for (k, x) in queue {
+                v[k] = x.clone();
+            }
+            cfg.queue = serde_json::from_value(v).expect("settings of the merge queue");
         }
         let fleet = FleetModel {
             machines: self.machines.clone(),

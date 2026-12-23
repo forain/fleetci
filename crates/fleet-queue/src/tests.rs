@@ -34,6 +34,7 @@ struct RunningJob {
     lanes: Vec<String>,
     tip: Sha,
     legs: Vec<String>,
+    only: Vec<String>,
 }
 
 /// A fake server: answers test merges at once, tracks jobs and main.
@@ -134,11 +135,11 @@ impl Sim {
                         lanes,
                         arches,
                         extra_legs,
+                        only,
                         ..
                     } => {
-                        assert_eq!(
-                            arches,
-                            &Arch::ALL.to_vec(),
+                        assert!(
+                            arches == &Arch::ALL.to_vec() || !only.is_empty(),
                             "both arches are always requested"
                         );
                         self.jobs.retain(|j| j.stage != *stage);
@@ -147,6 +148,7 @@ impl Sim {
                             lanes: lanes.clone(),
                             tip: tip.clone(),
                             legs: extra_legs.clone(),
+                            only: only.clone(),
                         });
                         self.next_job += 1;
                         todo.push_back(Event::JobStarted {
@@ -190,7 +192,7 @@ impl Sim {
             arches: arches.to_vec(),
             flaky_ok: false,
             culprit_commands: if verdict == Verdict::Fail {
-                vec!["x86_64:pipetest".into()]
+                vec!["x86_64: pipetest".into()]
             } else {
                 vec![]
             },
@@ -513,9 +515,9 @@ fn two_strikes_remove_with_reason_and_culprit_commands() {
     );
     let removed = records(&second, "queue.remove")[0];
     assert_eq!(removed["reason"], "2 strikes");
-    assert_eq!(removed["commands"], serde_json::json!(["x86_64:pipetest"]));
+    assert_eq!(removed["commands"], serde_json::json!(["x86_64: pipetest"]));
     assert_eq!(removed["sha"], lane_sha("a").0.as_str());
-    assert_eq!(s.q.culprit_commands("a"), ["x86_64:pipetest".to_string()]);
+    assert_eq!(s.q.culprit_commands("a"), ["x86_64: pipetest".to_string()]);
     assert!(ledger(&second)
         .iter()
         .any(|l| l.starts_with("skip a ") && l.ends_with(": 2 strikes")));
@@ -1551,4 +1553,259 @@ fn lanes_that_may_merge_are_tested_again_without_the_others() {
     fail_with(&mut s, &[], &["aarch64: t"], &["a"]);
     s.tick();
     assert!(s.jobs.is_empty());
+}
+
+// ----- the search for the culprit of a failed batch -----------------------
+
+fn searching(lanes: &[&str], k: u32) -> Sim {
+    let mut s = Sim::new(QueueConfig {
+        search_culprit: true,
+        k_min: k,
+        ..Default::default()
+    });
+    for l in lanes {
+        s.add(l, 0);
+    }
+    s
+}
+
+/// Runs to the end; every job as its lanes and whether it was a try only.
+fn jobs_run(s: &mut Sim) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    s.tick();
+    while !s.jobs.is_empty() {
+        out.push((s.jobs[0].lanes.join(""), !s.jobs[0].only.is_empty()));
+        s.finish(0);
+        s.tick();
+        assert!(out.len() < 100, "queue does not converge: {out:?}");
+    }
+    out
+}
+
+/// Every fast-forward went to a tip that a whole job had tested.
+fn merged_tips(s: &Sim) -> Vec<Sha> {
+    s.log
+        .iter()
+        .filter_map(|a| match a {
+            Action::FastForward { main_to, .. } => Some(main_to.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_search_names_the_culprit_and_the_rest_is_tested_whole() {
+    let mut s = searching(&["a", "b", "c", "d", "e", "f"], 6);
+    s.bad.insert("e".into());
+    let jobs = jobs_run(&mut s);
+    let want = [
+        ("abcdef", false),
+        ("abc", true),
+        ("abcd", true),
+        ("abcde", true),
+        ("abcdf", false),
+        // Alone, with the whole suite, until its strikes are up.
+        ("e", false),
+        ("e", false),
+    ];
+    let got: Vec<(&str, bool)> = jobs.iter().map(|(l, t)| (l.as_str(), *t)).collect();
+    assert_eq!(got, want);
+    for l in ["a", "b", "c", "d", "f"] {
+        assert_eq!(s.state(l), EntryState::Merged, "{l}");
+        assert_eq!(s.entry(l).strikes, 0, "{l}");
+    }
+    assert_eq!(s.state("e"), EntryState::Removed);
+}
+
+#[test]
+fn a_try_asks_only_for_the_failed_commands_and_never_merges() {
+    let mut s = searching(&["a", "b"], 2);
+    s.bad.insert("b".into());
+    s.tick();
+    s.finish(0);
+    let acts = &s.log;
+    let asked: Vec<_> = acts
+        .iter()
+        .filter_map(|a| match a {
+            Action::StartBatchJob {
+                lanes,
+                arches,
+                only,
+                extra_legs,
+                tip,
+                ..
+            } if !only.is_empty() => Some((lanes, arches, only, extra_legs, tip)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 1);
+    let (lanes, arches, only, extra, tip) = asked[0];
+    assert_eq!(lanes, &["a"]);
+    assert_eq!(arches, &[Arch::X86_64]);
+    assert_eq!(only, &["x86_64: pipetest"]);
+    assert!(extra.is_empty());
+    let tip = tip.clone();
+    // The try passes, even on both architectures: main stays.
+    let main = s.main.clone();
+    s.finish_with(0, Verdict::Pass, &Arch::ALL);
+    assert_eq!(s.main, main);
+    assert!(!merged_tips(&s).contains(&tip));
+    // `a` is tested once more, with everything.
+    assert_eq!(s.jobs[0].lanes, ["a"]);
+    assert!(s.jobs[0].only.is_empty());
+}
+
+#[test]
+fn without_the_setting_a_failed_batch_is_halved_as_before() {
+    let mut s = Sim::new(QueueConfig {
+        k_min: 4,
+        ..Default::default()
+    });
+    for l in ["a", "b", "c", "d"] {
+        s.add(l, 0);
+    }
+    s.bad.insert("a".into());
+    let jobs = jobs_run(&mut s);
+    assert!(jobs.iter().all(|(_, only)| !only));
+    assert_eq!(jobs[1].0, "ab");
+}
+
+#[test]
+fn two_culprits_of_the_same_failure_end_in_halving() {
+    let mut s = searching(&["a", "b", "c", "d", "e", "f", "g", "h"], 8);
+    s.bad.extend(["c".to_string(), "g".to_string()]);
+    jobs_run(&mut s);
+    for l in ["a", "b", "d", "e", "f", "h"] {
+        assert_eq!(s.state(l), EntryState::Merged, "{l}");
+    }
+    for l in ["c", "g"] {
+        assert_eq!(s.state(l), EntryState::Removed, "{l}");
+    }
+}
+
+#[test]
+fn what_no_command_of_a_test_leg_explains_is_not_searched() {
+    for culprits in [
+        vec![],
+        vec!["rpi5-check: build".to_string()],
+        vec!["x86_64: pipetest".to_string(), "kvmgate: x".to_string()],
+    ] {
+        let mut s = searching(&["a", "b"], 2);
+        s.tick();
+        let job = s.jobs.remove(0);
+        s.feed(Event::JobFinished {
+            base: Default::default(),
+            summary: None,
+            stage: job.stage,
+            verdict: Verdict::Fail,
+            arches: Arch::ALL.to_vec(),
+            flaky_ok: false,
+            culprit_commands: culprits.clone(),
+        });
+        assert_eq!(s.jobs[0].lanes, ["a"], "{culprits:?}");
+        assert!(s.jobs[0].only.is_empty(), "{culprits:?}");
+    }
+}
+
+#[test]
+fn a_try_without_an_answer_ends_in_halving() {
+    for verdict in [Verdict::InfraError, Verdict::Inconclusive] {
+        let mut s = searching(&["a", "b", "c", "d"], 4);
+        s.bad.insert("d".into());
+        s.tick();
+        s.finish(0);
+        assert!(!s.jobs[0].only.is_empty());
+        s.finish_with(0, verdict, &[]);
+        assert_eq!(s.jobs[0].lanes, ["a", "b"]);
+        assert!(s.jobs[0].only.is_empty());
+        jobs_run(&mut s);
+        for l in ["a", "b", "c"] {
+            assert_eq!(s.state(l), EntryState::Merged, "{l}");
+        }
+        assert_eq!(s.state("d"), EntryState::Removed);
+    }
+}
+
+#[test]
+fn a_try_that_fails_of_something_else_blames_nobody() {
+    let mut s = searching(&["a", "b", "c", "d"], 4);
+    s.tick();
+    s.finish_with(0, Verdict::Fail, &Arch::ALL);
+    let job = s.jobs.remove(0);
+    s.feed(Event::JobFinished {
+        base: Default::default(),
+        summary: None,
+        stage: job.stage,
+        verdict: Verdict::Fail,
+        arches: vec![Arch::X86_64],
+        flaky_ok: false,
+        culprit_commands: vec![],
+    });
+    assert_eq!(s.jobs[0].lanes, ["a", "b"]);
+    assert!(s.jobs[0].only.is_empty());
+}
+
+#[test]
+fn a_lane_that_leaves_ends_the_search() {
+    // In the running try, and outside it.
+    for gone in ["a", "d"] {
+        let mut s = searching(&["a", "b", "c", "d"], 4);
+        s.tick();
+        s.finish_with(0, Verdict::Fail, &Arch::ALL);
+        s.feed(Event::Remove {
+            lane: gone.into(),
+            reason: "withdrawn".into(),
+            by: "tester".into(),
+        });
+        jobs_run(&mut s);
+        for l in ["a", "b", "c", "d"].iter().filter(|l| **l != gone) {
+            assert_eq!(s.state(l), EntryState::Merged, "{l}, without {gone}");
+        }
+        assert_eq!(s.state(gone), EntryState::Removed);
+    }
+}
+
+#[test]
+fn a_search_survives_a_restart() {
+    let mut s = searching(&["a", "b", "c", "d"], 4);
+    s.bad.insert("c".into());
+    s.tick();
+    s.finish(0);
+    let text = serde_json::to_string(&s.q).unwrap();
+    s.q = serde_json::from_str(&text).unwrap();
+    s.finish(0);
+    jobs_run(&mut s);
+    assert_eq!(s.state("c"), EntryState::Removed);
+    assert_eq!(s.state("d"), EntryState::Merged);
+}
+
+#[test]
+fn a_state_from_before_the_search_loads() {
+    let s = Sim::with_lanes(&["a", "b"]);
+    let mut v = serde_json::to_value(&s.q).unwrap();
+    let q = v.as_object_mut().unwrap();
+    q.remove("search");
+    q.remove("searched");
+    for slot in q["slots"].as_array_mut().unwrap() {
+        slot.as_object_mut().unwrap().remove("suspect");
+    }
+    let back: Queue = serde_json::from_value(v).unwrap();
+    assert_eq!(back, s.q);
+}
+
+#[test]
+fn a_suspect_waits_until_the_others_are_through() {
+    let mut s = searching(&["a", "b", "c"], 3);
+    s.bad.insert("a".into());
+    s.tick();
+    s.finish(0);
+    s.add("x", 0);
+    s.add("y", 0);
+    let jobs = jobs_run(&mut s);
+    let whole: Vec<&str> = jobs
+        .iter()
+        .filter(|(_, only)| !only)
+        .map(|(l, _)| l.as_str())
+        .collect();
+    assert_eq!(whole, ["bc", "xy", "a", "a"]);
 }

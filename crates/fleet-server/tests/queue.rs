@@ -254,6 +254,67 @@ async fn a_batch_is_tested_again_after_an_infrastructure_error() {
     assert!(jobs.iter().all(|j| j.spec.sha == r.main()));
 }
 
+/// `search_culprit`: the lane that fails is found with the failed command
+/// only, and the others merge after a run of everything.
+#[tokio::test]
+async fn a_culprit_is_searched_with_the_failed_command_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig_with(tmp.path(), QueueMode::Live, |c| {
+        c.queue.tuning.search_culprit = true;
+        c.queue.tuning.k_min = 3;
+    })
+    .await;
+    let mut lanes = Vec::new();
+    // Nothing starts before all are there.
+    post(&r.f.core, "/api/v1/queue/pause", r#"{"reason": "test"}"#).await;
+    for n in ["a", "bad", "c"] {
+        let sha = r.lane(n, &[(n, b"x\n")], n);
+        r.add(n, &sha, &format!("Merge lane {n}")).await;
+        lanes.push(sha);
+    }
+    let bad = lanes[1].clone();
+    let git = r.repo.git.clone();
+    fail_t2(&r, ALL, move |sha| {
+        git.is_ancestor(&bad, sha).unwrap_or(false)
+    });
+    post(&r.f.core, "/api/v1/queue/resume", "{}").await;
+    r.settle().await;
+
+    for n in ["a", "c"] {
+        let e = r.entry(n).await;
+        assert_eq!((e.state, e.strikes), (EntryState::Merged, 0), "{n}");
+    }
+    assert_eq!(r.entry("bad").await.state, EntryState::Removed);
+    let main = r.main();
+    assert!(!r.repo.git.is_ancestor(&lanes[1], &main).unwrap());
+
+    let mut tries = 0;
+    for j in r.jobs(false).await {
+        let ran: Vec<(Arch, String)> =
+            r.f.offers_of(&j.id, TaskKind::TestShard)
+                .into_iter()
+                .flat_map(|(_, s)| {
+                    let arch = s.requirements.arch;
+                    s.commands.into_iter().map(move |c| (arch, c.name))
+                })
+                .collect();
+        let only_t2 = ran.iter().all(|(a, c)| *a == Arch::Aarch64 && c == "t2");
+        if only_t2 {
+            tries += 1;
+            assert_ne!(j.spec.sha, main, "a try is no reason to merge");
+        }
+    }
+    assert_eq!(tries, 2, "[a] passes, [a bad] fails");
+    let whole = r.jobs(false).await.into_iter().find(|j| j.spec.sha == main);
+    let res =
+        r.f.result(&whole.expect("the merged tip was tested").id)
+            .await;
+    assert_eq!(res.legs.len(), 2);
+    // The base was asked for whole batches only.
+    let ledger = r.ledger().await;
+    assert!(ledger.contains("found: bad fails aarch64: t2"), "{ledger}");
+}
+
 #[tokio::test]
 async fn shadow_mode_records_the_verdict_and_moves_no_ref() {
     let tmp = tempfile::tempdir().unwrap();

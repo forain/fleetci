@@ -237,6 +237,12 @@ merge_base_broken    = false   # true: merge without the pass elsewhere
 # strike. Upgrade and configure a worker before turning a check on here.
 [queue.tuning]
 always_legs = ["rpi5-check"]
+# After a failed batch: find the lane to blame with only the commands that
+# failed, on the first half of its lanes, then a quarter more or less, instead of
+# testing each half in full. The other lanes are then tested in full together, and
+# the lane it names alone, after the others: the search merges nothing and gives no
+# strike. When it finds no answer the batch is halved as without it. Default: false.
+# search_culprit = true
 
 # The server's artifact store (design 10.5). Default dir: <state_dir>/artifacts.
 [artifacts]

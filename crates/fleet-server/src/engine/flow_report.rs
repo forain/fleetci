@@ -29,6 +29,9 @@ fn purpose(job: &Job, meta: &JobMeta) -> &'static str {
     if meta.base_of.is_some() {
         return "queue: does main fail too";
     }
+    if meta.stage.is_some() && !meta.only.is_empty() {
+        return "queue: which lane fails";
+    }
     match (job.spec.kind, job.verdict) {
         (JobKind::QueueBatch, Some(Verdict::Pass)) => "queue: passed",
         (JobKind::QueueBatch, None) => "queue: at work",

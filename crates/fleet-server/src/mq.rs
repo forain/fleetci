@@ -351,6 +351,15 @@ pub fn push_check(
     })
 }
 
+/// `<leg>: <command>` lines as [`JobMeta::only`].
+fn by_leg(commands: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (leg, c) in commands.iter().filter_map(|c| c.split_once(": ")) {
+        out.entry(leg.to_string()).or_default().push(c.to_string());
+    }
+    out
+}
+
 /// What a finished batch job says about its base.
 fn base_report(rec: &JobRec, verdict: Verdict) -> BaseReport {
     let commands: Vec<OnBase> = rec
@@ -552,6 +561,7 @@ impl Core {
                 lanes,
                 arches,
                 extra_legs,
+                only,
             } => {
                 // A restart can ask twice: one job per stage and tip. A job
                 // the queue has had its answer from is not it: after an
@@ -604,6 +614,7 @@ impl Core {
                             lanes,
                             base: Some(base),
                             extra_legs,
+                            only: by_leg(&only),
                             ..Default::default()
                         };
                         self.create_job(spec, "queue", meta)

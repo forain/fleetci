@@ -79,6 +79,9 @@ enum Cmd {
         /// Change a scheduler setting: `queue_share=0`.
         #[arg(long = "set", value_name = "KEY=JSON")]
         set: Vec<String>,
+        /// Change a merge-queue setting: `search_culprit=true`.
+        #[arg(long = "queue", value_name = "KEY=JSON")]
+        queue: Vec<String>,
     },
     /// Run a built-in scenario: mac-busy, queue-culprit, faults, availability.
     Scenario {
@@ -337,16 +340,20 @@ fn main() -> Result<()> {
             seeds,
             rules: only,
             set,
+            queue,
         } => {
             use fleet_sim::night::{Night, Rules};
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
             let night: Night = serde_json::from_str(&text).context("the recorded stretch")?;
-            let mut settings = serde_json::Map::new();
-            for s in &set {
-                let (k, v) = s.split_once('=').context("--set wants KEY=JSON")?;
-                settings.insert(k.to_string(), serde_json::from_str(v)?);
-            }
+            let parse = |list: &[String]| -> Result<serde_json::Map<String, serde_json::Value>> {
+                let one = |s: &String| {
+                    let (k, v) = s.split_once('=').context("a setting is KEY=JSON")?;
+                    Ok((k.to_string(), serde_json::from_str(v)?))
+                };
+                list.iter().map(one).collect()
+            };
+            let (settings, queue) = (parse(&set)?, parse(&queue)?);
             for (name, rules) in [
                 ("before", Rules::Before),
                 ("queue-first", Rules::QueueFirst),
@@ -356,7 +363,7 @@ fn main() -> Result<()> {
                     continue;
                 }
                 for seed in 1..=seeds {
-                    let r = night.report(&night.run_with(rules, seed, &settings));
+                    let r = night.report(&night.run_with(rules, seed, &settings, &queue));
                     println!("{rules:?} seed {seed}: {}", serde_json::to_string(&r)?);
                 }
             }
