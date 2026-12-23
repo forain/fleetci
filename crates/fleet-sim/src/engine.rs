@@ -419,6 +419,7 @@ fn why_kind(w: &WhyNot) -> String {
         WhyNot::LaterFinish { .. } => "later-finish".to_string(),
         WhyNot::TooSlow { .. } => "too-slow".to_string(),
         WhyNot::Avoided => "avoided".to_string(),
+        WhyNot::Emulated => "emulated".to_string(),
         WhyNot::Reserved { .. } => "reserved".to_string(),
         WhyNot::NoBuildEstimate { .. } => "no-build-estimate".to_string(),
         WhyNot::OverflowNotNeeded { .. } => "overflow-not-needed".to_string(),

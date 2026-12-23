@@ -106,6 +106,7 @@ Tests that run alone (`tasks.exclusive_commands`) need an empty machine:
 | `quiet_queue_first` | `true` | for the merge queue a machine is emptied at once |
 | `quiet_preempt_after_s` | 180 | a batch that waits only for this has lane work stopped after so long; -1: never |
 | `quiet_preempt_build_left_s` | 300 | ... but no build that is done this soon |
+| `emulated_gives_way` | `false` | lane shards with emulated guests are stopped for shorter tests that run alone, and those are emulated themselves only when no machine with acceleration comes free within `quiet_patience_s` |
 | `drain_takes_builds` | `true` | work that ends before the machine is empty may still start |
 
 Lanes and the merge queue:

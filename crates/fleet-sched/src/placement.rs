@@ -153,6 +153,9 @@ pub enum WhyNot {
         finish_s: f64,
         regular_finish_s: f64,
     },
+    /// Its guests would be emulated here, and a machine that need not do that
+    /// can take the task as soon as it is less busy.
+    Emulated,
     /// As many shards of its lane run as may at once.
     LaneLimit {
         lane: String,
@@ -197,6 +200,9 @@ impl std::fmt::Display for WhyNot {
             }
             WhyNot::NoBuildEstimate { .. } => write!(f, "has no known time for this build"),
             WhyNot::OverflowNotNeeded { .. } => write!(f, "is not needed for the build"),
+            WhyNot::Emulated => {
+                write!(f, "would emulate the guest, another machine is only busy")
+            }
             WhyNot::LaneLimit { lane } => {
                 write!(f, "lane limit: enough shards of {lane} run already")
             }
@@ -1040,6 +1046,18 @@ fn evaluate(
             .map(|t| (t + after_s - state.now).max(0) as f64);
         let mut stoppable: Vec<(&TaskId, f64)> = Vec::new();
         let mut extras: Vec<(&TaskId, f64)> = Vec::new();
+        // An emulated guest is slow, and holds up everything else that has to
+        // run alone here. Stopping it must cost less than waiting for it.
+        let gives_way = |t: &ActiveTask, left: f64| {
+            let ran_s = t.started.map_or(0, |s| state.now - s) as f64;
+            cfg.emulated_gives_way
+                && quiet
+                && el.accel != Some(Accel::Tcg)
+                && t.may_stop
+                && t.spec.kind == TaskKind::TestShard
+                && host.accel_for(&t.spec.requirements) == Some(Accel::Tcg)
+                && left > run_s.max(ran_s).max(STOP_MIN_LEFT_S)
+        };
         for t in &host.active {
             let left = remaining_s(state, host, t);
             let worth_it = match t.spec.kind {
@@ -1049,7 +1067,7 @@ fn evaluate(
             };
             if preemptible(t) {
                 preempt.push(t.spec.id.clone());
-            } else if t.may_stop && t.extra && worth_it {
+            } else if (t.may_stop && t.extra && worth_it) || gives_way(t, left) {
                 extras.push((&t.spec.id, left));
             } else if t.may_stop && worth_it && stop_in_s.is_some() {
                 stoppable.push((&t.spec.id, left));
@@ -1065,8 +1083,8 @@ fn evaluate(
                 delay = delay.max(left.min(stop_in_s.unwrap_or(f64::INFINITY)));
             }
         }
-        // Shards over the limit of their lane go at any time, but not before
-        // that helps either.
+        // Shards over the limit of their lane, and emulated ones, go at any
+        // time, but not before that helps either.
         if delay <= CHANGE_OVER_S {
             preempt.extend(extras.iter().map(|(id, _)| (*id).clone()));
         }
@@ -1256,6 +1274,11 @@ fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
 /// to empty at once, only what ends in time by its limits starts beside
 /// that, and when the batch waits for nothing else, lane work is stopped.
 ///
+/// With [`SchedConfig::emulated_gives_way`](crate::SchedConfig) lane shards
+/// whose guests are emulated do not keep a machine from quiet shards that are
+/// shorter: they are stopped and queued again. A quiet shard itself waits up
+/// to `quiet_patience_s` for a machine with acceleration.
+///
 /// Bound: once a quiet shard's job is `quiet_patience_s` old and the pause
 /// of a host with its images is over, that host is emptied for it, however
 /// long its tasks still run, and nothing starts there that would make that
@@ -1436,6 +1459,27 @@ pub fn plan(state: &SchedState) -> Plan {
                 why.push((machine, WhyNot::LaterFinish { finish_s }));
             }
             cands.retain(|c| !wanted(c));
+        }
+        // A shard that runs alone keeps its machine from everything else, and
+        // without acceleration for long: it waits a while for a machine that
+        // has it and is only too busy to take anything now.
+        if state.config.emulated_gives_way
+            && is_quiet_shard(spec)
+            && task.class < PriorityClass::Queue
+            && state.now - task.created < state.config.quiet_patience_s
+            && cands.iter().all(|c| c.accel == Some(Accel::Tcg))
+            && why.iter().any(|(m, w)| {
+                let fast = |h: &HostState| {
+                    h.accel_for(&spec.requirements)
+                        .is_some_and(|a| a != Accel::Tcg)
+                };
+                matches!(w, WhyNot::Inadmissible { reason } if reason.passes())
+                    && state.host(m).is_some_and(fast)
+            })
+        {
+            for c in cands.drain(..) {
+                why.push((works[c.idx].host.id().clone(), WhyNot::Emulated));
+            }
         }
         if is_quiet_shard(spec) {
             let before: Vec<(usize, f64)> = cands.iter().map(|c| (c.idx, c.finish_s)).collect();
@@ -2417,6 +2461,76 @@ mod tests {
         have_key(&mut idle, &q);
         let p = plan(&state(vec![d, idle], vec![q]));
         assert_eq!(places(&p), [("lat", "laptop")]);
+    }
+
+    #[test]
+    fn an_emulated_shard_gives_way_to_a_short_one_that_runs_alone() {
+        let q = quiet("lat", Arch::X86_64);
+        let slow = |id: &str, elapsed: i64, alone: bool| {
+            let mut t = task(id, Arch::Aarch64, 10);
+            if alone {
+                t.spec.requirements.exclusive = Exclusive::Quiet;
+            }
+            let mut d = desktop();
+            have_key(&mut d, &q);
+            run_on(&mut d, &t, elapsed);
+            d
+        };
+        let go = |d: HostState, on: bool| {
+            let mut s = state(vec![d], vec![q.clone()]);
+            s.config.emulated_gives_way = on;
+            plan(&s)
+        };
+        // 10 commands take 600 / 0.16 = 3750 s there.
+        for alone in [false, true] {
+            let p = go(slow("emu", 60, alone), true);
+            assert_eq!(p.preempted(), [&TaskId::new("emu")], "alone: {alone}");
+            assert_eq!(p.waiting_for("lat").unwrap().est_start_s, Some(0.0));
+            // Off, and when more than half of it is done, it is waited for.
+            assert!(go(slow("emu", 60, alone), false).preempted().is_empty());
+            assert!(go(slow("emu", 2000, alone), true).preempted().is_empty());
+        }
+        // It was stopped often enough, or belongs to the merge queue.
+        let mut d = slow("emu", 60, false);
+        d.active[0].may_stop = false;
+        assert!(go(d, true).preempted().is_empty());
+        // A guest with acceleration goes on.
+        let mut d = desktop();
+        have_key(&mut d, &q);
+        run_on(&mut d, &task("kvm", Arch::X86_64, 10), 60);
+        assert!(go(d, true).preempted().is_empty());
+        // Not while other work keeps the machine busy for longer anyway.
+        let mut d = slow("emu", 60, false);
+        run_on(&mut d, &task("kvm", Arch::X86_64, 10), 60);
+        let p = go(d, true);
+        assert!(p.preempted().is_empty());
+        assert_eq!(p.waiting_for("lat").unwrap().est_start_s, Some(540.0));
+    }
+
+    #[test]
+    fn a_shard_that_runs_alone_is_emulated_only_when_no_other_way_is_near() {
+        let q = quiet("lat", Arch::Aarch64);
+        let mut d = desktop();
+        have_key(&mut d, &q);
+        let mut m = mac();
+        have_key(&mut m, &q);
+        // The mac is so busy that its heartbeat is late.
+        snap(&mut m).ts = NOW - 100;
+        let go = |m: &HostState, q: &QueuedTask, on: bool| {
+            let mut s = state(vec![d.clone(), m.clone()], vec![q.clone()]);
+            s.config.emulated_gives_way = on;
+            plan(&s)
+        };
+        assert_eq!(places(&go(&m, &q, false)), [("lat", "desktop")]);
+        let p = go(&m, &q, true);
+        assert!(places(&p).is_empty(), "{:?}", p.decisions);
+        assert_eq!(why(&p, "lat", "desktop"), &WhyNot::Emulated);
+        // Not for ever, and not for a machine that is away.
+        let mut old = q.clone();
+        old.created = NOW - 3600;
+        assert_eq!(places(&go(&m, &old, true)), [("lat", "desktop")]);
+        m.view.state = MachineState::Offline;
+        assert_eq!(places(&go(&m, &q, true)), [("lat", "desktop")]);
     }
 
     #[test]

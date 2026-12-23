@@ -99,6 +99,12 @@ pub struct SchedConfig {
     pub quiet_preempt_after_s: i64,
     /// ... but not a build that is done within this many seconds.
     pub quiet_preempt_build_left_s: f64,
+    /// A shard of a lane run whose guests are emulated does not keep a
+    /// machine from a shorter one that has to run alone: it is stopped and
+    /// queued again, at most twice, when more of it is left than was done.
+    /// And one that runs alone itself is emulated only when no machine with
+    /// acceleration is near, for `quiet_patience_s`.
+    pub emulated_gives_way: bool,
     /// Image transfer time assumed for a receiving host without its own number.
     pub default_transfer_s: f64,
     /// A running task is assumed to need at least this much longer.
@@ -270,6 +276,7 @@ impl Default for SchedConfig {
             waiting_adds_up: false,
             quiet_preempt_after_s: 180,
             quiet_preempt_build_left_s: 300.0,
+            emulated_gives_way: false,
             default_transfer_s: 60.0,
             min_remaining_s: 30.0,
             backfill_max_slowdown: None,
