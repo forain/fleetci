@@ -39,7 +39,8 @@ const IDLE_PRIORITY: i32 = -100;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct MainTests {
-    /// Each suite outside the queue's run is run on main this often. 0: off.
+    /// Each suite outside the queue's run is run on main this often. 0: only
+    /// those whose options say how often.
     pub every_hours: u32,
     /// An alert for tests that have not passed on main for so long.
     pub alert_days: u32,
@@ -72,6 +73,11 @@ pub struct SuiteOptions {
     pub env: BTreeMap<String, String>,
     /// Names from `offers`.
     pub needs: Vec<String>,
+    /// In place of `main_tests.every_hours`.
+    pub every_hours: Option<u32>,
+    /// A command of it may take at least this long, whatever is known about
+    /// it. The first run of a long test has no other way to end well.
+    pub limit_s: Option<u64>,
     /// Not run at all, for this reason. It is still listed.
     pub leave_out: Option<String>,
 }
@@ -105,11 +111,41 @@ impl MainTests {
                     "main_tests.options: {n:?} is not in main_tests.offers"
                 ));
             }
+            if o.every_hours == Some(0) {
+                return Err(anyhow!(
+                    "main_tests.options: every_hours cannot be 0; leave_out takes a suite out"
+                ));
+            }
             if o.leave_out.as_ref().is_some_and(|r| r.trim().is_empty()) {
                 return Err(anyhow!("main_tests.options: leave_out needs a reason"));
             }
         }
         Ok(())
+    }
+
+    /// Whether anything is run at all.
+    pub fn on(&self) -> bool {
+        self.shortest_s() > 0
+    }
+
+    /// The shortest time between two runs of a suite, in seconds. 0: none is run.
+    fn shortest_s(&self) -> i64 {
+        let own = self.options.iter().filter_map(|o| o.every_hours);
+        let all = own.chain([self.every_hours]).filter(|h| *h > 0);
+        all.min().map_or(0, |h| i64::from(h) * 3600)
+    }
+
+    /// Seconds between two runs of a suite. `None`: it is not run.
+    fn every_s(&self, suite: &str, arch: Arch) -> Option<i64> {
+        let own = self.of(suite, arch).ok()?.every_hours;
+        let hours = own.unwrap_or(self.every_hours);
+        (hours > 0).then_some(i64::from(hours) * 3600)
+    }
+
+    /// See [`SuiteOptions::limit_s`].
+    pub(super) fn limit_s(&self, suite: &str, arch: Arch) -> u64 {
+        let o = self.of(suite, arch).ok();
+        o.and_then(|o| o.limit_s).unwrap_or(0)
     }
 
     /// The options of a suite; `Err` with the reason when it is not run.
@@ -293,7 +329,7 @@ fn wanted<'a>(
         .suites
         .keys()
         .map(|s| (s.as_str(), missing(s)))
-        .filter(|(s, m)| !m.is_empty() && cfg.of(s, arch).is_ok())
+        .filter(|(s, m)| !m.is_empty() && cfg.every_s(s, arch).is_some())
         .collect();
     kept.sort_by_key(|(s, m)| (std::cmp::Reverse(m.len()), *s));
     let mut i = 0;
@@ -382,7 +418,7 @@ impl Core {
     /// A job has ended whose commit is main's, or becomes it. Kept until the
     /// next step: the caller holds the engine, which that step asks.
     pub(super) fn note_main_results(&self, rec: &JobRec) {
-        if self.cfg.main_tests.every_hours > 0 && self.is_of_main(rec) {
+        if self.cfg.main_tests.on() && self.is_of_main(rec) {
             let mut inbox = self.main_results.lock().expect("not poisoned");
             inbox.push(rec.clone());
         }
@@ -433,8 +469,8 @@ impl Core {
 
     /// Lists, judges and starts what is due.
     pub async fn main_tests_pump(&self) -> Result<()> {
-        let every = i64::from(self.cfg.main_tests.every_hours) * 3600;
-        if every == 0 || self.cfg.queue.git_dir.is_none() {
+        let shortest = self.cfg.main_tests.shortest_s();
+        if shortest == 0 || self.cfg.queue.git_dir.is_none() {
             return Ok(());
         }
         let now = self.clock.now();
@@ -447,8 +483,8 @@ impl Core {
             self.take_results(&mut st, rec);
         }
         self.main_tests_judge(&mut st, now).await?;
-        self.main_tests_list(&mut st, &main, every, now).await?;
-        self.main_tests_start(&mut st, &main, every, now).await?;
+        self.main_tests_list(&mut st, &main, shortest, now).await?;
+        self.main_tests_start(&mut st, &main, now).await?;
         self.main_tests_stale(&mut st, now).await?;
         if st != before {
             self.save_main_tests(&st).await?;
@@ -616,13 +652,7 @@ impl Core {
         Ok(job.map_err(|e| anyhow!("starting it: {e}"))?.id)
     }
 
-    async fn main_tests_start(
-        &self,
-        st: &mut State,
-        main: &Sha,
-        every: i64,
-        now: Ts,
-    ) -> Result<()> {
+    async fn main_tests_start(&self, st: &mut State, main: &Sha, now: Ts) -> Result<()> {
         let states = self.machine_states().await;
         let online: BTreeSet<MachineId> = states
             .iter()
@@ -657,21 +687,24 @@ impl Core {
             });
             (load, wait, idle, late)
         };
-        let mut due: Vec<(Ts, Arch, String)> = Vec::new();
+        let mut due: Vec<(Ts, Arch, String, i64)> = Vec::new();
         for arch in Arch::ALL {
             let Some(listed) = st.listed.get(arch.as_str()) else {
                 continue;
             };
             for suite in wanted(listed, &self.of_queue(listed), &self.cfg.main_tests, arch) {
                 let done = st.runs.get(&run_key(arch, suite)).map_or(0, |r| r.done);
+                let Some(every) = self.cfg.main_tests.every_s(suite, arch) else {
+                    continue;
+                };
                 if now - done >= every {
-                    due.push((done, arch, suite.to_string()));
+                    due.push((done, arch, suite.to_string(), every));
                 }
             }
         }
         due.sort();
         let mut late_open = late_open;
-        for (done, arch, suite) in due {
+        for (done, arch, suite, every) in due {
             // One that never ran has waited since it was first listed.
             let seen = |c: &(String, _)| st.tests.get(&test_key(arch, &suite, &c.0));
             let first = st.listed[arch.as_str()].suites[&suite].iter();
@@ -755,7 +788,7 @@ impl Core {
                     && !na
                     && !gate
                     && age >= limit
-                    && self.cfg.main_tests.of(suite, a).is_ok())
+                    && self.cfg.main_tests.every_s(suite, a).is_some())
                 .then_some((arch, suite, command, age / DAY_S))
             })
             .collect();
@@ -820,7 +853,7 @@ impl Core {
     }
 
     pub(super) async fn main_test_alerts(&self) -> Result<Vec<Alert>> {
-        if self.cfg.main_tests.every_hours == 0 {
+        if !self.cfg.main_tests.on() {
             return Ok(Vec::new());
         }
         let st = self.main_tests_state().await?;
@@ -995,6 +1028,38 @@ mod tests {
             options,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_suite_can_have_a_period_of_its_own() {
+        let nightly = SuiteOptions {
+            suites: vec!["long".into()],
+            arches: vec![Arch::X86_64],
+            every_hours: Some(24),
+            limit_s: Some(7200),
+            ..Default::default()
+        };
+        let l = listed(&[("boot", &["b"]), ("long", &["l"]), ("other", &["o"])]);
+        let of_queue = BTreeSet::from(["b"]);
+        let (x64, a64) = (Arch::X86_64, Arch::Aarch64);
+        // Nothing else is run, or everything else less often.
+        let mut c = cfg(vec![nightly.clone()]);
+        c.every_hours = 0;
+        assert!(c.on() && c.validate(|_| true).is_ok());
+        assert_eq!(c.shortest_s(), 24 * 3600);
+        assert_eq!(wanted(&l, &of_queue, &c, x64), ["long"]);
+        assert!(wanted(&l, &of_queue, &c, a64).is_empty());
+        c.every_hours = 168;
+        assert_eq!(wanted(&l, &of_queue, &c, x64), ["long", "other"]);
+        assert_eq!(c.every_s("long", x64), Some(24 * 3600));
+        assert_eq!(c.every_s("other", x64), Some(168 * 3600));
+        assert_eq!((c.limit_s("long", x64), c.limit_s("other", x64)), (7200, 0));
+        let mut never = nightly;
+        never.every_hours = Some(0);
+        assert!(cfg(vec![never]).validate(|_| true).is_err());
+        c = cfg(vec![]);
+        c.every_hours = 0;
+        assert!(!c.on());
     }
 
     #[test]

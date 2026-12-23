@@ -329,6 +329,62 @@ async fn a_suite_that_fails_on_two_machines_is_broken_on_main() {
 }
 
 #[tokio::test]
+async fn one_suite_can_run_every_night_without_the_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), ("", &[]), |c| {
+        c.main_tests.every_hours = 0;
+        c.main_tests.options.push(SuiteOptions {
+            suites: vec!["one".into()],
+            arches: vec![Arch::X86_64],
+            every_hours: Some(24),
+            limit_s: Some(7200),
+            ..Default::default()
+        });
+    })
+    .await;
+    r.hold.store(true, Ordering::SeqCst);
+    // The first step asks for the suites, a later one starts what is due.
+    for _ in 0..3 {
+        r.f.core.main_tests_pump().await.unwrap();
+        for j in r.jobs().await {
+            if j.spec.env.contains_key(ENV_LIST_SUITES) {
+                r.f.finished(&j.id).await;
+            }
+        }
+    }
+    let ran = |l: Vec<Job>| -> Vec<Job> {
+        let of = l.into_iter();
+        of.filter(|j| !j.spec.env.contains_key(ENV_LIST_SUITES))
+            .collect()
+    };
+    let new = ran(r.jobs().await);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert_eq!(new[0].spec.suites, ["one"]);
+    r.hold.store(false, Ordering::SeqCst);
+    let build = |_: &str, s: &TaskSpec| s.kind == TaskKind::Build && s.job == new[0].id;
+    let (on, b) = r.f.offer_where("its build", build).await;
+    r.f.release(&on, &b.id);
+    let shard = |_: &str, s: &TaskSpec| s.kind == TaskKind::TestShard && s.job == new[0].id;
+    let (_, s) = r.f.offer_where("the suite", shard).await;
+    // Nobody knows the command yet: a guess of a minute gives it 1080 s.
+    assert_eq!(s.command_timeouts["host:one.py"], 7200);
+    assert!(s.timeout_s >= 7200, "{}", s.timeout_s);
+    r.settle().await;
+    assert_eq!(ran(r.jobs().await).len(), 1);
+    r.f.clock.advance(25 * H);
+    r.f.beat().await;
+    r.settle().await;
+    assert_eq!(ran(r.jobs().await).len(), 2);
+    // Tests that nobody runs are no reason for an alert.
+    r.f.clock.advance(8 * 24 * H);
+    let alerts = r.alerts().await;
+    assert!(
+        !alerts.iter().any(|a| a.contains("host:gpu.py")),
+        "{alerts:?}"
+    );
+}
+
+#[tokio::test]
 async fn off_means_that_nothing_happens() {
     let tmp = tempfile::tempdir().unwrap();
     let r = rig(tmp.path(), ("", &[]), |c| c.main_tests.every_hours = 0).await;

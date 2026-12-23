@@ -1037,11 +1037,19 @@ impl Core {
             let est = Estimator::new(&eng.history, &eng.speeds, cfg);
             let speed = SpeedClass::of(&t.spec, accel);
             let mut sum = 0u64;
+            let scheduled = eng
+                .jobs
+                .get(&t.spec.job)
+                .is_some_and(|j| j.job.requested_by == super::main_tests::ACTOR);
             for c in &t.spec.commands {
                 let e = est
                     .command(&c.name, machine, &host.class, accel, speed)
                     .seconds;
-                let limit = command_timeout_s(e, self.cfg.tasks.suite_timeout_s, cfg);
+                let mut limit = command_timeout_s(e, self.cfg.tasks.suite_timeout_s, cfg);
+                if scheduled {
+                    let arch = t.spec.requirements.arch;
+                    limit = limit.max(self.cfg.main_tests.limit_s(&c.suite, arch));
+                }
                 // The worker applies the limit to each run.
                 sum = sum.saturating_add(limit.saturating_mul(c.repeat.max(1).into()));
                 timeouts.insert(c.name.clone(), limit);

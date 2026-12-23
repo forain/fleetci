@@ -212,13 +212,15 @@ The scheduled run of main's tests that no batch of the merge queue runs.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `every_hours` | 0 | each such suite is run this often; 0 is off. Until twice this time has gone by it gets only a machine nobody else wants; after that it runs beside other work, one suite at a time. For a suite that never ran the time counts from when the server first saw it |
+| `every_hours` | 0 | each such suite is run this often; 0: only those whose options have an `every_hours`. Until twice this time has gone by it gets only a machine nobody else wants; after that it runs beside other work, one suite at a time. For a suite that never ran the time counts from when the server first saw it |
 | `alert_days` | 7 | an alert for tests that have not passed on main for so long; 0 is off |
 | `offers` | `{}` | what a suite may need, and the machines that have it: `{ gpu = ["host-a"] }` |
 
 `[[main_tests.options]]` says how some suites are run: `suites` (the names), `arches` (empty: both),
 `kcfg` (as `fleet run --kcfg`), `env` (environment of the harness), `needs` (names from `offers`),
-`leave_out` (a reason; the suite is listed but not run).
+`leave_out` (a reason; the suite is listed but not run), `every_hours` (in place of the general one:
+24 for a suite that is to run every night), `limit_s` (a command of it may take at least this long;
+without it the first run of an unknown test ends after 1080 s).
 
 ### `[artifacts]`
 

@@ -278,6 +278,8 @@ The merge queue runs only some suites, so that a merge does not take hours. With
   twice as long as it should also runs beside other work, one at a time.
 - Suites that need something special get it from `[[main_tests.options]]`: a kernel configuration, a
   switch of the harness, only machines that have a GPU. `leave_out` names what cannot run here.
+- A single suite can run every night with nothing else scheduled: leave `main_tests.every_hours` at 0
+  and give the suite an `every_hours` of its own. A test that takes long needs a `limit_s` as well.
 - A failure counts against main if the suite has passed on that machine before, or if it fails on two
   machines. Then there is an alert. Lanes and the queue are not touched.
 

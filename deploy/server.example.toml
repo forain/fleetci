@@ -461,3 +461,8 @@ alert_days  = 7     # an alert for what has not passed on main for so long
 # suites = ["drm"]
 # env    = { WITH_GPU = "1" }   # the harness's own switch
 # needs  = ["gpu"]
+# [[main_tests.options]]
+# suites      = ["fastbuildfull"]
+# every_hours = 24              # every night, also while the general every_hours is 0
+# limit_s     = 7200            # it takes long, and nobody has measured it yet
+# needs       = ["build"]       # offers = { build = ["desktop"] }: it compiles
