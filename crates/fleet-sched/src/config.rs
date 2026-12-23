@@ -81,6 +81,14 @@ pub struct SchedConfig {
     /// machine is empty anyway. Without that a single late task there kept
     /// the machine from everything but shards with images for hours.
     pub drain_takes_builds: bool,
+    /// Shards over the limit of their lane may start on a machine that is
+    /// still free when everything else has its place. They are the first to
+    /// be stopped when other work wants the machine.
+    pub lane_extras: bool,
+    /// A shard that gave no result on a machine goes to another one, if that
+    /// can start it within this many seconds, or within the shard's own
+    /// length if that is longer. After that the same machine may have it.
+    pub avoid_wait_s: f64,
     /// Adds up the disk and memory of all tasks that wait for a machine, as
     /// before 0.2.7. Only for comparisons in the simulator.
     pub waiting_adds_up: bool,
@@ -257,6 +265,8 @@ impl Default for SchedConfig {
             queue_share: 1.0,
             queue_stop_after_s: 60,
             drain_takes_builds: true,
+            lane_extras: true,
+            avoid_wait_s: 300.0,
             waiting_adds_up: false,
             quiet_preempt_after_s: 180,
             quiet_preempt_build_left_s: 300.0,
@@ -277,6 +287,8 @@ impl SchedConfig {
         self.quiet_queue_first = false;
         self.quiet_preempt_after_s = -1;
         self.queue_share = 0.0;
+        self.lane_extras = false;
+        self.avoid_wait_s = f64::MAX;
         self.waiting_adds_up = true;
         self.drain_takes_builds = false;
     }

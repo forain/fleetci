@@ -26,6 +26,10 @@ pub struct ActiveTask {
     /// batch: no batch needs it, and it was not stopped too often already.
     #[serde(default)]
     pub may_stop: bool,
+    /// A shard beyond the limit of its lane, on a machine that nobody else
+    /// wanted: the first to be stopped when somebody does.
+    #[serde(default)]
+    pub extra: bool,
 }
 
 /// An exclusive lease on a machine (quiet or device).
@@ -189,6 +193,12 @@ pub struct QueuedTask {
 pub struct LaneRoom {
     pub name: String,
     pub shards: u32,
+    /// How many of its shards run.
+    #[serde(default)]
+    pub running: u32,
+    /// How many of them run beyond the limit.
+    #[serde(default)]
+    pub extra: u32,
 }
 
 /// Everything one scheduler tick needs.

@@ -660,6 +660,7 @@ mod tests {
         assert_eq!(adm(&t, &h), Ok(()));
         h.active.push(ActiveTask {
             may_stop: false,
+            extra: false,
             spec: shard("l", Arch::Aarch64, &["y"]).spec,
             state: TaskState::Leased,
             class: fleet_proto::PriorityClass::Lane,
@@ -709,6 +710,7 @@ mod tests {
         leased.requirements.mem_mb = 2049;
         h.active.push(ActiveTask {
             may_stop: false,
+            extra: false,
             spec: leased,
             state: TaskState::Leased,
             class: fleet_proto::PriorityClass::Lane,

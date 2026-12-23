@@ -21,7 +21,8 @@ x86_64 or arm64) and connects out to it, so workers need no open ports.
 - **Merge queue** with batches, bisection of failures and speculative trains.
   What fails on main as well, on the same machine, strikes no lane.
 - **Limits per lane**, so that many lane runs do not hold up the merge queue,
-  which goes first and may have lane work stopped and queued again.
+  which goes first and may have lane work stopped and queued again. A machine
+  that nobody else wants takes shards over the limit; they are stopped first.
   `shadow` mode tests everything and moves no branch. It never pushes.
 - **Web page** (read-only) and a **command line** for everything else.
 

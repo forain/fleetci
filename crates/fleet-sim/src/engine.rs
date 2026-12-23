@@ -159,6 +159,8 @@ enum Purpose {
 struct Task {
     /// Times it was stopped for a queue batch.
     stops: u32,
+    /// Started beyond the limit of its lane.
+    extra: bool,
     spec: TaskSpec,
     job: usize,
     purpose: Purpose,
@@ -354,6 +356,8 @@ pub struct Sim {
     /// Jobs with nothing left but shards that run alone, since when.
     only_quiet: BTreeMap<usize, Ts>,
     lane_active: BTreeMap<String, u32>,
+    /// Shards that run beyond the limit of their lane, as on the server.
+    lane_extra: BTreeSet<usize>,
     /// Starts beside a shard that should run alone. Must stay 0.
     pub(crate) not_alone: u32,
     pub(crate) alerts: Vec<String>,
@@ -517,6 +521,7 @@ impl Sim {
             stopped: (0, 0.0),
             only_quiet: BTreeMap::new(),
             lane_active: BTreeMap::new(),
+            lane_extra: BTreeSet::new(),
             not_alone: 0,
             alerts: vec![],
             ledger_lines: 0,
@@ -859,7 +864,9 @@ impl Sim {
             }
             running.push(t.spec.id.clone());
             active.push(fleet_sched::ActiveTask {
-                may_stop: self.jobs[t.job].input.kind == JobKind::LaneRun && t.stops < 2,
+                may_stop: self.jobs[t.job].input.kind == JobKind::LaneRun
+                    && (t.stops < 2 || self.lane_extra.contains(&i)),
+                extra: self.lane_extra.contains(&i),
                 spec,
                 state: if t.state == TState::Running {
                     TaskState::Running
@@ -981,12 +988,12 @@ impl Sim {
             needed_since: None,
             lane: match &job.input.lane {
                 Some(l) if self.cfg.lane_shards > 0 && job.input.kind == JobKind::LaneRun => {
+                    let running = self.lane_active.get(l).copied().unwrap_or(0);
                     Some(fleet_sched::state::LaneRoom {
                         name: l.clone(),
-                        shards: self
-                            .cfg
-                            .lane_shards
-                            .saturating_sub(self.lane_active.get(l).copied().unwrap_or(0)),
+                        shards: self.cfg.lane_shards.saturating_sub(running),
+                        running,
+                        extra: running.saturating_sub(self.cfg.lane_shards),
                     })
                 }
                 _ => None,
@@ -1033,17 +1040,28 @@ impl Sim {
     fn refresh_state(&mut self) {
         self.note_only_quiet();
         self.st.now = self.now;
-        self.st.hosts = self.hosts.iter().map(|h| self.host_state(h)).collect();
         let held = self.held_jobs();
         self.lane_active.clear();
+        let mut late: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for h in &self.hosts {
             for &i in &h.active {
                 let t = &self.tasks[i];
                 if let (Purpose::Shard, Some(l)) = (t.purpose, &self.jobs[t.job].input.lane) {
                     *self.lane_active.entry(l.clone()).or_default() += 1;
+                    if t.extra {
+                        late.entry(l.clone()).or_default().push(i);
+                    }
                 }
             }
         }
+        self.lane_extra.clear();
+        for (l, mut tasks) in late {
+            let over = self.lane_active[&l].saturating_sub(self.cfg.lane_shards);
+            tasks
+                .sort_by_key(|&i| std::cmp::Reverse((self.tasks[i].started.unwrap_or(Ts::MAX), i)));
+            self.lane_extra.extend(tasks.iter().take(over as usize));
+        }
+        self.st.hosts = self.hosts.iter().map(|h| self.host_state(h)).collect();
         self.st.queued = self
             .queued
             .iter()
@@ -1244,6 +1262,7 @@ impl Sim {
                 machine,
                 accel,
                 image,
+                extra,
                 ..
             } => {
                 let Some(&i) = self.task_ix.get(task) else {
@@ -1256,6 +1275,7 @@ impl Sim {
                 self.queued.remove(&i);
                 self.tasks[i].host = Some(h);
                 self.tasks[i].accel = *accel;
+                self.tasks[i].extra = *extra;
                 // Like the server: a shard that runs alone takes no room on
                 // its host while the host gets the images.
                 let prepares = matches!(image, ImageSource::BuildHere | ImageSource::Transfer);
@@ -1353,7 +1373,7 @@ impl Sim {
                 t.started = None;
                 t.need = None;
                 t.token += 1;
-                t.stops += 1;
+                t.stops += u32::from(!self.lane_extra.contains(&i));
                 t.queued_since = self.now;
                 self.queued.insert(i);
                 true
@@ -1413,6 +1433,7 @@ impl Sim {
             excluded: vec![],
             avoid: vec![],
             stops: 0,
+            extra: false,
             need: None,
             fault: None,
             drop_idx: None,

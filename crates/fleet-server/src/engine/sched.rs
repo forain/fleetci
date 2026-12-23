@@ -112,9 +112,13 @@ impl Core {
                     accel,
                     image,
                     est_finish_s,
+                    extra,
                     ..
                 } = d
                 {
+                    if let Some(t) = eng.task_mut(task) {
+                        t.meta.extra = *extra;
+                    }
                     self.consider_move(
                         eng,
                         &state,
@@ -541,6 +545,7 @@ impl Core {
         bound: bool,
     ) -> Result<SchedState> {
         let leases = self.db.leases().await?;
+        let extra = self.extra_shards(eng);
         let mut hosts = Vec::new();
         for (mut view, connected) in self.machine_states().await {
             let Some(mc) = self.cfg.machine(&view.id) else {
@@ -562,7 +567,8 @@ impl Core {
                 for t in j.tasks.values() {
                     if t.is_active() && t.machine.as_ref() == Some(&view.id) {
                         active.push(ActiveTask {
-                            may_stop: may_stop(eng, j, t),
+                            may_stop: may_stop(eng, j, t) || extra.contains(t.id()),
+                            extra: extra.contains(t.id()),
                             spec: by_measure(eng, t),
                             state: t.state,
                             class: super::base::class_of(j),
@@ -777,7 +783,11 @@ impl Core {
                 reason,
                 est_run_s,
                 est_finish_s,
+                extra,
             } => {
+                if let Some(t) = eng.task_mut(task) {
+                    t.meta.extra = *extra;
+                }
                 if let fleet_sched::placement::PlaceReason::Overflow {
                     regular,
                     regular_wait_s,
@@ -802,6 +812,8 @@ impl Core {
                 machine,
                 for_task,
             } => {
+                // It had time that nobody wanted: that is no stop to count.
+                let extra = self.extra_shards(eng).contains(task);
                 let Some(t) = eng.task_mut(task) else {
                     return Ok(());
                 };
@@ -809,7 +821,7 @@ impl Core {
                     return Ok(());
                 }
                 t.meta.preempted = true;
-                t.meta.stopped += 1;
+                t.meta.stopped += u32::from(!extra);
                 let job = t.spec.job.clone();
                 self.save_t(eng, task).await?;
                 self.send_to(
@@ -1074,6 +1086,13 @@ impl Core {
                 .push((machine.clone(), now + REFUSAL_BACKOFF_S));
             return self.save_t(eng, task).await;
         }
+        if spec.kind == TaskKind::TestShard
+            && eng
+                .task(task)
+                .is_some_and(|t| t.meta.avoid.contains(machine))
+        {
+            self.note_again(eng, task, machine).await?;
+        }
         self.emit_full(
             "task.placed",
             Some(machine),
@@ -1085,6 +1104,26 @@ impl Core {
         )
         .await?;
         Ok(())
+    }
+
+    /// A shard runs where it gave no result before. The job says so: when it
+    /// fails there again, the machine can be the reason.
+    async fn note_again(&self, eng: &mut Engine, task: &TaskId, machine: &MachineId) -> Result<()> {
+        let Some(job) = eng.task(task).map(|t| t.spec.job.clone()) else {
+            return Ok(());
+        };
+        let Some(rec) = eng.jobs.get_mut(&job) else {
+            return Ok(());
+        };
+        let text = format!(
+            "{task} ran on {machine} again, where it gave no result before: no other machine could start it soon"
+        );
+        rec.job.note = Some(match rec.job.note.take() {
+            Some(n) if n.contains(&text) => n,
+            Some(n) => format!("{n}; {text}"),
+            None => text,
+        });
+        self.save_j(eng, &job).await
     }
 
     /// The build of the shard's key on `machine`: one per (host, key) across

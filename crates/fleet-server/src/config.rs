@@ -172,7 +172,8 @@ pub struct SkipConfig {
 pub struct LaneLimits {
     /// Runs of one lane that are worked on; its others wait. 0: no limit.
     pub max_open_jobs: u32,
-    /// Test shards of one lane that run at once. 0: no limit.
+    /// Test shards of one lane that run at once; more only where nobody
+    /// else wants the machine (`admission.lane_extras`). 0: no limit.
     pub max_running_shards: u32,
     /// Refuse a lane run that names no suite, unless it says `full`: the
     /// merge queue tests everything anyway.

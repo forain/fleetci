@@ -1388,6 +1388,90 @@ async fn a_lane_has_two_jobs_at_work_and_the_others_say_why_they_wait() {
 }
 
 #[tokio::test]
+async fn a_free_machine_takes_shards_over_the_limit_and_they_go_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.machines[0].policy.max_guests = 2;
+    cfg.lanes = fleet_server::config::LaneLimits {
+        max_running_shards: 1,
+        share_results: false,
+        refuse_full_runs: false,
+        ..Default::default()
+    };
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop"], T0).await;
+    // Two shards of about ten minutes.
+    let names: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+    f.set_plan(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::TestShard => Do::Hold,
+        _ => Do::Send,
+    });
+    let lane = f.lane_run(SHA_A, &["x86_64"]).await;
+    eventually("both shards run", || async {
+        f.offers_of(&lane.id, TaskKind::TestShard).len() == 2
+    })
+    .await;
+    // The first shard of the queue takes the place of the one over the limit.
+    let spec: JobSpec = serde_json::from_value(
+        serde_json::json!({"kind": "queue-batch", "ref": SHA_B, "arches": ["x86_64"]}),
+    )
+    .unwrap();
+    f.core
+        .create_job(spec, "queue", Default::default())
+        .await
+        .unwrap();
+    f.offer_where("the images of the batch", |_, s| {
+        s.kind == TaskKind::Build && s.sha.as_str() == SHA_B
+    })
+    .await;
+    let shards = f.offers_of(&lane.id, TaskKind::TestShard);
+    let mut stopped = Vec::new();
+    for _ in 0..10 {
+        f.advance(40).await;
+        stopped = f.seen.lock().unwrap().cancels.clone();
+        if !stopped.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        stopped.first(),
+        Some(&("desktop".to_string(), shards[1].1.id.clone())),
+        "the one over the limit goes first"
+    );
+    f.offer_where("a shard of the batch", |_, s| {
+        s.kind == TaskKind::TestShard && s.sha.as_str() == SHA_B
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shard_that_runs_again_on_the_same_machine_is_noted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start_with(tmp.path(), fleet_config(tmp.path()), &["desktop"], T0).await;
+    f.set_plan(&["t1"]);
+    let tries = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let n = tries.clone();
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard && n.fetch_add(1, Ordering::SeqCst) == 0 {
+            r.rc = None;
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::Other,
+                detail: "it went away".into(),
+            };
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass));
+    let note = done.note.unwrap();
+    assert!(
+        note.contains("ran on desktop again, where it gave no result before"),
+        "{note}"
+    );
+}
+
+#[tokio::test]
 async fn a_lane_shard_makes_room_for_the_queue_and_loses_no_try() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fleet_config(tmp.path());

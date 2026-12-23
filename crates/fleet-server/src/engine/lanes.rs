@@ -4,7 +4,9 @@
 //! its card, else the lane branch its commit is on, else the commit. Of a
 //! lane's open runs only the first `lanes.max_open_jobs` are worked on; the
 //! others keep all their tasks queued and say so. And at most
-//! `lanes.max_running_shards` of its shards run at once.
+//! `lanes.max_running_shards` of its shards run at once, and more only on
+//! machines that are still free when everything else has its place. Those
+//! are the first to be stopped when other work wants the machine.
 //!
 //! **Disk.** Tasks declare the most they could need. What they did use is
 //! measured on those that ran without another task beside them, from the
@@ -15,10 +17,12 @@ use super::types::{JobMeta, JobRec, TaskRow};
 use super::Engine;
 use crate::hub::Core;
 use anyhow::Result;
-use fleet_proto::{JobId, JobKind, JobSpec, JobState, MachineId, PriorityClass, TaskKind, Ts};
+use fleet_proto::{
+    JobId, JobKind, JobSpec, JobState, MachineId, PriorityClass, TaskId, TaskKind, Ts,
+};
 use fleet_sched::state::LaneRoom;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const KV_DISK: &str = "disk_use";
 /// Measurements kept per kind of task, and needed before they count.
@@ -31,6 +35,15 @@ const DISK_FLOOR_MB: u64 = 512;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DiskUse(BTreeMap<String, Vec<u64>>);
+
+/// The shards of a lane that hold a machine.
+fn running_shards<'a>(eng: &'a Engine, lane: &'a str) -> impl Iterator<Item = &'a TaskRow> {
+    eng.jobs
+        .values()
+        .filter(move |j| lane_of(j) == Some(lane))
+        .flat_map(|j| j.tasks.values())
+        .filter(|t| t.is_active() && t.spec.kind == TaskKind::TestShard)
+}
 
 impl DiskUse {
     fn add(&mut self, kind: TaskKind, mb: u64) {
@@ -116,17 +129,29 @@ impl Core {
     pub(crate) fn lane_room(&self, eng: &Engine, j: &JobRec) -> Option<LaneRoom> {
         let max = self.cfg.lanes.max_running_shards;
         let lane = lane_of(j).filter(|_| max > 0)?;
-        let running = eng
-            .jobs
-            .values()
-            .filter(|o| lane_of(o) == Some(lane))
-            .flat_map(|o| o.tasks.values())
-            .filter(|t| t.is_active() && t.spec.kind == TaskKind::TestShard)
-            .count();
+        let running = running_shards(eng, lane).count() as u32;
         Some(LaneRoom {
             name: lane.to_string(),
-            shards: max.saturating_sub(running as u32),
+            shards: max.saturating_sub(running),
+            running,
+            extra: running.saturating_sub(max),
         })
+    }
+
+    /// The shards that run beyond the limit of their lane: of those that
+    /// started that way the youngest, as many as there are too many.
+    pub(crate) fn extra_shards(&self, eng: &Engine) -> BTreeSet<TaskId> {
+        let max = self.cfg.lanes.max_running_shards as usize;
+        let lanes: BTreeSet<&str> = eng.jobs.values().filter_map(lane_of).collect();
+        let mut extra = BTreeSet::new();
+        for lane in lanes.into_iter().filter(|_| max > 0) {
+            let over = running_shards(eng, lane).count().saturating_sub(max);
+            let mut late: Vec<&TaskRow> =
+                running_shards(eng, lane).filter(|t| t.meta.extra).collect();
+            late.sort_by_key(|t| std::cmp::Reverse((t.started.unwrap_or(Ts::MAX), t.id())));
+            extra.extend(late.iter().take(over).map(|t| t.id().clone()));
+        }
+        extra
     }
 
     pub(super) async fn load_disk_use(&self) -> Result<DiskUse> {

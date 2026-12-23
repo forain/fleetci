@@ -564,6 +564,7 @@ impl Core {
         n.meta.wait_for = None;
         n.meta.preempted = false;
         n.meta.beside = false;
+        n.meta.extra = false;
         n.meta.cancel_reason = None;
         n.meta.refused.clear();
         if n.spec.kind == TaskKind::TestShard {

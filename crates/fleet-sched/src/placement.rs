@@ -11,7 +11,9 @@ use crate::admission::{admit, free_mem_mb, guest_limit, guests_in_use, Adjust, I
 use crate::eligibility::{
     check_image_transfer, eligible, eligible_beside_drain, ImageSource, Ineligible,
 };
-use crate::state::{is_measurement, is_quiet_shard, ActiveTask, HostState, QueuedTask, SchedState};
+use crate::state::{
+    is_measurement, is_quiet_shard, ActiveTask, HostState, LaneRoom, QueuedTask, SchedState,
+};
 use crate::SchedError;
 use fleet_proto::{
     Accel, Exclusive, MachineId, MachineState, PriorityClass, TaskId, TaskKind, TaskSpec, TaskState,
@@ -73,6 +75,9 @@ pub enum Decision {
         est_run_s: f64,
         /// Estimated seconds from now until the task is done.
         est_finish_s: f64,
+        /// It is over the limit of its lane; nobody else wanted the machine.
+        #[serde(default)]
+        extra: bool,
     },
     /// Stop a running task to make room for `for_task`: a soak task, or lane
     /// work ([`ActiveTask::may_stop`]) that keeps a machine from a shard of
@@ -134,7 +139,8 @@ pub enum WhyNot {
         finish_s: f64,
         best_finish_s: f64,
     },
-    /// Only to be used when no other host can take the task (8.5).
+    /// The task gave no result there, and another host can start it soon
+    /// ([`SchedConfig::avoid_wait_s`](crate::SchedConfig)).
     Avoided,
     /// An overflow builder with no measured or configured duration for
     /// this kind of build: it gets no build on a guess.
@@ -186,7 +192,9 @@ impl std::fmt::Display for WhyNot {
                 min(finish_s),
                 min(best_finish_s)
             ),
-            WhyNot::Avoided => write!(f, "gave no result last time, used only if no other can"),
+            WhyNot::Avoided => {
+                write!(f, "gave no result last time, another can start it soon")
+            }
             WhyNot::NoBuildEstimate { .. } => write!(f, "has no known time for this build"),
             WhyNot::OverflowNotNeeded { .. } => write!(f, "is not needed for the build"),
             WhyNot::LaneLimit { lane } => {
@@ -868,7 +876,9 @@ fn part_of_queue(state: &SchedState, task: &QueuedTask, host: &HostState) -> boo
 }
 
 /// Lane work on `host` that may be stopped so that `task`, which belongs to
-/// a queue batch, need not wait for a slot. Emulated guests are not worth it.
+/// a queue batch, need not wait for a slot. For a shard of a lane run only
+/// those are that run beyond the limit of their lane. Emulated guests are not
+/// worth it.
 fn queue_stops<'a>(
     state: &SchedState,
     task: &QueuedTask,
@@ -886,7 +896,9 @@ fn queue_stops<'a>(
     let due = task
         .waiting_since
         .is_some_and(|t| state.now - t >= cfg.queue_stop_after_s);
-    if task.class != PriorityClass::Queue || !due || mine >= share || accel == Some(Accel::Tcg) {
+    let queue = task.class == PriorityClass::Queue;
+    let lane = task.class == PriorityClass::Lane && task.spec.kind == TaskKind::TestShard;
+    if !(queue || lane) || !due || accel == Some(Accel::Tcg) {
         return BTreeSet::new();
     }
     let builds = task.spec.kind == TaskKind::Build;
@@ -895,6 +907,7 @@ fn queue_stops<'a>(
         .filter(|t| {
             let left = || remaining_s(state, host, t);
             t.may_stop
+                && (t.extra || (queue && mine < share))
                 && match t.spec.kind {
                     TaskKind::TestShard => !builds && left() > STOP_MIN_LEFT_S,
                     TaskKind::Build => builds && left() > cfg.quiet_preempt_build_left_s,
@@ -1026,6 +1039,7 @@ fn evaluate(
             .filter(|_| after_s >= 0 && is_urgent(state, task))
             .map(|t| (t + after_s - state.now).max(0) as f64);
         let mut stoppable: Vec<(&TaskId, f64)> = Vec::new();
+        let mut extras: Vec<(&TaskId, f64)> = Vec::new();
         for t in &host.active {
             let left = remaining_s(state, host, t);
             let worth_it = match t.spec.kind {
@@ -1035,6 +1049,8 @@ fn evaluate(
             };
             if preemptible(t) {
                 preempt.push(t.spec.id.clone());
+            } else if t.may_stop && t.extra && worth_it {
+                extras.push((&t.spec.id, left));
             } else if t.may_stop && worth_it && stop_in_s.is_some() {
                 stoppable.push((&t.spec.id, left));
             } else {
@@ -1048,6 +1064,11 @@ fn evaluate(
             for (_, left) in &stoppable {
                 delay = delay.max(left.min(stop_in_s.unwrap_or(f64::INFINITY)));
             }
+        }
+        // Shards over the limit of their lane go at any time, but not before
+        // that helps either.
+        if delay <= CHANGE_OVER_S {
+            preempt.extend(extras.iter().map(|(id, _)| (*id).clone()));
         }
         preempt.sort();
         if !quiet {
@@ -1098,7 +1119,7 @@ fn evaluate(
     // Full for now. Look ahead: release what runs (and what this tick
     // placed), soonest first, until the task fits. Soak tasks can be stopped
     // at once for anything above soak.
-    let mut ending: Vec<(f64, &TaskSpec, bool, i64)> = host
+    let mut ending: Vec<(f64, &TaskSpec, bool, (u8, i64))> = host
         .active
         .iter()
         .map(|t| {
@@ -1108,14 +1129,17 @@ fn evaluate(
             } else {
                 remaining_s(state, host, t)
             };
-            // What stopping it throws away; soak work goes first.
-            let lost = match t.started {
-                Some(s) if !preemptible(t) => 1 + state.now - s,
-                _ => 0,
+            // Soak work goes first, then what is over the limit of its lane,
+            // then where stopping it throws away the least.
+            let rank = match t {
+                t if preemptible(t) => 0,
+                t if t.extra => 1,
+                _ => 2,
             };
+            let lost = (rank, t.started.map_or(0, |s| state.now - s));
             (left, &t.spec, stop, lost)
         })
-        .chain(w.placed.iter().map(|(s, spec)| (*s, *spec, false, 0)))
+        .chain(w.placed.iter().map(|(s, spec)| (*s, *spec, false, (0, 0))))
         .collect();
     ending.sort_by(|a, b| {
         a.0.total_cmp(&b.0)
@@ -1161,6 +1185,16 @@ fn evaluate(
     Err(WhyNot::Inadmissible { reason })
 }
 
+/// Nobody else wants the host: a shard over the limit of its lane may have
+/// what is free there.
+fn spare(state: &SchedState, w: &Work<'_>) -> bool {
+    !w.host.measures_planned
+        && w.host.measure_waits.is_none()
+        && w.reserved_by.is_none()
+        && w.draining.is_none()
+        && w.host.live_leases(state.now).next().is_none()
+}
+
 /// Lowest finish first; ties go to the host with the most free capacity
 /// (free guest slots, then free memory), then to the lower machine id.
 fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
@@ -1199,6 +1233,14 @@ fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
 /// of them, of any job, and they run back to back; meanwhile other work
 /// still starts there if it ends before the host is empty ([`backfill`]).
 /// Afterwards the host is not emptied again for `quiet_pause_s`.
+///
+/// Shards over the limit of their lane come last of all and only get what is
+/// free on a machine that no exclusive task wants ([`spare`]). They are the
+/// first to be stopped: for the merge queue, for a shard of a lane that is
+/// within its limit, and for whatever has to run alone.
+///
+/// A host where the task gave no result before is used when no other can
+/// start it soon ([`SchedConfig::avoid_wait_s`](crate::SchedConfig)).
 ///
 /// Speed tests run alone as well, and for long. When one ends, the work that
 /// waited for its machine meanwhile goes before the next one ([`has_turn`]);
@@ -1279,8 +1321,27 @@ pub fn plan(state: &SchedState) -> Plan {
     let mut still_waiting: Vec<(&QueuedTask, Option<f64>)> = Vec::new();
     let tolerance = state.config.effective_backfill_tolerance();
     let mut started: BTreeMap<&str, u32> = BTreeMap::new();
+    // Shards over the limit of their lane: once everything else has its
+    // place, they may have what is still free.
+    let mut over: Vec<&QueuedTask> = Vec::new();
+    let mut queue = queue.into_iter();
 
-    for task in queue {
+    loop {
+        let (task, extra) = match queue.next() {
+            Some(t) => (t, false),
+            None => {
+                let running = |t: &QueuedTask| {
+                    let l = t.lane.as_ref().expect("over the limit of a lane");
+                    l.running + started.get(l.name.as_str()).copied().unwrap_or(0)
+                };
+                // The lane with the fewest first; the order stays otherwise.
+                let next = (0..over.len()).min_by_key(|&i| running(over[i]));
+                match next {
+                    Some(i) => (over.remove(i), true),
+                    None => break,
+                }
+            }
+        };
         let spec = &task.spec;
         if let Some(pin) = &spec.requirements.pin {
             let error = match state.host(pin) {
@@ -1303,33 +1364,58 @@ pub fn plan(state: &SchedState) -> Plan {
             .lane
             .as_ref()
             .filter(|_| spec.kind == TaskKind::TestShard);
-        if let Some(l) = lane {
-            if started.get(l.name.as_str()).copied().unwrap_or(0) >= l.shards {
-                let limit = || WhyNot::LaneLimit {
-                    lane: l.name.clone(),
-                };
-                out.waiting.push(Waiting {
-                    task: spec.id.clone(),
-                    intended: None,
-                    est_start_s: None,
-                    why: works
-                        .iter()
-                        .map(|w| (w.host.id().clone(), limit()))
-                        .collect(),
-                });
+        // The reason of a shard that has to wait for its lane.
+        let limit = |l: &LaneRoom, works: &[Work<'_>]| Waiting {
+            task: spec.id.clone(),
+            intended: None,
+            est_start_s: None,
+            why: works
+                .iter()
+                .map(|w| {
+                    let lane = l.name.clone();
+                    (w.host.id().clone(), WhyNot::LaneLimit { lane })
+                })
+                .collect(),
+        };
+        if let (Some(l), false) = (lane, extra) {
+            // What runs beyond the limit does not hold up a shard that has to
+            // run alone: such a shard is never one of those.
+            let alone = is_quiet_shard(spec);
+            let room = l.shards + if alone { l.extra } else { 0 };
+            if started.get(l.name.as_str()).copied().unwrap_or(0) >= room {
+                if state.config.lane_extras && !alone {
+                    over.push(task);
+                } else {
+                    out.waiting.push(limit(l, &works));
+                }
                 continue;
             }
         }
         let mut why: Vec<(MachineId, WhyNot)> = Vec::new();
         let mut cands: Vec<Candidate> = Vec::new();
         for (idx, w) in works.iter().enumerate() {
+            if extra && !spare(state, w) {
+                continue;
+            }
             match evaluate(state, task, idx, w) {
                 Ok(c) => cands.push(c),
                 Err(e) => why.push((w.host.id().clone(), e)),
             }
         }
-        // A host to avoid is used only when no other host can take the task.
-        if cands.iter().any(|c| !c.avoided) {
+        // A host to avoid is used only when no other host can start the task
+        // soon.
+        let start_s = |c: &Candidate| c.finish_s - c.run_s;
+        let here_s = cands
+            .iter()
+            .filter(|c| c.avoided)
+            .map(start_s)
+            .fold(f64::INFINITY, f64::min);
+        let waited_s = task.waiting_since.map_or(0, |t| (state.now - t).max(0)) as f64;
+        let soon = |c: &Candidate| {
+            let later_s = start_s(c) - here_s + if c.now { 0.0 } else { waited_s };
+            !c.avoided && later_s <= state.config.avoid_wait_s.max(c.run_s)
+        };
+        if cands.iter().any(soon) {
             for c in cands.iter().filter(|c| c.avoided) {
                 why.push((works[c.idx].host.id().clone(), WhyNot::Avoided));
             }
@@ -1463,7 +1549,13 @@ pub fn plan(state: &SchedState) -> Plan {
                 reason,
                 est_run_s: c.run_s,
                 est_finish_s: c.finish_s,
+                extra,
             });
+            continue;
+        }
+        if let (Some(l), true) = (lane, extra) {
+            // It keeps no machine for itself.
+            out.waiting.push(limit(l, &works));
             continue;
         }
 
@@ -3737,26 +3829,173 @@ mod tests {
         assert!(p.preempted().is_empty() && p.placed_on("q") == Some(&"laptop".into()));
     }
 
+    /// A shard of the lane its id begins with; two more of them may start.
+    fn of_lane(id: &str, running: u32) -> QueuedTask {
+        let mut t = task(id, Arch::X86_64, 1);
+        t.lane = Some(LaneRoom {
+            name: id[..1].into(),
+            shards: 2,
+            running,
+            extra: 0,
+        });
+        t
+    }
+
     #[test]
     fn a_lane_gets_no_more_shards_than_its_limit() {
         let mut d = desktop();
-        let lane = |id: &str, name: &str| {
-            let mut t = task(id, Arch::X86_64, 1);
-            t.lane = Some(crate::state::LaneRoom {
-                name: name.into(),
-                shards: 2,
-            });
-            t
+        d.view.policy.max_guests = 3;
+        let queued: Vec<QueuedTask> = ["a1", "a2", "a3", "b1"].map(|id| of_lane(id, 0)).into();
+        have_key(&mut d, &queued[0]);
+        let mut s = state(vec![d], queued);
+        let placed = |s: &SchedState| -> Vec<String> {
+            let p = plan(s);
+            places(&p).iter().map(|x| x.0.to_string()).collect()
         };
-        let queued: Vec<QueuedTask> = ["a1", "a2", "a3", "b1"]
+        // The room is for the other lane, although that comes later.
+        assert_eq!(placed(&s), ["a1", "a2", "b1"]);
+        assert!(why(&plan(&s), "a3", "desktop")
+            .to_string()
+            .contains("lane limit"));
+        s.hosts[0].view.policy.max_guests = 8;
+        s.config.lane_extras = false;
+        assert_eq!(placed(&s), ["a1", "a2", "b1"]);
+        // Nobody else wants what is left.
+        s.config.lane_extras = true;
+        assert_eq!(placed(&s), ["a1", "a2", "b1", "a3"]);
+        let beyond: Vec<bool> = plan(&s)
+            .decisions
             .iter()
-            .map(|id| lane(id, &id[..1]))
+            .filter_map(|d| match d {
+                Decision::Place { extra, .. } => Some(*extra),
+                _ => None,
+            })
             .collect();
+        assert_eq!(beyond, [false, false, false, true]);
+        // Not on a machine that a speed test waits for.
+        for f in [
+            |h: &mut HostState| h.measure_waits = Some(NOW),
+            |h: &mut HostState| h.measures_planned = true,
+        ] {
+            let mut s = s.clone();
+            f(&mut s.hosts[0]);
+            assert!(!placed(&s).contains(&"a3".to_string()));
+        }
+    }
+
+    #[test]
+    fn spare_room_goes_to_the_lane_with_the_fewest_shards() {
+        let mut d = desktop();
+        d.view.policy.max_guests = 3;
+        let mut queued: Vec<QueuedTask> = [("a1", 5), ("a2", 5), ("b1", 3), ("b2", 3), ("b3", 3)]
+            .map(|(id, n)| of_lane(id, n))
+            .into();
+        for t in &mut queued {
+            t.lane.as_mut().unwrap().shards = 0;
+        }
         have_key(&mut d, &queued[0]);
         let p = plan(&state(vec![d], queued));
         let placed: Vec<&str> = places(&p).iter().map(|x| x.0).collect();
-        assert_eq!(placed, ["a1", "a2", "b1"]);
-        assert!(why(&p, "a3", "desktop").to_string().contains("lane limit"));
+        assert_eq!(placed, ["b1", "b2", "a1"]);
+    }
+
+    #[test]
+    fn shards_over_the_limit_are_the_first_to_go() {
+        let mut d = desktop();
+        d.view.policy.max_guests = 3;
+        for (id, ran) in [("old", 900), ("young", 60), ("extra", 1200)] {
+            run_on(&mut d, &task(id, Arch::X86_64, 60), ran);
+        }
+        d.active[2].extra = true;
+        let mut t = task("t", Arch::X86_64, 5);
+        t.waiting_since = Some(NOW - 90);
+        have_key(&mut d, &t);
+        let stopped = |d: &HostState, t: &QueuedTask| -> Vec<String> {
+            let p = plan(&state(vec![d.clone()], vec![t.clone()]));
+            p.preempted().iter().map(|t| t.to_string()).collect()
+        };
+        let none: [&str; 0] = [];
+        // For the merge queue, even if it has its share, and for a lane that
+        // is within its limit; that stops nothing else.
+        let q = with_class(t.clone(), PriorityClass::Queue);
+        assert_eq!(stopped(&d, &q), ["extra"]);
+        assert_eq!(stopped(&d, &t), ["extra"]);
+        let mut fresh = t.clone();
+        fresh.waiting_since = Some(NOW - 30);
+        assert_eq!(stopped(&d, &fresh), none);
+        let mut within = d.clone();
+        within.active[2].extra = false;
+        assert_eq!(stopped(&within, &t), none);
+        // What has to run alone waits for the others, not for this one.
+        let mut alone = quiet("alone", Arch::X86_64);
+        alone.created = NOW - 2 * 3600;
+        assert_eq!(stopped(&d, &alone), none, "that would not help yet");
+        d.active.retain(|t| t.extra);
+        assert_eq!(stopped(&d, &alone), ["extra"]);
+        let mut perf = quiet("perf", Arch::X86_64);
+        perf.spec.kind = TaskKind::PerfRun;
+        assert_eq!(stopped(&d, &perf), ["extra"]);
+        d.active[0].extra = false;
+        assert_eq!(stopped(&d, &alone), none);
+        assert_eq!(stopped(&d, &perf), none);
+    }
+
+    #[test]
+    fn a_shard_that_runs_alone_does_not_wait_for_those_over_the_limit() {
+        let mut alone = quiet("alone", Arch::X86_64);
+        let mut d = desktop();
+        have_key(&mut d, &alone);
+        let room = |extra| {
+            Some(LaneRoom {
+                name: "a".into(),
+                shards: 0,
+                running: 8 + extra,
+                extra,
+            })
+        };
+        alone.lane = room(0);
+        let p = plan(&state(vec![d.clone()], vec![alone.clone()]));
+        assert_eq!(p.placed_on("alone"), None);
+        alone.lane = room(1);
+        let p = plan(&state(vec![d], vec![alone]));
+        assert_eq!(p.placed_on("alone"), Some(&"desktop".into()));
+        assert!(matches!(
+            p.decisions[0],
+            Decision::Place { extra: false, .. }
+        ));
+    }
+
+    #[test]
+    fn the_same_machine_again_when_no_other_can_start_soon() {
+        // The laptop has 20 minutes of work, the desktop is idle.
+        let mut l = laptop();
+        l.view.policy.max_guests = 1;
+        run_on(&mut l, &task("long", Arch::X86_64, 20), 0);
+        let mut t = task("t", Arch::X86_64, 1);
+        t.avoid_hosts = vec!["desktop".into()];
+        let mut d = desktop();
+        have_key(&mut d, &t);
+        have_key(&mut l, &t);
+        let mut s = state(vec![d, l], vec![t]);
+        assert_eq!(plan(&s).placed_on("t"), Some(&"desktop".into()));
+        // Four minutes: it waits for the laptop, but not for ever.
+        s.hosts[1].active[0].started = Some(NOW - 16 * 60);
+        let p = plan(&s);
+        assert_eq!(p.placed_on("t"), None);
+        assert_eq!(why(&p, "t", "desktop"), &WhyNot::Avoided);
+        s.queued[0].waiting_since = Some(NOW - 400);
+        assert_eq!(plan(&s).placed_on("t"), Some(&"desktop".into()));
+        // Free now is soon enough, however long it waited.
+        s.hosts[1] = laptop();
+        s.hosts[1].view.policy.max_guests = 1;
+        have_key(&mut s.hosts[1], &s.queued[0]);
+        assert_eq!(plan(&s).placed_on("t"), Some(&"laptop".into()));
+        // A long shard may wait as long as it takes itself.
+        let mut long = task("t", Arch::X86_64, 30);
+        long.avoid_hosts = vec!["desktop".into()];
+        let mut s = state(s.hosts, vec![long]);
+        run_on(&mut s.hosts[1], &task("long", Arch::X86_64, 10), 0);
+        assert_eq!(plan(&s).placed_on("t"), None);
     }
 
     #[test]

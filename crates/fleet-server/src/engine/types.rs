@@ -178,6 +178,9 @@ pub struct TaskMeta {
     pub preempted: bool,
     /// How often it was stopped for something more urgent.
     pub stopped: u32,
+    /// Started beyond the limit of its lane, because nobody else wanted the
+    /// machine.
+    pub extra: bool,
     /// Another task ran on its machine at the same time.
     pub beside: bool,
     /// Not run: its results are those of this task of another job.
