@@ -292,8 +292,9 @@ fn merge_lanes(refs: &[LaneRef]) -> Vec<String> {
 
 #[test]
 fn priority_order_higher_first_ties_by_insertion() {
-    // (entries as (lane, priority), batch size, expected first batch)
-    let table: &[(&[(&str, i32)], u32, &[&str])] = &[
+    /// Entries as (lane, priority), batch size, expected first batch.
+    type Case<'a> = (&'a [(&'a str, i32)], u32, &'a [&'a str]);
+    let table: &[Case] = &[
         (&[("a", 0), ("b", 0), ("c", 0)], 3, &["a", "b", "c"]),
         (&[("a", 0), ("b", 5), ("c", 0)], 3, &["b", "a", "c"]),
         (
