@@ -609,6 +609,7 @@ impl Core {
             // The point is to run it again.
             fresh: true,
             keep: false,
+            keep_output: false,
             perf: None,
         }
     }

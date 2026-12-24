@@ -598,6 +598,7 @@ impl Core {
                             full: false,
                             fresh: false,
                             keep: false,
+                            keep_output: false,
                             perf: None,
                         };
                         let queue = st.queue.as_ref().expect("loaded");

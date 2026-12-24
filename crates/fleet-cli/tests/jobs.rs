@@ -917,6 +917,7 @@ async fn send_evidence(r: &Rig, task: &str, log: &str) -> Result<(), StoreError>
         workspace: &tmp.path().join("ws"),
         tmp_dir: None,
         bad: &[],
+        outputs: &[],
     };
     let scrub = Scrubber::with_defaults(&ScrubConfig::default()).unwrap();
     assert_eq!(evidence::pack(tmp.path(), &ended, &scrub).unwrap(), 1);

@@ -12,7 +12,7 @@
 //! over a whole leg or nothing, and only from a leg that had the same plan,
 //! was judged by the same rules ([`rules`]) and passed without a failure.
 //!
-//! Not for jobs whose point is to run again: `--fresh`, a retry, a
+//! Not for jobs whose point is to run again: `--fresh`, `--keep-output`, a retry, a
 //! comparison, and what the queue runs on its base.
 
 use super::base::{class_of, rows};
@@ -86,7 +86,11 @@ pub(crate) fn rules(cfg: &ServerConfig) -> String {
 
 fn may_share(rec: &JobRec) -> bool {
     let m: &JobMeta = &rec.meta;
-    !(rec.job.spec.fresh || m.retry_of.is_some() || m.compare_of.is_some() || m.base_of.is_some())
+    !(rec.job.spec.fresh
+        || rec.job.spec.keep_output
+        || m.retry_of.is_some()
+        || m.compare_of.is_some()
+        || m.base_of.is_some())
 }
 
 /// Tests of `b` say the same as tests of `a` would.

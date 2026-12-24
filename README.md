@@ -38,6 +38,7 @@ fleet wait $J && fleet result $J               # exit code: 0 pass, 1 fail, 3 ne
 fleet logs $J --task $J.t3 --follow
 fleet logs $J --task $J.t3 --raw               # with the compiler warnings it leaves out
 fleet evidence $J.t3 --out DIR                 # serial log and more of its failed commands
+fleet run <full-sha> --suite vfs --keep-output # then `fleet evidence` has what passed as well
 fleet run <full-sha> --suite vfs --fresh       # also what passed before (same images, same tests)
 fleet perf <base> <commit> --arch x86_64 -- /bin/bench   # slower than its base?
 fleet flow                                   # merges, waiting times, what the machines did

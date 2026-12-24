@@ -215,6 +215,8 @@ struct Finished {
     keep: bool,
     workspace: PathBuf,
     bad: Vec<evidence::Bad>,
+    /// Commands whose output is kept although they did not fail.
+    outputs: Vec<String>,
 }
 
 impl Finished {
@@ -226,6 +228,10 @@ impl Finished {
             keep: rec.spec.keep,
             workspace: rec.workspace,
             bad: rec.bad,
+            outputs: match rec.spec.keep_output {
+                true => rec.spec.commands.into_iter().map(|c| c.name).collect(),
+                false => Vec::new(),
+            },
         }
     }
 }
@@ -882,6 +888,7 @@ impl Worker {
                         workspace: &f.workspace,
                         tmp_dir: tmp_dir.as_deref(),
                         bad: &f.bad,
+                        outputs: &f.outputs,
                     };
                     match evidence::pack(&state_dir, &ended, &scrub) {
                         Ok(0) => {}

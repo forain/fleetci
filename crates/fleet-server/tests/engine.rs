@@ -1683,6 +1683,16 @@ async fn a_test_that_passed_for_the_same_images_is_not_run_again() {
     let fresh = f.submit(body).await;
     f.finished(&fresh.id).await;
     assert_eq!(ran(&f, &fresh.id), ["t1", "t2", "t3"]);
+    // Its output is wanted, and another job's is not kept.
+    let body = serde_json::json!({"kind": "lane-run", "ref": a.as_str(), "arches": ["x86_64"], "keep_output": true});
+    let output = f.submit(body).await;
+    f.finished(&output.id).await;
+    assert_eq!(ran(&f, &output.id), ["t1", "t2", "t3"]);
+    let keeps = |job: &JobId| {
+        let shards = f.offers_of(job, TaskKind::TestShard);
+        shards.iter().all(|(_, s)| s.keep_output)
+    };
+    assert!(keeps(&output.id) && !keeps(&fresh.id));
     let other = f.lane_run(b.as_str(), &["x86_64"]).await;
     f.finished(&other.id).await;
     assert_eq!(ran(&f, &other.id).len(), 3);

@@ -8,6 +8,10 @@
 //! [`EvidenceMeta`] beside it, and [`Sender`] brings them to the server, now
 //! or once it is back. Neither can change a result: that is delivered before.
 //!
+//! A job can ask for the output of every command ([`Ended::outputs`]). The
+//! harness writes all of it into `results.txt`, but prints only a summary of
+//! what passes.
+//!
 //! No disk images and no kernels. Text is scrubbed like the task's log; of
 //! what is too long the end stays.
 
@@ -29,6 +33,8 @@ pub const ITEM_MAX: usize = 8 << 20;
 /// A commit that breaks everything fails hundreds of commands; the first
 /// ones tell the story.
 const ITEMS_MAX: usize = 40;
+/// The same for commands that did not fail, when their output is asked for.
+const OUTPUTS_MAX: usize = 400;
 /// Files of one command, and what is read of each at first.
 const FILES_MAX: usize = 200;
 const FILE_MAX: u64 = 16 << 20;
@@ -48,6 +54,8 @@ struct Item {
     status: String,
     /// (name in the archive, file)
     files: Vec<(String, PathBuf)>,
+    /// What the harness has of its output.
+    output: String,
 }
 
 fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -157,6 +165,7 @@ fn collect(ws: &Path, bad: &[Bad], tmp: Vec<PathBuf>) -> Vec<Item> {
                 status: how(&command).unwrap_or_else(|| "fail".into()),
                 command,
                 files,
+                ..Default::default()
             });
         }
         // A try that failed and was repeated.
@@ -172,6 +181,7 @@ fn collect(ws: &Path, bad: &[Bad], tmp: Vec<PathBuf>) -> Vec<Item> {
                     status: how(&command).unwrap_or_else(|| "passed later".into()),
                     command,
                     files: vec![file],
+                    ..Default::default()
                 }),
             }
         }
@@ -196,10 +206,57 @@ fn collect(ws: &Path, bad: &[Bad], tmp: Vec<PathBuf>) -> Vec<Item> {
             command,
             status,
             files,
+            ..Default::default()
         });
     }
     items.extend(more);
     items.retain(|i| !i.files.is_empty());
+    items
+}
+
+/// The output of each of `wanted` by the harness's own record of its runs:
+/// `=== <command>: RC=<n> [<status>, <s>s]`, then what it printed.
+fn outputs(ws: &Path, wanted: &[String]) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    let logs = entries(&ws.join("logs"));
+    for run in logs.iter().filter(|p| name_of(p).starts_with("tests-")) {
+        // One file for each repetition of the run, or one for all.
+        let mut files: Vec<PathBuf> = entries(run)
+            .iter()
+            .filter(|d| name_of(d).starts_with("run-"))
+            .map(|d| d.join("results.txt"))
+            .filter(|f| f.is_file())
+            .collect();
+        if files.is_empty() {
+            files.push(run.join("results.txt"));
+        }
+        for f in files {
+            let text = std::fs::read(f).unwrap_or_default();
+            let mut open: Option<usize> = None;
+            for line in String::from_utf8_lossy(&text).split_inclusive('\n') {
+                let head = line.strip_prefix("=== ").and_then(|l| {
+                    let (name, rest) = l.rsplit_once(": RC=")?;
+                    let status = rest.split_once('[')?.1.split_once(',')?.0;
+                    let name = wanted.iter().find(|w| *w == name)?;
+                    Some((name, status))
+                });
+                if let Some((name, status)) = head {
+                    let n = items.iter().position(|i| &i.command == name);
+                    open = Some(n.unwrap_or_else(|| {
+                        items.push(Item {
+                            command: name.clone(),
+                            status: status.to_string(),
+                            ..Default::default()
+                        });
+                        items.len() - 1
+                    }));
+                }
+                if let Some(n) = open {
+                    items[n].output += line;
+                }
+            }
+        }
+    }
     items
 }
 
@@ -240,17 +297,41 @@ fn read_end(p: &Path, max: u64, scrub: &Scrubber) -> Option<Vec<u8>> {
     Some(out.into_bytes())
 }
 
-fn archive(files: &[(String, PathBuf)], max: u64, scrub: &Scrubber) -> io::Result<(Vec<u8>, u32)> {
+/// The end of a text of at most `max` bytes, as it may leave the host.
+fn end_of(text: &str, max: u64, scrub: &Scrubber) -> Vec<u8> {
+    let mut cut = text.len().saturating_sub(max as usize);
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    if cut > 0 {
+        cut += text[cut..].find('\n').map_or(0, |i| i + 1);
+    }
+    let mut out = match cut {
+        0 => String::new(),
+        n => format!("[the first {n} bytes are left out]\n"),
+    };
+    out += &scrub.scrub_text(&text[cut..]);
+    out.push('\n');
+    out.into_bytes()
+}
+
+fn archive(item: &Item, max: u64, scrub: &Scrubber) -> io::Result<(Vec<u8>, u32)> {
     let mut tar = tar::Builder::new(zstd::Encoder::new(Vec::new(), 9)?);
     let mut n = 0;
-    for (name, p) in files.iter().take(FILES_MAX) {
-        let Some(data) = read_end(p, max, scrub) else {
-            continue;
-        };
+    let output = (!item.output.is_empty()).then(|| {
+        let data = end_of(&item.output, max, scrub);
+        ("full-output.txt".to_string(), data, None)
+    });
+    let files = item.files.iter().take(FILES_MAX).filter_map(|(name, p)| {
+        let data = read_end(p, max, scrub)?;
+        Some((name.clone(), data, modified(p)))
+    });
+    for (name, data, t) in output.into_iter().chain(files) {
         let mut h = tar::Header::new_gnu();
         h.set_size(data.len() as u64);
         h.set_mode(0o600);
-        let t = modified(p).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let t = t.or_else(|| Some(SystemTime::now()));
+        let t = t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
         h.set_mtime(t.map_or(0, |t| t.as_secs()));
         tar.append_data(&mut h, name, data.as_slice())?;
         n += 1;
@@ -262,7 +343,7 @@ fn archive(files: &[(String, PathBuf)], max: u64, scrub: &Scrubber) -> io::Resul
 fn archive_to_fit(item: &Item, limit: usize, scrub: &Scrubber) -> io::Result<(Vec<u8>, u32)> {
     let mut max = FILE_MAX;
     loop {
-        let (data, n) = archive(&item.files, max, scrub)?;
+        let (data, n) = archive(item, max, scrub)?;
         if data.len() <= limit {
             return Ok((data, n));
         }
@@ -280,6 +361,8 @@ pub struct Ended<'a> {
     pub workspace: &'a Path,
     pub tmp_dir: Option<&'a Path>,
     pub bad: &'a [Bad],
+    /// Commands whose whole output is wanted, whatever became of them.
+    pub outputs: &'a [String],
 }
 
 /// Packs what the failed commands of a task left. Returns how many commands.
@@ -291,14 +374,24 @@ pub fn pack(state_dir: &Path, t: &Ended, scrub: &Scrubber) -> io::Result<usize> 
         return Ok(0);
     }
     let logs = |d| tmpfiles::logs_of_run(d, t.task.as_str(), t.attempt);
-    let items = collect(t.workspace, t.bad, t.tmp_dir.map(logs).unwrap_or_default());
+    let mut items = collect(t.workspace, t.bad, t.tmp_dir.map(logs).unwrap_or_default());
+    items.truncate(ITEMS_MAX);
+    let mut more = Vec::new();
+    for o in outputs(t.workspace, t.outputs) {
+        match items.iter_mut().find(|i| i.command == o.command) {
+            Some(i) => i.output = o.output,
+            None => more.push(o),
+        }
+    }
+    more.truncate(OUTPUTS_MAX);
+    items.extend(more);
     if items.is_empty() {
         return Ok(0);
     }
     let _ = std::fs::remove_dir_all(&part);
     std::fs::create_dir_all(&part)?;
     let mut done = 0;
-    for (n, item) in items.iter().take(ITEMS_MAX).enumerate() {
+    for (n, item) in items.iter().enumerate() {
         let (data, files) = match archive_to_fit(item, ITEM_MAX, scrub) {
             Ok(x) => x,
             Err(e) => {
@@ -511,6 +604,7 @@ mod tests {
             workspace: &ws,
             tmp_dir: Some(&tmp),
             bad: &bad,
+            outputs: &[],
         };
         let scrub = Scrubber::with_defaults(&Default::default()).unwrap();
         assert_eq!(pack(&state, &ended, &scrub).unwrap(), 3);
@@ -540,6 +634,62 @@ mod tests {
         // What waits too long goes, oldest first.
         trim_spool(&state.join("evidence"), 0);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn the_output_of_every_command_is_kept_when_asked_for() {
+        let t = tempfile::tempdir().unwrap();
+        let (ws, state) = (t.path().join("ws"), t.path().join("st"));
+        let run = ws.join("logs/tests-fleet-j-1-t2-a1-g0");
+        let table = "=== measured: RC=0 [ok, 1s]\nfull 12.5 us\npsk=hunter2\n";
+        write(
+            run.join("run-1/results.txt"),
+            format!(
+                "=== host:measure.py --rounds 21: RC=0 [ok, 77.8s]\n{table}\n\
+                 === sig_kick guard: FAIL after x\n\n\
+                 === host:bad.py: RC=1 [ok, 2s]\nFAIL broken\n\n\
+                 === quiet: RC=0 [skip, 0s]\n\n"
+            ),
+        );
+        write(
+            run.join("run-2/results.txt"),
+            "=== host:measure.py --rounds 21: RC=0 [ok, 70s]\nfull 13.5 us\n\n",
+        );
+        write(
+            run.join("fail/01-host_bad.py/summary.json"),
+            r#"{"suite": "host:bad.py", "secs": 2.0}"#,
+        );
+        let bad = [("host:bad.py".to_string(), "fail".to_string())];
+        let names = ["host:measure.py --rounds 21", "host:bad.py", "quiet"].map(String::from);
+        let task = TaskId::new("j-1.t2");
+        let scrub = Scrubber::with_defaults(&Default::default()).unwrap();
+        let kept = |outputs: &[String], state: &Path| {
+            let ended = Ended {
+                task: &task,
+                attempt: 1,
+                workspace: &ws,
+                tmp_dir: None,
+                bad: &bad,
+                outputs,
+            };
+            pack(state, &ended, &scrub).unwrap()
+        };
+        // Not asked for: the failed one only.
+        assert_eq!(kept(&[], &t.path().join("other")), 1);
+        assert_eq!(kept(&names, &state), 3);
+        let dir = state.join("evidence/j-1.t2.a1");
+        let text = |n: &str| {
+            let mut x = unpack(&dir.join(format!("{n}.tar.zst")));
+            String::from_utf8(x.remove("full-output.txt").unwrap()).unwrap()
+        };
+        let m = text("02-host_measure.py_--rounds_21");
+        assert!(m.contains("=== measured: RC=0") && m.contains("full 12.5 us"));
+        assert!(m.contains("full 13.5 us"), "both runs: {m}");
+        assert!(!m.contains("hunter2") && !m.contains("FAIL broken"), "{m}");
+        assert!(text("01-host_bad.py").contains("FAIL broken"));
+        let meta = std::fs::read(dir.join("03-quiet.json")).unwrap();
+        let meta: EvidenceMeta = serde_json::from_slice(&meta).unwrap();
+        assert_eq!((meta.status.as_str(), meta.files), ("skip", 1));
     }
 
     #[test]

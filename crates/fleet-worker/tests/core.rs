@@ -224,6 +224,7 @@ fn spec(id: &str, argv: &[&str]) -> TaskSpec {
         timeout_s: 120,
         command_timeouts: Default::default(),
         keep: false,
+        keep_output: false,
         attempt: 1,
         upload: false,
         perf: None,

@@ -492,7 +492,8 @@ pub struct WaitResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceMeta {
     pub command: String,
-    /// `fail`, `timeout`, or `passed later` for a failed first try.
+    /// `fail`, `timeout`, `passed later` for a failed first try, or, of a job
+    /// that keeps all output, the harness's word for one that did not fail.
     pub status: String,
     /// Files in the archive.
     pub files: u32,

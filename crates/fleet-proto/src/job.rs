@@ -85,6 +85,10 @@ pub struct JobSpec {
     /// Keep workspaces after the job (design 10.5).
     #[serde(default)]
     pub keep: bool,
+    /// Bring the full output of every test to the server, also of those that
+    /// passed. Nothing is taken over from other jobs then: it has no output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_output: bool,
     /// What a job of the kind `perf` measures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perf: Option<crate::PerfSpec>,
@@ -354,6 +358,9 @@ pub struct TaskSpec {
     pub command_timeouts: BTreeMap<String, u64>,
     #[serde(default)]
     pub keep: bool,
+    /// See [`JobSpec::keep_output`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_output: bool,
     /// 1 for the first attempt.
     pub attempt: u32,
     /// `Build` tasks: upload the finished artifact to the server's store,

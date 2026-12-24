@@ -3647,6 +3647,7 @@ mod tests {
             timeout_s: 1,
             command_timeouts: Default::default(),
             keep: false,
+            keep_output: false,
             attempt: 1,
             upload: false,
             perf: None,

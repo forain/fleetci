@@ -67,6 +67,10 @@ pub enum WorkCmd {
         /// Keep work directories and logs past the usual retention.
         #[arg(long)]
         keep: bool,
+        /// Keep the full output of every test, also of those that pass:
+        /// `fleet evidence <job> --out DIR`. Runs everything, as --fresh does.
+        #[arg(long)]
+        keep_output: bool,
         #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         priority: i32,
     },
@@ -1125,6 +1129,7 @@ pub async fn run(
             machine,
             card,
             keep,
+            keep_output,
             priority,
         } => {
             let arches: Vec<&str> = match arch.as_str() {
@@ -1153,6 +1158,9 @@ pub async fn run(
             }
             if *fresh {
                 body["fresh"] = json!(true);
+            }
+            if *keep_output {
+                body["keep_output"] = json!(true);
             }
             if let Some(l) = lane {
                 body["lane"] = json!(l);
@@ -1549,7 +1557,7 @@ pub async fn run(
             } else if all.is_empty() {
                 w(
                     out,
-                    "none: no command failed, or it was too long ago (the oldest goes first)\n",
+                    "none: no command failed (fleet run --keep-output keeps the others too), or it was too long ago (the oldest goes first)\n",
                 )?;
             } else if dir.is_none() {
                 w(out, evidence_table(&all))?;

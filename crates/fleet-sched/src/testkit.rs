@@ -236,6 +236,7 @@ pub fn shard(id: &str, arch: Arch, names: &[&str]) -> QueuedTask {
             timeout_s: 3600,
             command_timeouts: Default::default(),
             keep: false,
+            keep_output: false,
             attempt: 1,
             upload: false,
             perf: None,

@@ -496,6 +496,7 @@ impl Core {
                     full: false,
                     fresh: false,
                     keep: false,
+                    keep_output: false,
                     perf: None,
                 };
                 self.create_job(spec, NIGHTLY_ACTOR, JobMeta::default())
@@ -594,6 +595,7 @@ impl Core {
                 full: false,
                 fresh: false,
                 keep: false,
+                keep_output: false,
                 perf: None,
             };
             let job = self

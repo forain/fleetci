@@ -494,6 +494,7 @@ impl Core {
                 timeout_s,
                 command_timeouts: BTreeMap::new(),
                 keep: spec.keep,
+                keep_output: spec.keep_output && kind == TaskKind::TestShard,
                 attempt: 1,
                 upload: false,
                 perf: None,

@@ -175,6 +175,7 @@ impl Core {
         spec.priority = spec.priority.saturating_add(BASE_PRIORITY);
         spec.card_key = None;
         spec.keep = false;
+        spec.keep_output = false;
 
         let mut jobs: BTreeMap<MachineId, BTreeSet<JobId>> = BTreeMap::new();
         // What the base is known to fail of need not fail again for every

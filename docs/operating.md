@@ -342,6 +342,11 @@ fleet logs j-000123 --task j-000123.t4
 fleet evidence j-000123.t4 --out /tmp/e    # serial log, state of the guest, output
 ```
 
+Of a test that passes only a summary line is kept. To read what it printed, a table of measurements for
+example, start the run with `--keep-output`: then `fleet evidence <job> --out DIR` has the
+`full-output.txt` of every command (the last 8 MB, compressed). Such a run takes nothing over from
+earlier jobs, and `[disk] evidence_gb` limits it together with the evidence of failures.
+
 First the **verdict**:
 
 | Verdict | Exit | Whose fault | What to do |

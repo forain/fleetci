@@ -3,7 +3,7 @@
 {% block main %}
 <p class="crumb"><a href="/jobs">Jobs</a> / <a href="/jobs/{{ job }}">{{ job }}</a> / {{ task }}</p>
 <p class="summary">{{ title }}{% if !skipped.is_empty() %} · first {{ skipped }} not shown, <a href="?all=1">show everything</a>{% endif %} · <a href="/api/v1/jobs/{{ job }}/logs/{{ task }}">plain text</a></p>
-{% if !evidence.is_empty() %}<p class="summary">Evidence of failed commands:{% for e in evidence %} <a href="/api/v1/jobs/{{ job }}/evidence/{{ task }}/{{ e.0 }}">{{ e.1 }}</a> ({{ e.2 }}){% if !loop.last %},{% endif %}{% endfor %}</p>{% endif %}
+{% if !evidence.is_empty() %}<p class="summary">Output and evidence of commands:{% for e in evidence %} <a href="/api/v1/jobs/{{ job }}/evidence/{{ task }}/{{ e.0 }}">{{ e.1 }}</a> ({{ e.2 }}){% if !loop.last %},{% endif %}{% endfor %}</p>{% endif %}
 <pre id="log" data-stream="/api/v1/jobs/{{ job }}/logs/{{ task }}?follow=1&amp;offset={{ offset }}"></pre>
 {% endblock %}
 {% block script %}
