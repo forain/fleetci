@@ -2822,7 +2822,9 @@ async fn a_placement_script_has_a_time_limit_and_can_be_stopped() {
 async fn a_placement_script_goes_through_the_host_wrapper() {
     let (mut h, b) = placing(|c, base| {
         let w = base.join("wrap.sh");
-        let text = "#!/bin/sh\nstep=$1; shift\necho \"$step $(basename \"$1\") $FLEET_SHA\" >> \"$WRAP_LOG\"\nexec \"$@\"\n";
+        let text = "#!/bin/sh\nstep=$1; shift\necho \"$step $(basename \"$1\") $FLEET_SHA\" >> \"$WRAP_LOG\"\n\
+            # A build is a script of the tree and may run from another path to it.\n\
+            [ $step = build ] && { p=./${1#\"$PWD\"/}; shift; exec \"$p\" \"$@\"; }\nexec \"$@\"\n";
         write(&w, text, true);
         c.wrapper = vec![w.to_str().unwrap().to_string()];
         let log = base.join("wrap.log");
@@ -2837,7 +2839,7 @@ async fn a_placement_script_goes_through_the_host_wrapper() {
     let text = std::fs::read_to_string(&log).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
-    assert_eq!(lines[0], format!("build sh {}", h.sha));
+    assert_eq!(lines[0], format!("placement sh {}", h.sha));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

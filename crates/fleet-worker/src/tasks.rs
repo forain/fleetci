@@ -344,10 +344,11 @@ pub struct RunnerConfig {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// A program of the host that builds and harness runs are started
-    /// through: `<wrapper...> <build|test|check> <command...>`, in the worktree.
+    /// through: `<wrapper...> <build|placement|test|check> <command...>`, in the worktree.
     /// It stages what a fresh worktree lacks on this host (prebuilt port
     /// trees, a per-commit toolchain or environment) and then execs the
-    /// command. Exit status 70 from it is an infra failure. It sees
+    /// command. In the step `build` that is a script of the tree; in
+    /// `placement` it is `harness_interpreter`, a program of the host. Exit status 70 from it is an infra failure. It sees
     /// `FLEET_STEP`, `FLEET_SHA`, `FLEET_ARCH` and `FLEET_WORKSPACE`, and in
     /// a warm build `FLEET_BUILD_PLACE` (`x86_64-0`, for variants too). A wrapper that gives
     /// the tree another path, such as a link, has to use the same one for
@@ -2419,7 +2420,7 @@ impl Runner {
             // Before anything is changed: see `checkout_into`.
             std::fs::write(placed_marker(tree), "").map_err(|e| io_fail("build tree", e))?;
         }
-        let mut cmd = self.wrapped("build", cfg.harness_interpreter.as_ref());
+        let mut cmd = self.wrapped("placement", cfg.harness_interpreter.as_ref());
         cmd.arg(&file)
             .arg(self.arch())
             .args([&base, &theirs])

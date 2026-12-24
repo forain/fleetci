@@ -279,7 +279,7 @@ Without this table the worker runs no builds and no tests.
 | `boot_timeout_s` | 900 | added to a command's limit: a boot may come first |
 | `kernel_banner_regex` | unset | one group: the build tag in the serial log, checked against the images |
 | `env` | `{}` | environment of builds and tests |
-| `wrapper` | `[]` | a program that prepares the tree and starts the command; exit 70 is a machine failure |
+| `wrapper` | `[]` | a program that prepares the tree and starts the command. Its first argument is the step: `build`, `placement`, `test` or `check`. Exit 70 is a machine failure |
 | `artifact_store_url` | the server | |
 
 Builds:
