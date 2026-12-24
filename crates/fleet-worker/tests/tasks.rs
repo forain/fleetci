@@ -957,6 +957,9 @@ async fn a_quick_check_fails_the_plan_and_names_the_lane() {
     let mut h = Host::desk().await;
     let m = h.mirror();
     write(&m.join("scripts/seam.sh"), SEAM_SH, true);
+    // The build calls `sh scripts/plain.sh`: git has it without execute bit.
+    let plain = "#! /usr/bin/env sh\necho \"plain in $0\"\n[ -f notes.txt ]\n";
+    write(&m.join("scripts/plain.sh"), plain, false);
     write(&m.join("notes.txt"), "ok\n", false);
     let base = commit(&m, "a check");
     let branch = |name: &str, from: &str, file: &str, text: &str| {
@@ -984,7 +987,7 @@ async fn a_quick_check_fails_the_plan_and_names_the_lane() {
     let plan = async |h: &mut Host, sha: &str, base: &str, lanes: &[&str]| {
         h.sha = sha.to_string();
         let mut s = h.spec(TaskKind::Plan);
-        let checks = "scripts/seam.sh scripts/not-there.sh";
+        let checks = "scripts/seam.sh scripts/plain.sh scripts/not-there.sh";
         s.env.insert(ENV_QUICK_CHECKS.into(), checks.into());
         s.env.insert(ENV_BASE.into(), base.into());
         s.env.insert(ENV_LANES.into(), lanes.join(" "));
@@ -993,6 +996,11 @@ async fn a_quick_check_fails_the_plan_and_names_the_lane() {
     let d = plan(&mut h, &fine, &base, &[&good]).await;
     assert_eq!(d.result.rc, Some(0), "{}", d.log);
     assert!(d.log.contains("not-there.sh: this commit does not have it"));
+    assert!(
+        d.log.contains("quick check scripts/plain.sh: ok"),
+        "{}",
+        d.log
+    );
     assert!(!d.log.contains("on the base"), "{}", d.log);
 
     let d = plan(&mut h, &tip, &base, &[&good, &bad]).await;

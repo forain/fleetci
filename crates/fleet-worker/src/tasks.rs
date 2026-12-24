@@ -881,6 +881,30 @@ struct Piped {
     rx: std::sync::mpsc::Receiver<String>,
 }
 
+/// A script of the tree. One that git keeps without the execute bit, because
+/// the build names its interpreter, is started by its first line.
+fn script_command(script: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = std::fs::metadata(script).is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+    let text = match runs {
+        true => Vec::new(),
+        false => std::fs::read(script).unwrap_or_default(),
+    };
+    let first = String::from_utf8_lossy(text.split(|b| *b == b'\n').next().unwrap_or_default());
+    // As the kernel does: the program, and the rest of the line as one argument.
+    let line = first.strip_prefix("#!").map(str::trim).unwrap_or_default();
+    let (program, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    if program.is_empty() {
+        return Command::new(script);
+    }
+    let mut cmd = Command::new(program);
+    if !arg.trim().is_empty() {
+        cmd.arg(arg.trim());
+    }
+    cmd.arg(script);
+    cmd
+}
+
 fn spawn_piped(mut cmd: Command) -> std::io::Result<Piped> {
     let (reader, writer) = std::io::pipe()?;
     cmd.stdin(std::process::Stdio::null())
@@ -1764,7 +1788,7 @@ impl Runner {
         if !script.is_file() {
             return Ok(None);
         }
-        let mut cmd = Command::new(&script);
+        let mut cmd = script_command(&script);
         cmd.current_dir(tree);
         self.child_env(&mut cmd, &self.run_id("-quick"));
         let piped = spawn_piped(cmd).map_err(|e| {

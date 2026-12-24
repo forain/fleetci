@@ -125,7 +125,7 @@ Stopped lane work is queued again and loses no try.
 | Key | Default | |
 |---|---|---|
 | `default_suites` | `[]` | suites of a job that names none |
-| `quick_checks` | `[]` | scripts of the repository that need nothing built; the plan step runs them and refuses a commit that fails one. They must not call git: each lane is looked at in a plain copy of the files. In a queue batch the lanes that fail one alone get their strike without a search |
+| `quick_checks` | `[]` | scripts of the repository that need nothing built (one without the execute bit is started by its `#!` line); the plan step runs them and refuses a commit that fails one. They must not call git: each lane is looked at in a plain copy of the files. In a queue batch the lanes that fail one alone get their strike without a search |
 | `guest_test_paths` | `[]` | directories with the tests that run in the guest and their harness: such a result is taken over when the images and these are the same. Without it only results of the same whole tree are |
 | `new_commands_alone` | 12 | in a lane run up to so many new or changed guest tests get a boot of their own; 0: none |
 | `exclusive_commands` | `[]` | commands or suites that run while nothing else runs on the machine |
