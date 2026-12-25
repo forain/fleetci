@@ -119,7 +119,7 @@ while [ $# -gt 0 ]; do case $1 in
   --suite) suites="$suites $2"; shift 2;;
   --only) only=$2; shift 2;;
   --list) list=1; shift;;
-  --cmdline) shift 2;;
+  --cmdline) cmd=$2; shift 2;;
   --timeout) shift 2;;
   --*) echo "bad argument $1"; exit 2;;
   *) raw=$1; shift;;
@@ -127,6 +127,7 @@ esac; done
 if [ -n "$raw" ]; then
   # a guest command: its output is in results.txt, as fast as the commit says
   [ -s disk-$arch.img ] || exit 1
+  echo "$tag ${cmd:--}" >> "$FAKE_BOOTLOG.cmd"
   echo "$tag $(cat disk-$arch.img | tr '\n' ' ')" >> "$FAKE_BOOTLOG"; echo used >> disk-$arch.img
   case "$tag" in *"$FAKE_BAD_TAG") [ -n "$FAKE_BAD_TAG" ] && [ ! -e "$FAKE_BOOTLOG.bad" ] && { touch "$FAKE_BOOTLOG.bad"; echo "boot failed"; exit 1; };; esac
   [ "$FAKE_FAULT" = hangperf ] && sleep 60
@@ -2588,6 +2589,8 @@ async fn perf_task(h: &mut Host, base: &str, commit_: &str) -> TaskSpec {
             control_pairs: 3,
             timeout_s: None,
             lines: None,
+            base_cmdline: None,
+            commit_cmdline: None,
         },
         limit: 0.02,
     });
@@ -2625,6 +2628,23 @@ async fn a_speed_test_boots_pairs_and_puts_the_machine_back() {
     assert_eq!(controls(&h), "on\noff\n");
     assert!(!h.state.join("perf-controls.json").exists());
     assert!(d.rows.is_empty(), "no test results: {:?}", d.rows);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_side_of_a_speed_test_boots_with_its_own_command_line() {
+    let mut h = perf_host().await;
+    let mut s = perf_task(&mut h, "1000", "1100").await;
+    let p = s.perf.as_mut().unwrap();
+    p.spec.base_cmdline = Some("opt=off".into());
+    p.spec.commit_cmdline = Some("opt=on".into());
+    let d = h.run(s).await;
+    d.completed();
+    let log = std::fs::read_to_string(h.base.join("boots.log.cmd")).unwrap();
+    let of = |c: &str| log.lines().filter(|l| l.ends_with(c)).count();
+    // The control boots the base twice per pair, the comparison once each.
+    assert_eq!(of(" opt=off"), 2 * 3 + 6, "{log}");
+    assert_eq!(of(" opt=on"), 6, "{log}");
+    assert_eq!(of(" -"), 0, "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

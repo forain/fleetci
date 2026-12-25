@@ -194,6 +194,14 @@ pub enum WorkCmd {
         /// `forkbomb:`).
         #[arg(long, value_name = "RE")]
         lines: Option<String>,
+        /// Extra kernel command line for the boots of the base.
+        #[arg(long, value_name = "ARGS")]
+        base_cmdline: Option<String>,
+        /// Extra kernel command line for the boots of the commit. BASE and
+        /// COMMIT may be the same sha when the two command lines differ: an
+        /// option is measured.
+        #[arg(long, value_name = "ARGS")]
+        commit_cmdline: Option<String>,
         /// The lane the test is for; found by its branch otherwise.
         #[arg(long)]
         lane: Option<String>,
@@ -1499,6 +1507,8 @@ pub async fn run(
             machine,
             timeout,
             lines,
+            base_cmdline,
+            commit_cmdline,
             lane,
             card,
             command,
@@ -1518,6 +1528,12 @@ pub async fn run(
             }
             if let Some(l) = lines {
                 perf["lines"] = json!(l);
+            }
+            if let Some(c) = base_cmdline {
+                perf["base_cmdline"] = json!(c);
+            }
+            if let Some(c) = commit_cmdline {
+                perf["commit_cmdline"] = json!(c);
             }
             let mut body = json!({"kind": "perf", "ref": sha, "arches": [arch],
                 "machine": machine, "card_key": card, "perf": perf});

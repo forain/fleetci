@@ -162,6 +162,28 @@ async fn a_machine_that_receives_no_images_builds_both_and_then_measures() {
 }
 
 #[tokio::test]
+async fn one_commit_with_two_command_lines_is_built_once_and_booted_both_ways() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path()).await;
+    // Even when it is slower, the images are the same: nothing was moved.
+    f.set_hook(measured(1.05));
+    let mut body = request("x86_64");
+    body["perf"]["base"] = SHA_B.into();
+    body["perf"]["base_cmdline"] = "opt=off".into();
+    body["perf"]["commit_cmdline"] = "opt=on".into();
+    let job = f.submit(body).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail), "{:?}", done.note);
+    assert_eq!(of(&f, &job.id, TaskKind::Build).len(), 1);
+    let run = of(&f, &job.id, TaskKind::PerfRun);
+    assert_eq!(run.len(), 1, "no placement control for the same images");
+    let p = run[0].1.perf.as_ref().unwrap();
+    assert_eq!((&p.a.key, p.a.sha.as_str()), (&p.b.key, SHA_B));
+    assert_eq!(p.spec.base_cmdline.as_deref(), Some("opt=off"));
+    assert_eq!(p.spec.commit_cmdline.as_deref(), Some("opt=on"));
+}
+
+#[tokio::test]
 async fn images_of_two_builders_are_never_compared() {
     let tmp = tempfile::tempdir().unwrap();
     let f = fleet(tmp.path()).await;
@@ -307,9 +329,17 @@ async fn requests_that_cannot_give_an_answer_are_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let f = fleet(tmp.path()).await;
     type Change = fn(&mut serde_json::Value);
-    let cases: [(&str, Change); 8] = [
+    let cases: [(&str, Change); 10] = [
         ("full 40-hex", |b| b["perf"]["base"] = "abc".into()),
         ("are the same", |b| b["perf"]["base"] = SHA_B.into()),
+        ("are the same", |b| {
+            b["perf"]["base"] = SHA_B.into();
+            b["perf"]["base_cmdline"] = "x=1".into();
+            b["perf"]["commit_cmdline"] = "x=1".into();
+        }),
+        ("kernel command line", |b| {
+            b["perf"]["commit_cmdline"] = "x=1\ny".into()
+        }),
         ("one architecture", |b| b["arches"] = serde_json::json!([])),
         ("pairs: want 6 to 60", |b| b["perf"]["pairs"] = 5.into()),
         ("guest command", |b| b["perf"]["command"] = "--list".into()),

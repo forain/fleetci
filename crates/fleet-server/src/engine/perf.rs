@@ -211,8 +211,16 @@ pub(super) fn check(core: &Core, spec: &JobSpec) -> std::result::Result<(), Engi
     if !p.base.is_full() {
         return no("the base: a full 40-hex sha is needed".into());
     }
-    if p.base == spec.sha {
-        return no("the base and the commit are the same".into());
+    if p.base == spec.sha && !p.cmdlines_differ() {
+        return no(
+            "the base and the commit are the same: give them different --base-cmdline and --commit-cmdline"
+                .into(),
+        );
+    }
+    for c in [&p.base_cmdline, &p.commit_cmdline].into_iter().flatten() {
+        if c.trim().is_empty() || c.chars().any(char::is_control) {
+            return no(format!("not a kernel command line: {c:?}"));
+        }
     }
     let [arch] = spec.arches[..] else {
         return no("a speed test is for one architecture: --arch x86_64 or aarch64".into());
@@ -509,7 +517,7 @@ impl Core {
         let [a, b] = &keys[..] else {
             return Ok(None);
         };
-        if a == b {
+        if a == b && !spec.cmdlines_differ() {
             let note = "both commits give the same images: there is nothing to compare";
             return Ok(Some((Verdict::Pass, note.into())));
         }
@@ -613,7 +621,8 @@ impl Core {
         let mut ready = true;
         for (i, (name, sha)) in sides.into_iter().enumerate() {
             let key = &keys[i];
-            if eng.has_artifact(&on, key, arch, None) {
+            // The same images for both (a boot option is measured): once.
+            if eng.has_artifact(&on, key, arch, None) || keys[..i].contains(key) {
                 continue;
             }
             ready = false;
@@ -782,7 +791,9 @@ impl Core {
             stopped: samples.stopped,
             placement: None,
         };
-        if verdict == PerfVerdict::Fail && set.placement_control {
+        // The same images on both sides: nothing moved, so there is nothing
+        // to place differently.
+        if verdict == PerfVerdict::Fail && set.placement_control && keys[0] != keys[1] {
             leg.slower = Some(Slower {
                 report,
                 base: keys[0].clone(),

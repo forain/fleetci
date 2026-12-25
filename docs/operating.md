@@ -246,6 +246,11 @@ fleet queue push-done <sha>     # the next check starts from here
 (`perf.limit`). The command prints its numbers; the formats known are in `fleet perf --help`, others
 are named with `--lines`.
 
+`--base-cmdline` and `--commit-cmdline` give each side its own extra kernel command line. With
+different ones, base and commit may be the same sha: then one build is measured twice, an option
+against its absence (`fleet perf <sha> <sha> --base-cmdline 'opt=off' --commit-cmdline 'opt=on' ...`).
+There is no placement control for it: the images are the same.
+
 One machine builds both commits. The measuring machine is emptied, the base is booted against itself
 (the control), then base and commit in turn, 15 pairs by default. Per number:
 

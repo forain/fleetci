@@ -23,6 +23,20 @@ pub struct PerfSpec {
     /// Which lines of its output count, as a regular expression.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<String>,
+    /// Extra kernel command line of the base's boots. With a different one
+    /// for the commit, both may be the same sha: an option is measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cmdline: Option<String>,
+    /// Extra kernel command line of the commit's boots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_cmdline: Option<String>,
+}
+
+impl PerfSpec {
+    /// Whether the two sides boot differently, whatever their images.
+    pub fn cmdlines_differ(&self) -> bool {
+        self.base_cmdline != self.commit_cmdline
+    }
 }
 
 fn d_pairs() -> u32 {

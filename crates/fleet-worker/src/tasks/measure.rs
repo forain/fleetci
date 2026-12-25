@@ -48,6 +48,8 @@ struct Side {
     runner: Runner,
     tree: PathBuf,
     rec: ArtifactRecord,
+    /// Extra kernel command line of this side's boots.
+    cmdline: Option<String>,
 }
 
 fn short(sha: &fleet_proto::Sha) -> &str {
@@ -65,7 +67,7 @@ fn spoiled(a: &PerfReading, b: &PerfReading) -> Option<String> {
 }
 
 impl Runner {
-    fn side(&self, s: &PerfSide, name: &str) -> Result<Side, Fail> {
+    fn side(&self, s: &PerfSide, name: &str, cmdline: Option<String>) -> Result<Side, Fail> {
         let mut tf = self.tf.clone();
         tf.spec.sha = s.sha.clone();
         tf.spec.key = Some(s.key.clone());
@@ -86,7 +88,12 @@ impl Runner {
             .verify_and_index(&self.guard, &id, &rec)
             .map_err(cache_fail)?;
         let tree = runner.checkout()?;
-        Ok(Side { runner, tree, rec })
+        Ok(Side {
+            runner,
+            tree,
+            rec,
+            cmdline,
+        })
     }
 
     pub(super) fn measure(&mut self) -> Result<i32, Fail> {
@@ -109,7 +116,10 @@ impl Runner {
             let id = self.artifact_id(&s.key)?;
             pins.push(self.cache.pin(&self.guard, &id).map_err(cache_fail)?);
         }
-        let mut sides = [self.side(&task.a, "a")?, self.side(&task.b, "b")?];
+        let mut sides = [
+            self.side(&task.a, "a", task.spec.base_cmdline.clone())?,
+            self.side(&task.b, "b", task.spec.commit_cmdline.clone())?,
+        ];
         if sides[0].rec.built_on != sides[1].rec.built_on {
             return Err((
                 InfraCause::ImageMismatch,
@@ -257,6 +267,9 @@ impl Runner {
         let mut args: Vec<String> = Vec::new();
         if let Some(t) = task.spec.timeout_s {
             args.extend(["--timeout".into(), t.to_string()]);
+        }
+        if let Some(c) = &side.cmdline {
+            args.extend(["--cmdline".into(), c.clone()]);
         }
         args.push(task.spec.command.clone());
         let log = r.tf.workspace.join("logs").join(format!("{tag}.log"));
