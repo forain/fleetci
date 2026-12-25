@@ -163,7 +163,12 @@ async fn a_skip_waits_for_busy_machines_and_never_returns_to_the_one_that_skippe
     for _ in 0..30 {
         f.advance(60).await;
     }
-    assert_eq!(asked(&f, &job).iter().filter(|m| *m == "pi1").count(), 1, "{:?}", f.offer_log());
+    assert_eq!(
+        asked(&f, &job).iter().filter(|m| *m == "pi1").count(),
+        1,
+        "{:?}",
+        f.offer_log()
+    );
     assert_eq!(skipped.load(Ordering::SeqCst), 1);
     let (now, timed_out) = f.core.wait_job(&job.id, Duration::ZERO).await.unwrap();
     assert!(timed_out, "not given up: {:?} {:?}", now.verdict, now.note);
@@ -1015,7 +1020,9 @@ async fn the_ui_can_be_installed_as_an_app() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fleet::start(tmp.path()).await;
     let html = get(&f.core, "/").await.text;
-    assert!(html.contains(r#"<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">"#));
+    assert!(html.contains(
+        r#"<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">"#
+    ));
     assert!(html.contains(r#"register("/sw.js")"#));
     let m = get(&f.core, "/app.webmanifest").await;
     assert_eq!(m.status, StatusCode::OK);

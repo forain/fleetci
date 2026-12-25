@@ -970,8 +970,17 @@ impl Core {
         if planned.is_empty() {
             return self.eval_leg(eng, &job_id, &leg_name, now).await;
         }
-        self.make_shards(eng, &job_id, &leg_name, planned, (vec![], vec![]), None, false, now)
-            .await
+        self.make_shards(
+            eng,
+            &job_id,
+            &leg_name,
+            planned,
+            (vec![], vec![]),
+            None,
+            false,
+            now,
+        )
+        .await
     }
 
     /// A quick check failed in the plan step: the commit is at fault, no
@@ -1217,18 +1226,16 @@ impl Core {
         let shards = match cut {
             Ok(s) => s,
             Err(e) if e == "pinned-host-excluded" => {
-                return Box::pin(
-                    self.make_shards(
-                        eng,
-                        job_id,
-                        leg_name,
-                        commands,
-                        (avoid, exclude),
-                        None,
-                        rerun,
-                        now,
-                    ),
-                )
+                return Box::pin(self.make_shards(
+                    eng,
+                    job_id,
+                    leg_name,
+                    commands,
+                    (avoid, exclude),
+                    None,
+                    rerun,
+                    now,
+                ))
                 .await;
             }
             Err(e) => {
@@ -1985,7 +1992,7 @@ impl Core {
                 false,
                 now,
             )
-                .await?;
+            .await?;
         }
         for ((machine, _), (choice, free, cmds)) in reruns {
             let names: Vec<&String> = cmds.iter().map(|c| &c.name).collect();

@@ -1785,6 +1785,41 @@ async fn the_queue_takes_over_only_a_whole_leg_by_the_same_rules() {
 }
 
 #[tokio::test]
+async fn a_batch_tested_again_after_no_result_runs_only_what_has_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _repo, a) = sharing(tmp.path()).await;
+    let batch = || {
+        let spec: JobSpec = serde_json::from_value(
+            serde_json::json!({"kind": "queue-batch", "ref": a.as_str(), "arches": ["x86_64"]}),
+        )
+        .unwrap();
+        f.core.create_job(spec, "queue", Default::default())
+    };
+    f.set_plan(&["t1", "t2"]);
+    // t2 skips itself on every machine: no verdict, nothing failed.
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            for c in r.commands.iter_mut().filter(|c| c.name == "t2") {
+                c.status = CommandStatus::Skip;
+            }
+        }
+        Do::Send
+    });
+    let first = batch().await.unwrap();
+    assert_eq!(f.finished(&first.id).await.verdict, Some(Verdict::InfraError));
+    assert!(ran(&f, &first.id).contains(&"t1".to_string()));
+    // The same tip again: t1 has its result and is not run again.
+    f.set_hook(|_, _, _| Do::Send);
+    let second = batch().await.unwrap();
+    assert_eq!(f.finished(&second.id).await.verdict, Some(Verdict::Pass));
+    assert_eq!(ran(&f, &second.id), ["t2"]);
+    let res = f.result(&second.id).await;
+    assert_eq!((res.ledger.planned, res.ledger.ok), (2, 2));
+    let t1 = res.commands.iter().find(|c| c.command == "t1").unwrap();
+    assert!(t1.attempts[0].log.contains(first.id.as_str()));
+}
+
+#[tokio::test]
 async fn a_result_stands_only_for_the_very_same_test() {
     let tmp = tempfile::tempdir().unwrap();
     let (f, repo, a) = sharing(tmp.path()).await;

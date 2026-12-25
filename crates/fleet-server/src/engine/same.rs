@@ -9,8 +9,9 @@
 //! When a lane run is planned, each such command that passed before is taken over,
 //! with where it ran, and one that runs right now in another job is waited
 //! for. Commands that failed are run. The merge queue is stricter: it takes
-//! over a whole leg or nothing, and only from a leg that had the same plan,
-//! was judged by the same rules ([`rules`]) and passed without a failure.
+//! over a whole leg, and only from a leg that had the same plan, was judged
+//! by the same rules ([`rules`]) and passed without a failure; else only
+//! single results of earlier batches of the very same tip.
 //!
 //! Not for jobs whose point is to run again: `--fresh`, `--keep-output`, a retry, a
 //! comparison, and what the queue runs on its base.
@@ -304,28 +305,24 @@ impl Core {
             return Ok(Some(planned));
         };
         let leg = rec.legs[leg_name].clone();
-        if class_of(&rec) == PriorityClass::Queue {
-            let Some((old, old_leg)) = self.same_leg(eng, &rec, &leg, now).await? else {
-                return Ok(Some(planned));
-            };
-            let from = self.job_rec_in(eng, &old).await?;
-            if let (Some(l), Some(from)) = (
-                eng.jobs.get_mut(job).and_then(|j| j.legs.get_mut(leg_name)),
-                from.as_ref().and_then(|r| r.legs.get(&old_leg)),
-            ) {
-                l.same_as = Some((old.clone(), old_leg));
-                l.summary = from.summary;
-                l.summary.taken_over = from.summary.passed();
-                l.skipped = from.skipped.clone();
+        let queue = class_of(&rec) == PriorityClass::Queue;
+        if queue {
+            if let Some((old, old_leg)) = self.same_leg(eng, &rec, &leg, now).await? {
+                self.take_leg(eng, job, leg_name, (old, old_leg), now)
+                    .await?;
+                return Ok(None);
             }
-            let note = format!("same images and the same tests as in {old}, which passed");
-            self.finish_leg(eng, job, leg_name, Verdict::Pass, Some(note), now)
-                .await?;
-            return Ok(None);
         }
         let files = self.test_files(&rec.job.spec.sha).await;
         let mut others: Vec<Old> = Vec::new();
         for o in self.jobs_of_key(eng, &leg, now).await? {
+            // A batch whose leg did not end whole (a machine lost, a command
+            // skipped everywhere) is tested again as a whole, but what has
+            // its result from an earlier batch of the very same tip keeps it.
+            if queue && (class_of(&o) != PriorityClass::Queue || o.job.spec.sha != rec.job.spec.sha)
+            {
+                continue;
+            }
             let theirs = self.test_files(&o.job.spec.sha).await;
             others.push(Old::new(o, theirs, &leg));
         }
@@ -365,6 +362,30 @@ impl Core {
                 .await?;
         }
         Ok(Some(left))
+    }
+
+    /// A leg of a queue batch that an earlier job already passed whole.
+    async fn take_leg(
+        &self,
+        eng: &mut Engine,
+        job: &JobId,
+        leg_name: &str,
+        (old, old_leg): (JobId, String),
+        now: Ts,
+    ) -> Result<()> {
+        let from = self.job_rec_in(eng, &old).await?;
+        if let (Some(l), Some(from)) = (
+            eng.jobs.get_mut(job).and_then(|j| j.legs.get_mut(leg_name)),
+            from.as_ref().and_then(|r| r.legs.get(&old_leg)),
+        ) {
+            l.same_as = Some((old.clone(), old_leg));
+            l.summary = from.summary;
+            l.summary.taken_over = from.summary.passed();
+            l.skipped = from.skipped.clone();
+        }
+        let note = format!("same images and the same tests as in {old}, which passed");
+        self.finish_leg(eng, job, leg_name, Verdict::Pass, Some(note), now)
+            .await
     }
 
     async fn job_rec_in(&self, eng: &Engine, id: &JobId) -> Result<Option<JobRec>> {
@@ -506,8 +527,17 @@ impl Core {
                     .await?;
             }
             if !left.is_empty() {
-                self.make_shards(eng, &job, &leg_name, left, (vec![], vec![]), None, false, now)
-                    .await?;
+                self.make_shards(
+                    eng,
+                    &job,
+                    &leg_name,
+                    left,
+                    (vec![], vec![]),
+                    None,
+                    false,
+                    now,
+                )
+                .await?;
             }
             self.eval_leg(eng, &job, &leg_name, now).await?;
         }
