@@ -358,7 +358,7 @@ impl Db {
     pub async fn queue_events(&self, since: Ts) -> Result<Vec<(Ts, String, String)>> {
         let rows = sqlx::query(
             "SELECT ts, type, detail FROM events
-             WHERE type IN ('queue.add', 'queue.merged') AND ts >= ?1 ORDER BY id",
+             WHERE type IN ('queue.add', 'queue.merged', 'queue.shadow-verdict') AND ts >= ?1 ORDER BY id",
         )
         .bind(since)
         .fetch_all(&self.pool)
@@ -367,6 +367,16 @@ impl Db {
             .iter()
             .map(|r| (r.get(0), r.get(1), r.get(2)))
             .collect())
+    }
+
+    /// When the first event of this type happened.
+    pub async fn first_event(&self, kind: &str) -> Result<Option<Ts>> {
+        Ok(
+            sqlx::query_scalar("SELECT MIN(ts) FROM events WHERE type = ?1")
+                .bind(kind)
+                .fetch_one(&self.pool)
+                .await?,
+        )
     }
 
     /// When one of these events happened last.

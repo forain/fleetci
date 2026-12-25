@@ -1806,7 +1806,10 @@ async fn a_batch_tested_again_after_no_result_runs_only_what_has_none() {
         Do::Send
     });
     let first = batch().await.unwrap();
-    assert_eq!(f.finished(&first.id).await.verdict, Some(Verdict::InfraError));
+    assert_eq!(
+        f.finished(&first.id).await.verdict,
+        Some(Verdict::InfraError)
+    );
     assert!(ran(&f, &first.id).contains(&"t1".to_string()));
     // The same tip again: t1 has its result and is not run again.
     f.set_hook(|_, _, _| Do::Send);

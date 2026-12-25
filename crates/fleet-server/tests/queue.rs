@@ -422,6 +422,10 @@ async fn shadow_mode_records_the_verdict_and_moves_no_ref() {
     let ev = events_of(&r.f.core, "queue.shadow-verdict").await;
     assert_eq!(ev.len(), 2);
     assert_eq!(ev[1].detail["from"], shadow_main.as_str());
+    // A merge that was only a trial is no merge of the flow report.
+    let flow: FlowReport = get(&r.f.core, "/api/v1/flow?hours=24").await.parse();
+    assert_eq!((flow.merges, flow.commits), (0, 0));
+    assert_eq!(flow.per_day.iter().map(|d| d.merges).sum::<u32>(), 0);
 }
 
 #[tokio::test]
@@ -1341,6 +1345,10 @@ async fn a_queue_that_stands_for_half_an_hour_alerts_once_and_the_flow_report_co
     assert_eq!(now.per_day.iter().map(|d| d.commits).sum::<u32>(), 1);
     assert!(now.median_wait_s.unwrap() >= 35 * 60);
     assert_eq!(now.per_day.iter().map(|d| d.merges).sum::<u32>(), 1);
+    // The days before the queue first moved main are not zeros of FleetCI.
+    let last = now.per_day.last().unwrap();
+    assert!(!last.before_fleetci && last.merges == 1);
+    assert!(now.per_day[..6].iter().all(|d| d.before_fleetci), "{:?}", now.per_day);
     assert_eq!(now.time[0].what, "queue: passed");
     assert!(now.time[0].hours > 0.5, "{:?}", now.time);
     assert!(get(&r.f.core, "/flow").await.text.contains("queue: passed"));

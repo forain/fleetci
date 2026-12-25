@@ -867,7 +867,10 @@ pub fn flow_text(r: &FlowReport) -> String {
     let days: Vec<String> = r
         .per_day
         .iter()
-        .map(|d| format!("{} {} in {}", day(d.day), d.commits, d.merges))
+        .map(|d| match d.before_fleetci {
+            true => format!("{} before FleetCI", day(d.day)),
+            false => format!("{} {} in {}", day(d.day), d.commits, d.merges),
+        })
         .collect();
     s += &format!(
         "per day (commits in lanes): {}\n\nmachine time (hours of tasks, side by side ones add up):\n",

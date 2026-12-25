@@ -145,6 +145,10 @@ pub struct FlowDay {
     pub merges: u32,
     #[serde(default)]
     pub commits: u32,
+    /// A day before the merge queue first moved main: the farm scripts
+    /// merged then, and no event of FleetCI counts that.
+    #[serde(default)]
+    pub before_fleetci: bool,
 }
 
 /// Machine time for one purpose.

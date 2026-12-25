@@ -102,8 +102,28 @@ impl Core {
         let offset = tokio::task::spawn_blocking(local_offset).await?;
         let date = |ts: Ts| (ts + offset).div_euclid(86_400);
         let week = now - 7 * 86_400;
-        for (ts, kind, detail) in self.db.queue_events(week.min(from)).await? {
-            let v: serde_json::Value = serde_json::from_str(&detail).unwrap_or_default();
+        let events: Vec<(Ts, String, serde_json::Value)> = self
+            .db
+            .queue_events(week.min(from))
+            .await?
+            .into_iter()
+            .map(|(ts, kind, detail)| (ts, kind, serde_json::from_str(&detail).unwrap_or_default()))
+            .collect();
+        // What the queue only tried in shadow mode moved no ref: not a merge.
+        // (The verdict follows its `queue.merged` in the log.)
+        let shadow: std::collections::BTreeSet<&str> = events
+            .iter()
+            .filter(|(_, k, _)| k == "queue.shadow-verdict")
+            .filter_map(|(_, _, v)| v["to"].as_str())
+            .collect();
+        for (ts, kind, v) in &events {
+            let (ts, v) = (*ts, v);
+            if kind == "queue.shadow-verdict" {
+                continue;
+            }
+            if kind == "queue.merged" && v["main"].as_str().is_some_and(|m| shadow.contains(m)) {
+                continue;
+            }
             if kind == "queue.add" {
                 if let Some(l) = v["lane"].as_str() {
                     added.entry(l.to_string()).or_insert(ts);
@@ -134,6 +154,7 @@ impl Core {
             }
         }
         let today = date(now);
+        let live = self.db.first_event("queue.fast-forward").await?.map(date);
         let per_day = (today - 6..=today)
             .map(|d| {
                 let (merges, commits) = days.get(&d).copied().unwrap_or_default();
@@ -141,6 +162,7 @@ impl Core {
                     day: d * 86_400,
                     merges,
                     commits,
+                    before_fleetci: live.is_some_and(|l| d < l),
                 }
             })
             .collect();
@@ -168,7 +190,13 @@ impl Core {
             for j in eng.jobs.values() {
                 let name = match class_of(j) {
                     PriorityClass::Queue => "(merge queue)".to_string(),
-                    _ => j.meta.lane.clone().unwrap_or_else(|| "(none)".to_string()),
+                    // A run without a lane name is called by its commit.
+                    _ => j
+                        .meta
+                        .lane
+                        .clone()
+                        .filter(|l| l != j.job.spec.sha.short())
+                        .unwrap_or_else(|| "(no lane name)".to_string()),
                 };
                 let l = lanes.entry(name.clone()).or_insert_with(|| FlowLane {
                     lane: name,

@@ -11,7 +11,7 @@ struct FlowPage<'a> {
     r: &'a FlowReport,
     wait: String,
     /// Day, commits, lanes, and the width of its bar.
-    days: Vec<(String, u32, u32, u32)>,
+    days: Vec<(String, String, String, u32)>,
     /// Purpose, hours, percent.
     time: Vec<(&'a str, String, u32)>,
     oldest: Option<String>,
@@ -32,7 +32,13 @@ pub fn flow_page(r: &FlowReport) -> Result<String, Error> {
         days: r
             .per_day
             .iter()
-            .map(|d| (day(d.day), d.commits, d.merges, d.commits * 100 / most))
+            .map(|d| {
+                let (c, m) = match d.before_fleetci {
+                    true => ("before FleetCI".to_string(), String::new()),
+                    false => (d.commits.to_string(), d.merges.to_string()),
+                };
+                (day(d.day), c, m, d.commits * 100 / most)
+            })
             .collect(),
         time: r
             .time
@@ -74,6 +80,7 @@ mod tests {
                 day: 86_400,
                 merges: 3,
                 commits: 41,
+                before_fleetci: false,
             }],
             median_wait_s: Some(3_600),
             time: vec![FlowShare {
