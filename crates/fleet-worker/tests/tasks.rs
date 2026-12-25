@@ -314,7 +314,6 @@ fn runner_cfg(base: &Path, farm: &Path) -> RunnerConfig {
     c.cargo_commands = vec!["host:own.sh".into()];
     c.sibling_floor = vec!["brush".into()];
     c.boot_timeout_s = 0;
-    c.lock3_poll_ms = 50;
     c.env.insert(
         "FAKE_COUNT".into(),
         base.join("builds.log").to_str().unwrap().into(),
@@ -2068,74 +2067,6 @@ async fn harness_faults_never_read_as_a_pass() {
     );
     assert_eq!(d.status("host:shared.sh"), None);
     assert!(!d.result.final_lines_seen);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_farm_lock_makes_the_task_wait() {
-    let locks = tempfile::tempdir().unwrap();
-    let lockdir = locks.path().to_path_buf();
-    let ld = lockdir.clone();
-    let mut h = Host::new("desk", false, None, move |c, _| {
-        c.lock3_dir = Some(ld.to_str().unwrap().into());
-        c.lock3_kinds = vec!["box".into()];
-    })
-    .await;
-    let planned = h.plan().await.result.planned;
-    let key = h.build().await;
-    // The farm scripts hold a slot (played by this test process).
-    std::fs::create_dir(lockdir.join("box.3")).unwrap();
-    std::fs::write(lockdir.join("box.3/pid"), std::process::id().to_string()).unwrap();
-    let s = h.shard(&key, &planned[..1]);
-    let id = s.id.clone();
-    h.offer(s).await;
-    // It waits: the log says so and nothing boots.
-    let mut log = String::new();
-    while !log.contains("lock3: waiting") {
-        let m = tokio::time::timeout(WAIT, h.peer.rx.recv())
-            .await
-            .expect("message")
-            .unwrap();
-        if let Some(seq) = seq_of(&m) {
-            h.peer.tx.send(ServerMsg::Ack { seq }).await.unwrap();
-        }
-        match m {
-            WorkerMsg::Log { data, .. } => log.push_str(&data),
-            WorkerMsg::TaskDone { .. } => panic!("the task ran while the lock was held:\n{log}"),
-            _ => {}
-        }
-    }
-    assert!(log.contains("box.3"), "{log}");
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(h.boots(), 0, "no guest while the scripts hold the lock");
-    // The worker never touched the lock.
-    assert_eq!(
-        std::fs::read_to_string(lockdir.join("box.3/pid")).unwrap(),
-        std::process::id().to_string()
-    );
-    // The scripts release it: the task goes on.
-    std::fs::remove_dir_all(lockdir.join("box.3")).unwrap();
-    let d = h.finish(&id).await;
-    d.completed();
-    assert_eq!(d.status("/bin/vfstest"), Some(CommandStatus::Ok));
-    assert!(d.log.contains("lock3: free after"), "{}", d.log);
-    assert_eq!(h.boots(), 1);
-
-    // With the switch off the lock is not looked at.
-    let ld = lockdir.clone();
-    let mut off = Host::new("desk2", false, None, move |c, _| {
-        c.lock3_dir = Some(ld.to_str().unwrap().into());
-        c.lock3_kinds = vec!["box".into()];
-        c.lock3 = false;
-    })
-    .await;
-    std::fs::create_dir(lockdir.join("box.1")).unwrap();
-    std::fs::write(lockdir.join("box.1/pid"), std::process::id().to_string()).unwrap();
-    let planned = off.plan().await.result.planned;
-    let key = off.build().await;
-    let s = off.shard(&key, &planned[..1]);
-    let d = off.run(s).await;
-    d.completed();
-    assert!(!d.log.contains("lock3"), "{}", d.log);
 }
 
 // ---- artifact transfer

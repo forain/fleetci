@@ -31,8 +31,7 @@
 //!
 //! The real task kinds sit on top: [`tasks`] (the task runner and its
 //! hooks), with [`buildkey`], [`cache`] (per-host artifact cache),
-//! [`store`] (artifact transfer), [`ledger`] (harness output) and
-//! [`lock3`] (coexistence with the farm scripts).
+//! [`store`] (artifact transfer) and [`ledger`] (harness output).
 
 pub mod backoff;
 pub mod buildkey;
@@ -45,7 +44,6 @@ pub mod exec;
 pub mod guard;
 pub mod health;
 pub mod ledger;
-pub mod lock3;
 pub mod metrics;
 pub mod outbox;
 pub mod procs;

@@ -239,11 +239,6 @@ none).
 Applied to logs on every worker: `drop_line` (regexes; the line is left out) and `mask`
 (`{name, regex}`; the match is replaced).
 
-### `[legacy_locks]`
-
-For a farm that scripts use as well: `dir` with their locks, `kinds` per machine. Leave it out
-otherwise.
-
 ## worker.toml
 
 | Key | Default | |
@@ -308,10 +303,6 @@ What identifies a build. **All builders must agree on these**, or the same commi
 | `toolchain_lock` | `"ports/alpine/toolchain.lock"` | |
 | `sibling_list`, `sibling_floor` | unset, built in | other checkouts that count |
 | `build_env_file`, `base_image` | unset, `{}` | files that count when set |
-
-`lock3`, `lock3_dir`, `lock3_kinds`, `lock3_max_held`, `lock3_quiet_host`, `lock3_poll_ms` and
-`lock3_wait_max_s` share the machine with older farm scripts through their lock directory. Without
-`lock3_dir` they do nothing.
 
 ### `[runner.perf]`
 

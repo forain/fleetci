@@ -29,7 +29,6 @@ pub mod engine;
 pub mod evidence;
 pub mod git;
 pub mod hub;
-pub mod legacy;
 pub mod logs;
 pub mod mq;
 pub mod net;

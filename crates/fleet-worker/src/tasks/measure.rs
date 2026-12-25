@@ -134,7 +134,6 @@ impl Runner {
         // Room to put everything back and to report.
         let end = t0 + Duration::from_secs(self.spec().timeout_s.saturating_sub(90));
         let marker = self.tf.perf_marker.clone().unwrap_or_default();
-        self.wait_for_lock3()?;
         let left = end.saturating_duration_since(Instant::now()).as_secs();
         crate::controls::start(&marker, &cfg.start, &cfg.stop, left + 300).map_err(|e| {
             let bad = fleet_proto::BAD_SETUP;

@@ -232,10 +232,6 @@ mod tests {
             key_never_inputs = ["docs", "tools"]
             artifact_cache_gb = 80
             harness_interpreter = "/usr/bin/python3"
-            lock3_dir = "/srv/orch/locks"
-            lock3_kinds = ["box"]
-            lock3_max_held = 4
-            lock3_quiet_host = "desk"
             [runner.base_image]
             x86_64 = "/srv/oci/alpine-x86_64.tar"
             [runner.boards.rpi5]
@@ -248,7 +244,6 @@ mod tests {
         .unwrap();
         let r = cfg.runner.as_ref().unwrap();
         assert_eq!(r.artifact_cache_gb, 80);
-        assert_eq!(r.lock3_kinds, vec!["box".to_string()]);
         assert_eq!(r.boards["rpi5"].build_args, vec!["--board", "rpi5"]);
         assert_eq!(r.env["PATH"], "/opt/qemu/bin:/usr/bin:/bin");
         assert_eq!(r.harness, "tools/runtests.py");

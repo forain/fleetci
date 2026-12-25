@@ -97,10 +97,6 @@ pub struct ServerConfig {
     /// What one lane may take of the fleet.
     #[serde(default)]
     pub lanes: LaneLimits,
-    /// The farm scripts' locks, honoured until the scripts are retired
-    /// (design 20).
-    #[serde(default)]
-    pub legacy_locks: crate::legacy::LegacyLocks,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -536,7 +532,6 @@ impl ServerConfig {
             hygiene: HygieneConfig::default(),
             artifacts: ArtifactConfig::default(),
             source_git_dir: None,
-            legacy_locks: Default::default(),
             lanes: LaneLimits {
                 max_open_jobs: 0,
                 max_running_shards: 0,

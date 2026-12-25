@@ -299,6 +299,10 @@ server older than 0.2.24 cannot read the queue's state and says so. Pause the qu
 end first, or go forward again. An older server also refuses settings it does not know: take
 `[main_tests]`, `tasks.quick_checks` and `perf.drop_superseded` out of `server.toml` before.
 
+**Going forward from a version with the farm scripts' locks**: the settings `[legacy_locks]` of
+`server.toml` and `lock3*` of `[runner]` in `worker.toml` are gone, and a file that still has them is
+refused. Take them out before the update.
+
 **Switching on what is new**: update the server, then all workers, then set `tasks.quick_checks` and
 `main_tests.every_hours`. An older worker ignores both.
 

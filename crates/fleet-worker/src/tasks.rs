@@ -26,7 +26,6 @@ use crate::buildkey::{self, KeyRequest};
 use crate::cache::{ArtifactId, Cache, CacheError, Short12};
 use crate::guard::{expand_home, FsGuard};
 use crate::ledger::{self, LedgerObserver, LedgerParser, RunEnd};
-use crate::lock3::{self, Lock3Cfg};
 use crate::skips::HostRows;
 use crate::store::{self, ArtifactStore, HttpStore, HttpStoreCfg, StoreError};
 use crate::workspace::{CacheNeed, LineObserver, PrepareError, SendError, TaskHooks, Workspace};
@@ -119,15 +118,6 @@ fn d_place_wait() -> u64 {
 fn d_placement_max() -> u64 {
     600
 }
-fn d_true() -> bool {
-    true
-}
-fn d_poll() -> u64 {
-    10_000
-}
-fn d_wait_max() -> u64 {
-    7200
-}
 fn d_boot() -> u64 {
     900
 }
@@ -175,8 +165,6 @@ pub struct BoardCfg {
 /// artifact_cache = "/srv/farm/cache"       # must lie in a farm root
 /// artifact_cache_gb = 60
 /// harness_interpreter = "python3"
-/// lock3_dir = "/srv/orch/box/locks"        # the farm scripts' lock directory
-/// lock3_kinds = ["box"]
 /// [runner.boards.rpi5]                     # this host builds Pi 5 images
 /// [runner.checks.rpi5]                     # and runs the Pi 5 compile check
 /// tree = "/srv/farm/check/rpi5/tree"       # kept warm, about 1 GB
@@ -318,22 +306,6 @@ pub struct RunnerConfig {
     /// Commands (substring match) that need a Rust toolchain on the host.
     #[serde(default)]
     pub cargo_commands: Vec<String>,
-    /// Honour the farm scripts' locks (design 20). Set to false once the
-    /// scripts are retired.
-    #[serde(default = "d_true")]
-    pub lock3: bool,
-    #[serde(default)]
-    pub lock3_dir: Option<String>,
-    #[serde(default)]
-    pub lock3_kinds: Vec<String>,
-    #[serde(default)]
-    pub lock3_max_held: u32,
-    #[serde(default)]
-    pub lock3_quiet_host: Option<String>,
-    #[serde(default = "d_poll")]
-    pub lock3_poll_ms: u64,
-    #[serde(default = "d_wait_max")]
-    pub lock3_wait_max_s: u64,
     /// Added to a command's time limit: a boot may precede it.
     #[serde(default = "d_boot")]
     pub boot_timeout_s: u64,
@@ -396,13 +368,6 @@ impl RunnerConfig {
             warm_check_mask: Vec::new(),
             perf: None,
             cargo_commands: Vec::new(),
-            lock3: true,
-            lock3_dir: None,
-            lock3_kinds: Vec::new(),
-            lock3_max_held: 0,
-            lock3_quiet_host: None,
-            lock3_poll_ms: d_poll(),
-            lock3_wait_max_s: d_wait_max(),
             boot_timeout_s: d_boot(),
             artifact_store_url: None,
             env: BTreeMap::new(),
@@ -421,19 +386,6 @@ impl RunnerConfig {
         self.artifact_cache_lowdisk_gb
             .unwrap_or(self.artifact_cache_gb / 2)
             .saturating_mul(1 << 30)
-    }
-
-    fn lock3_cfg(&self) -> Lock3Cfg {
-        Lock3Cfg {
-            dir: if self.lock3 {
-                self.lock3_dir.as_deref().map(expand_home)
-            } else {
-                None
-            },
-            kinds: self.lock3_kinds.clone(),
-            max_held: self.lock3_max_held,
-            quiet_host: self.lock3_quiet_host.clone(),
-        }
     }
 }
 
@@ -2907,44 +2859,6 @@ impl Runner {
 
     // ---- tests
 
-    fn wait_for_lock3(&self) -> Result<(), Fail> {
-        let cfg = self.tf.cfg.lock3_cfg();
-        if cfg.dir.is_none() {
-            return Ok(());
-        }
-        let t0 = Instant::now();
-        let mut told = None::<Instant>;
-        loop {
-            let held = lock3::blocking(&cfg);
-            if held.is_empty() {
-                if told.is_some() {
-                    say(format!("lock3: free after {}s", t0.elapsed().as_secs()));
-                }
-                return Ok(());
-            }
-            if told
-                .map(|t| t.elapsed() > Duration::from_secs(300))
-                .unwrap_or(true)
-            {
-                let names: Vec<&str> = held.iter().take(6).map(|h| h.name.as_str()).collect();
-                say(format!(
-                    "lock3: waiting, the farm scripts hold {} lock(s): {}",
-                    held.len(),
-                    names.join(" ")
-                ));
-                told = Some(Instant::now());
-            }
-            if t0.elapsed() > Duration::from_secs(self.tf.cfg.lock3_wait_max_s) {
-                return Err(other(format!(
-                    "lock3: the farm scripts still hold {} lock(s) after {}s",
-                    held.len(),
-                    t0.elapsed().as_secs()
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(self.tf.cfg.lock3_poll_ms.max(10)));
-        }
-    }
-
     fn test(&mut self) -> Result<i32, Fail> {
         let arch = self.arch();
         let key = self
@@ -3145,7 +3059,6 @@ impl Runner {
         if pending.is_empty() {
             return Ok(HarnessEnd::Done(1));
         }
-        self.wait_for_lock3()?;
         let tag = self.run_id(&format!("-g{n}"));
         let mut cmd = reaped(self.harness_cmd(tree, &tag, &args, true));
         self.child_env(&mut cmd, &tag);
@@ -3585,7 +3498,7 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_and_lock3_switch() {
+    fn config_defaults() {
         let cfg: RunnerConfig =
             toml::from_str("mirror = \"/m/leandros\"\nartifact_cache = \"/f/cache\"\nharness = \"tests/runtests.py\"\n").unwrap();
         assert_eq!(
@@ -3593,15 +3506,6 @@ mod tests {
             RunnerConfig::new("/m/leandros", "/f/cache", "tests/runtests.py")
         );
         assert_eq!(cfg.harness_interpreter, "python3");
-        assert!(cfg.lock3 && cfg.lock3_cfg().dir.is_none());
-        let mut c = cfg.clone();
-        c.lock3_dir = Some("/locks".into());
-        assert!(c.lock3_cfg().dir.is_some());
-        c.lock3 = false;
-        assert!(
-            c.lock3_cfg().dir.is_none(),
-            "the switch turns the check off"
-        );
         // A mask is checked here, and reaches the task runner as it is.
         let with = |mask: &str| {
             toml::from_str::<RunnerConfig>(&format!(
