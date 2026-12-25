@@ -1348,7 +1348,11 @@ async fn a_queue_that_stands_for_half_an_hour_alerts_once_and_the_flow_report_co
     // The days before the queue first moved main are not zeros of FleetCI.
     let last = now.per_day.last().unwrap();
     assert!(!last.before_fleetci && last.merges == 1);
-    assert!(now.per_day[..6].iter().all(|d| d.before_fleetci), "{:?}", now.per_day);
+    assert!(
+        now.per_day[..6].iter().all(|d| d.before_fleetci),
+        "{:?}",
+        now.per_day
+    );
     assert_eq!(now.time[0].what, "queue: passed");
     assert!(now.time[0].hours > 0.5, "{:?}", now.time);
     assert!(get(&r.f.core, "/flow").await.text.contains("queue: passed"));
