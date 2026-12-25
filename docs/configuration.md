@@ -286,6 +286,7 @@ Builds:
 | `warm_builds` | unset | directory below a farm root: builds start from a copy of the last good tree |
 | `warm_places`, `warm_wait_s` | 1, 240 | builds side by side there per architecture, and how long one waits |
 | `warm_check_ignore`, `warm_check_mask` | `[]` | files, or values in files, that differ between any two builds |
+| `warm_check_keep` | `[]` | files of the tree (`{arch}` is replaced) of which both builds' copies are kept, in `<warm_builds>/differ/<sha>/`, when they differ |
 | `build_tree` | unset | one tree kept between builds, for slow machines |
 | `artifact_files` | LeandrOS' images | what an image set is; `{arch}` is replaced, `?` marks what may be absent |
 | `strict_files`, `strict_marker`, `kernel_file` | LeandrOS' | checks of a finished image |

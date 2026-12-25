@@ -1701,6 +1701,10 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
         c.warm_wait_s = 1;
         c.warm_check_mask = vec![r"TIME=([0-9]{4})\x00".into()];
         c.warm_check_ignore = vec!["userland/*".into()];
+        c.warm_check_keep = vec![
+            "target/final-{arch}/kernel".into(),
+            "target/not-made".into(),
+        ];
     })
     .await;
     let base = h.base.join("farm/warm/x86_64/base-0/tree");
@@ -1791,6 +1795,12 @@ async fn a_build_starts_from_a_copy_of_the_last_good_tree() {
             "{how}"
         );
         assert!(!base.join("target/stale").exists());
+        // Both kernels are kept, to see what differs.
+        let kept = h.base.join("farm/warm/differ").join(&h.sha);
+        let read = |side: &str| std::fs::read(kept.join(side).join("target/final-x86_64/kernel"));
+        assert_ne!(read("warm").unwrap(), read("cold").unwrap(), "{}", d.log);
+        assert!(d.log.contains("kept both: "), "{}", d.log);
+        assert!(!kept.join("warm/target/not-made").exists());
 
         // A kernel, and the image's list with its checksum. Only the time in
         // it may differ: `warm_check_mask`.

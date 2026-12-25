@@ -300,6 +300,11 @@ pub struct RunnerConfig {
         deserialize_with = "mask::checked"
     )]
     pub warm_check_mask: Vec<String>,
+    /// Files of the tree (`{arch}` is replaced) that the comparison keeps of
+    /// both builds when they differ, in `<warm_builds>/differ/<sha>/`, to see
+    /// what differs: a program that now and then comes out another way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warm_check_keep: Vec<String>,
     /// This host measures speed ([`fleet_proto::TaskKind::PerfRun`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perf: Option<PerfHostCfg>,
@@ -366,6 +371,7 @@ impl RunnerConfig {
             placement_script: None,
             placement_max_s: d_placement_max(),
             warm_check_mask: Vec::new(),
+            warm_check_keep: Vec::new(),
             perf: None,
             cargo_commands: Vec::new(),
             boot_timeout_s: d_boot(),
@@ -2198,6 +2204,8 @@ impl Runner {
         }
         let how = self.start.clone();
         let warm = self.made.replace(BTreeMap::new()).unwrap_or_default();
+        // The cold build takes the warm one's place: what is to be kept is read now.
+        let warm_kept = self.files_to_keep();
         self.place = None;
         self.from_nothing = true;
         let cold_rc = self.build_once()?;
@@ -2239,6 +2247,7 @@ impl Runner {
         for p in &differ {
             say(format!("differs: {p}"));
         }
+        self.keep_differing(&warm_kept, &self.files_to_keep());
         say(what.as_str());
         self.report.how = Some(what);
         if let Some(p) = self.place.take() {
@@ -2248,6 +2257,50 @@ impl Runner {
             }
         }
         Ok(98)
+    }
+
+    /// The files of `warm_check_keep` in the tree of the last build.
+    fn files_to_keep(&self) -> BTreeMap<String, Vec<u8>> {
+        let Some(tree) = self.place.as_ref().map(|p| p.tree()) else {
+            return BTreeMap::new();
+        };
+        let arch = self.arch();
+        let rels = self.tf.cfg.warm_check_keep.iter();
+        rels.filter_map(|pat| {
+            let rel = subst(pat, arch).0;
+            crate::cache::safe_rel(&rel).ok()?;
+            let data = std::fs::read(tree.join(&rel)).ok()?;
+            Some((rel, data))
+        })
+        .collect()
+    }
+
+    /// Writes both builds' copies of the kept files that differ. It only helps
+    /// to find the cause: what goes wrong here is said and changes no result.
+    fn keep_differing(&self, warm: &BTreeMap<String, Vec<u8>>, cold: &BTreeMap<String, Vec<u8>>) {
+        let Some(warm_builds) = self.tf.cfg.warm_builds.as_ref() else {
+            return;
+        };
+        let sha = self.tf.spec.sha.as_str();
+        let dir = expand_home(warm_builds).join("differ").join(sha);
+        for (rel, a) in warm {
+            let Some(b) = cold.get(rel).filter(|b| *b != a) else {
+                continue;
+            };
+            let kept = [("warm", a), ("cold", b)]
+                .iter()
+                .try_for_each(|(side, data)| {
+                    let to = self.guard.check_write(&dir.join(side).join(rel));
+                    let to = to.map_err(|e| e.to_string())?;
+                    let made = to.parent().map_or(Ok(()), std::fs::create_dir_all);
+                    made.and_then(|()| std::fs::write(&to, data))
+                        .map_err(|e| e.to_string())
+                });
+            match kept {
+                Ok(()) => say(format!("kept both: {}/{{warm,cold}}/{rel}", dir.display())),
+                Err(e) => say(format!("note: {rel} is not kept: {e}")),
+            }
+        }
     }
 
     /// The files to compare of what a build made, with their contents'
