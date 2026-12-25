@@ -174,6 +174,9 @@ pub struct TaskMeta {
     pub excluded: Vec<MachineId>,
     /// Hosts to use only when no other can take it.
     pub avoid: Vec<MachineId>,
+    /// Hosts where its command skipped itself while others were left: never
+    /// again, and kept by every later attempt.
+    pub skipped_on: Vec<MachineId>,
     /// A shard waiting for its images: the host it is bound to and the
     /// build or fetch task it waits for.
     pub bound: Option<MachineId>,

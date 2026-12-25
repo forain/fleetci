@@ -131,6 +131,49 @@ async fn a_skip_is_tried_on_the_other_machines_before_it_counts() {
     assert_eq!(r.attempts[0].detail.as_deref(), Some("no GPU"));
 }
 
+/// A machine that skipped a command is not given it again while others are
+/// left, however long they stay busy (it was once taken as final after the
+/// second skip on the same machine).
+#[tokio::test]
+async fn a_skip_waits_for_busy_machines_and_never_returns_to_the_one_that_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fleet(tmp.path(), |_| {}).await;
+    let skipped = Arc::new(AtomicU32::new(0));
+    let s = skipped.clone();
+    f.set_hook(move |m, spec, r| {
+        if spec.commands.iter().all(|c| c.name != X) {
+            return Do::Send;
+        }
+        if m == "pi1" {
+            s.fetch_add(1, Ordering::SeqCst);
+            for c in r.commands.iter_mut().filter(|c| c.name == X) {
+                c.status = CommandStatus::Skip;
+                c.detail = Some("no GICv3".into());
+            }
+            return Do::Send;
+        }
+        // The others take it only after the Pi was asked, and then are busy.
+        Do::Refuse("no-room: busy".into())
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    f.offer_where("the Pi skips it", |m, s| {
+        m == "pi1" && s.commands.iter().any(|c| c.name == X)
+    })
+    .await;
+    for _ in 0..30 {
+        f.advance(60).await;
+    }
+    assert_eq!(asked(&f, &job).iter().filter(|m| *m == "pi1").count(), 1, "{:?}", f.offer_log());
+    assert_eq!(skipped.load(Ordering::SeqCst), 1);
+    let (now, timed_out) = f.core.wait_job(&job.id, Duration::ZERO).await.unwrap();
+    assert!(timed_out, "not given up: {:?} {:?}", now.verdict, now.note);
+    // A machine that is free runs it.
+    f.set_hook(|_, _, _| Do::Send);
+    f.advance(60).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+}
+
 #[tokio::test]
 async fn a_skip_on_every_machine_passes_only_when_the_config_accepts_it() {
     let tmp = tempfile::tempdir().unwrap();

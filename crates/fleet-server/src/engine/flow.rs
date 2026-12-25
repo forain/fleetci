@@ -970,7 +970,7 @@ impl Core {
         if planned.is_empty() {
             return self.eval_leg(eng, &job_id, &leg_name, now).await;
         }
-        self.make_shards(eng, &job_id, &leg_name, planned, vec![], None, false, now)
+        self.make_shards(eng, &job_id, &leg_name, planned, (vec![], vec![]), None, false, now)
             .await
     }
 
@@ -1124,7 +1124,7 @@ impl Core {
         job_id: &JobId,
         leg_name: &str,
         commands: Vec<PlannedCommand>,
-        avoid: Vec<MachineId>,
+        (avoid, exclude): (Vec<MachineId>, Vec<MachineId>),
         pin: Option<MachineId>,
         rerun: bool,
         now: Ts,
@@ -1218,7 +1218,16 @@ impl Core {
             Ok(s) => s,
             Err(e) if e == "pinned-host-excluded" => {
                 return Box::pin(
-                    self.make_shards(eng, job_id, leg_name, commands, avoid, None, rerun, now),
+                    self.make_shards(
+                        eng,
+                        job_id,
+                        leg_name,
+                        commands,
+                        (avoid, exclude),
+                        None,
+                        rerun,
+                        now,
+                    ),
                 )
                 .await;
             }
@@ -1239,6 +1248,7 @@ impl Core {
                 t.spec.requirements.exclusive = Exclusive::Quiet;
             }
             t.meta.avoid = avoid.clone();
+            t.meta.skipped_on = exclude.clone();
             t.meta.rerun = rerun;
             self.add_task(eng, t).await?;
         }
@@ -1946,8 +1956,15 @@ impl Core {
         leg.skipped = settled;
         self.save_l(eng, job_id, leg_name).await?;
 
-        let replans = std::iter::once((avoid, replan)).chain(skip_replans);
-        for (avoid, replan) in replans.filter(|(_, r)| !r.is_empty()) {
+        // A skip is never tried again on the machine that gave it while
+        // another one is left (that is why it is not final): not as a wish
+        // that gives way after a while, but as a rule.
+        let replans = std::iter::once(((avoid, vec![]), replan)).chain(
+            skip_replans
+                .into_iter()
+                .map(|(tried, cmds)| ((tried.clone(), tried), cmds)),
+        );
+        for ((avoid, exclude), replan) in replans.filter(|(_, r)| !r.is_empty()) {
             self.emit_full(
                 "job.replan",
                 None,
@@ -1958,7 +1975,16 @@ impl Core {
                        "avoid": avoid, "incomplete_shards": defects}),
             )
             .await?;
-            self.make_shards(eng, job_id, leg_name, replan, avoid, None, false, now)
+            self.make_shards(
+                eng,
+                job_id,
+                leg_name,
+                replan,
+                (avoid, exclude),
+                None,
+                false,
+                now,
+            )
                 .await?;
         }
         for ((machine, _), (choice, free, cmds)) in reruns {
@@ -1989,7 +2015,7 @@ impl Core {
             // Only to a machine that can start it now, and not to a slow one:
             // else it goes where it is done first, and that can be the same.
             let pin = free.then_some(machine);
-            self.make_shards(eng, job_id, leg_name, cmds, avoid, pin, true, now)
+            self.make_shards(eng, job_id, leg_name, cmds, (avoid, vec![]), pin, true, now)
                 .await?;
         }
         if !idle {
@@ -2075,8 +2101,8 @@ impl Core {
     /// machine is left that could run it (design 8.4).
     ///
     /// It is final when every online machine that may run the command was
-    /// tried; when one was tried twice, because the others took no work;
-    /// or at the first skip when the config says that the skip depends on
+    /// tried (a machine that skipped it is never given it again, so the
+    /// others are waited for, however busy they are); or at the first skip when the config says that the skip depends on
     /// the architecture alone. Machines that were not online are named in
     /// the reason. Whether the skip is accepted is for the config to say
     /// ([`AcceptedSkip`](crate::config::AcceptedSkip)).
@@ -2102,7 +2128,7 @@ impl Core {
             })
             .collect();
         let whole_arch = config.is_some_and(|c| c.whole_arch);
-        if !whole_arch && tried.len() == skips.len() && left.iter().any(|t| t.online) {
+        if !whole_arch && left.iter().any(|t| t.online) {
             return None;
         }
         let mut reasons: Vec<&str> = skips.iter().map(|(_, r)| r.as_str()).collect();

@@ -669,6 +669,11 @@ impl Core {
                     continue;
                 }
                 let mut excluded = t.meta.excluded.clone();
+                for m in &t.meta.skipped_on {
+                    if !excluded.contains(m) {
+                        excluded.push(m.clone());
+                    }
+                }
                 // Where the key failed to build it cannot come from.
                 if matches!(t.spec.kind, TaskKind::Build | TaskKind::TestShard)
                     && t.spec.board.is_none()

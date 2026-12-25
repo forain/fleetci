@@ -506,7 +506,7 @@ impl Core {
                     .await?;
             }
             if !left.is_empty() {
-                self.make_shards(eng, &job, &leg_name, left, vec![], None, false, now)
+                self.make_shards(eng, &job, &leg_name, left, (vec![], vec![]), None, false, now)
                     .await?;
             }
             self.eval_leg(eng, &job, &leg_name, now).await?;
