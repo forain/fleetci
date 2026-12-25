@@ -221,7 +221,11 @@ The scheduled run of main's tests that no batch of the merge queue runs.
 `kcfg` (as `fleet run --kcfg`), `env` (environment of the harness), `needs` (names from `offers`),
 `leave_out` (a reason; the suite is listed but not run), `every_hours` (in place of the general one:
 24 for a suite that is to run every night), `limit_s` (a command of it may take at least this long;
-without it the first run of an unknown test ends after 1080 s).
+without it the first run of an unknown test ends after 1080 s), `mem_mb` (memory a shard with such a
+suite needs, when that is more than `tasks.shard_mem_mb`: its guest is a large one). `mem_mb` also
+holds for a lane's run of the suite and for one that is left out here. Such a shard starts only where
+that much is free beside the machine's reserve; the scheduled run is not planned on a machine that
+has less in all.
 
 ### `[artifacts]`
 

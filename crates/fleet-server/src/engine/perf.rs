@@ -150,9 +150,9 @@ fn of_side<'a>(
 }
 
 /// Whether a machine can run speed tests of `arch` now.
-fn can_measure(v: &MachineView, connected: bool, arch: Arch) -> bool {
+fn can_measure(v: &MachineView, connected: bool, arch: Arch, capability: &str) -> bool {
     let kvm = |i: &fleet_proto::MachineInfo| {
-        i.capabilities.iter().any(|c| c == PERF_CAPABILITY)
+        i.capabilities.iter().any(|c| c == capability)
             && i.guest_caps
                 .iter()
                 .any(|c| c.arch == arch && c.accel == Accel::Kvm)
@@ -339,6 +339,9 @@ fn before_on(eng: &Engine, id: &JobId, on: &MachineId) -> Option<JobId> {
 fn end(leg: &mut PerfLeg, report: PerfReport) -> (Verdict, String) {
     let (v, rows) = (report.verdict, &report.rows);
     let mut note = format!("{}: {}", v.as_str(), fleet_perf::summary(rows));
+    if let Some(o) = report.options() {
+        note += &format!("; {o}");
+    }
     if let Some(why) = &report.stopped {
         note += &format!("; it ended early: {why}");
     }
@@ -529,9 +532,9 @@ impl Core {
         // The machine.
         let states = self.machine_states().await;
         let usable = |m: &MachineId| {
-            states
-                .iter()
-                .any(|(v, connected)| &v.id == m && can_measure(v, *connected, arch))
+            states.iter().any(|(v, connected)| {
+                &v.id == m && can_measure(v, *connected, arch, spec.capability())
+            })
         };
         let running = matches!(step(&rec, TaskKind::PerfRun, None), Step::Open)
             && rec
@@ -554,8 +557,12 @@ impl Core {
                 .cloned();
             let Some(best) = best else {
                 leg.waits = Some(format!(
-                    "no machine can measure {} now: it must be online, have the role perf-host, KVM, and [runner.perf] in its worker.toml",
-                    arch.as_str()
+                    "no machine can measure {} now: it must be online, have the role perf-host, KVM, and [runner.perf] in its worker.toml{}",
+                    arch.as_str(),
+                    match spec.capability() == PERF_CAPABILITY {
+                        true => "",
+                        false => ", and a worker new enough for boot options",
+                    }
                 ));
                 return Ok(None);
             };
@@ -781,6 +788,8 @@ impl Core {
             base: spec.base.clone(),
             commit: rec.job.spec.sha.clone(),
             command: spec.command.clone(),
+            base_cmdline: spec.base_cmdline.clone(),
+            commit_cmdline: spec.commit_cmdline.clone(),
             machine: on.clone(),
             built_on: samples.built_on,
             limit: set.limit,
@@ -915,9 +924,10 @@ impl Core {
                 .iter()
                 .any(|(v, connected)| &v.id == m && *connected && v.state == MachineState::Online)
         };
-        let measures = states
-            .iter()
-            .any(|(v, connected)| v.id == on && can_measure(v, *connected, arch));
+        let measures = states.iter().any(|(v, connected)| {
+            let spec = rec.job.spec.perf.as_ref().expect("checked at creation");
+            v.id == on && can_measure(v, *connected, arch, spec.capability())
+        });
         let builds = open.iter().any(|t| t.spec.kind == TaskKind::Build);
         let away = if !measures {
             Some(&on)

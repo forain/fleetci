@@ -109,7 +109,11 @@ async fn worker(core: Arc<Core>, script: Arc<Mutex<Script>>) {
             os: "linux".into(),
             worker_version: "0.1.0-test".into(),
             has_cargo: true,
-            capabilities: vec!["check:rpi5".into(), PERF_CAPABILITY.into()],
+            capabilities: vec![
+                "check:rpi5".into(),
+                PERF_CAPABILITY.into(),
+                PERF_CMDLINE_CAPABILITY.into(),
+            ],
         },
         running: vec![],
         last_seq: 0,
@@ -588,6 +592,18 @@ async fn run_wait_result_and_logs_with_their_exit_codes() {
     );
     r.script.lock().unwrap().hang = false;
 
+    // Without --timeout a queued job is waited for.
+    fleet(&r.url, auth, &["drain", "desktop"]).await;
+    let queued = r.run(SHA_B).await;
+    let args = ["wait", queued.as_str()];
+    let waits = fleet(&r.url, None, &args);
+    tokio::pin!(waits);
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut waits).await;
+    assert!(early.is_err(), "it gave up on a queued job: {early:?}");
+    fleet(&r.url, auth, &["undrain", "desktop"]).await;
+    let (code, out, _) = waits.await;
+    assert_eq!(code, 0, "{out}");
+
     // Unknown ids and bad arguments.
     for args in [
         &["job", "j-999999"][..],
@@ -1057,6 +1073,32 @@ async fn a_speed_test_from_the_request_to_the_queue_entry() {
     let line = out.lines().find(|l| l.contains(&job)).unwrap();
     assert!(
         line.contains("fast  x86_64") && line.contains("1 slower"),
+        "{out}"
+    );
+
+    // One commit, two boot options: built once, and said in the result.
+    let job = r
+        .ok(&[
+            "perf",
+            x,
+            x,
+            "--arch",
+            "x86_64",
+            "--pairs",
+            "8",
+            "--base-cmdline",
+            "opt=off",
+            "--cmdline",
+            "opt=on",
+            "--",
+            "/bin/bench all",
+        ])
+        .await;
+    let job = job.trim();
+    fleet(&r.url, None, &["wait", job]).await;
+    let (_, out, _) = fleet(&r.url, None, &["result", job]).await;
+    assert!(
+        out.contains("\nboot options: base \"opt=off\", commit \"opt=on\"\n"),
         "{out}"
     );
 }

@@ -290,6 +290,8 @@ struct JobBody {
     /// Speed tests: metric, base, commit, change, interval, control,
     /// verdict, its class, why.
     perf: Vec<[String; 9]>,
+    /// The boot options of its sides, when one had some.
+    perf_options: String,
     tasks: Vec<TaskVm>,
     /// Failed, flaky and skipped commands, always shown.
     notable: Vec<CommandVm>,
@@ -469,6 +471,11 @@ pub fn job_fragment(input: &JobPageInput) -> Result<String, Error> {
             })
             .collect(),
         perf: d.perf.iter().flat_map(|p| &p.rows).map(perf_vm).collect(),
+        perf_options: d
+            .perf
+            .as_ref()
+            .and_then(|p| p.options())
+            .unwrap_or_default(),
         tasks: d.tasks.iter().map(|t| task_vm(t, input.now)).collect(),
         notable,
         rest,

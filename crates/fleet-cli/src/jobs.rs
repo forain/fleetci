@@ -145,8 +145,10 @@ pub enum WorkCmd {
     /// Wait for a job to end. Exit: 0 PASS, 1 FAIL, 3 otherwise.
     Wait {
         id: String,
-        #[arg(long, default_value = "4h", value_name = "DURATION")]
-        timeout: String,
+        /// Give up after this long (exit 3), for example 90s, 15m, 4h.
+        /// Without it the job's end is waited for, however long it is queued.
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
     },
     /// The merge queue. Without a subcommand: list it.
     Queue {
@@ -200,7 +202,7 @@ pub enum WorkCmd {
         /// Extra kernel command line for the boots of the commit. BASE and
         /// COMMIT may be the same sha when the two command lines differ: an
         /// option is measured.
-        #[arg(long, value_name = "ARGS")]
+        #[arg(long, value_name = "ARGS", visible_alias = "cmdline")]
         commit_cmdline: Option<String>,
         /// The lane the test is for; found by its branch otherwise.
         #[arg(long)]
@@ -583,12 +585,13 @@ pub fn perf_text(p: &PerfReport) -> String {
         "",
     ];
     format!(
-        "{} against {} on {} (images of {}): {}\nlower is better, limit {}%, {} boots{}{}\n\n{}",
+        "{} against {} on {} (images of {}): {}{}\nlower is better, limit {}%, {} boots{}{}\n\n{}",
         short(p.commit.as_str()),
         short(p.base.as_str()),
         p.machine,
         p.built_on,
         p.command,
+        p.options().map_or(String::new(), |o| format!("\n{o}")),
         p.limit * 100.0,
         p.boots.len(),
         match p.dropped {
@@ -1390,17 +1393,19 @@ pub async fn run(
         }
         WorkCmd::Wait { id, timeout } => {
             let id = seg("job id", id)?;
-            let total = render::parse_duration(timeout).ok_or_else(|| {
-                CliError::usage(format!(
-                    "--timeout {timeout:?}: want a duration like 90s, 15m, 4h"
-                ))
-            })?;
-            let deadline = std::time::Instant::now() + Duration::from_secs(total as u64);
+            let parse = |t: &String| {
+                let bad = || format!("--timeout {t:?}: want a duration like 90s, 15m, 4h");
+                let s = render::parse_duration(t).ok_or_else(|| CliError::usage(bad()))?;
+                Ok::<_, CliError>(Duration::from_secs(s as u64))
+            };
+            let total = timeout.as_ref().map(parse).transpose()?;
+            let deadline = total.and_then(|t| std::time::Instant::now().checked_add(t));
             let res: WaitResult = loop {
-                let left = deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_secs();
-                let slice = left.clamp(0, 50);
+                let left = deadline.map_or(u64::MAX, |d| {
+                    d.saturating_duration_since(std::time::Instant::now())
+                        .as_secs()
+                });
+                let slice = left.min(50);
                 let r: WaitResult = client
                     .get_slow(
                         &format!("/jobs/{id}/wait"),
@@ -1418,9 +1423,10 @@ pub async fn run(
                 w(
                     out,
                     format!(
-                        "{} still {} after {timeout}\n",
+                        "{} still {} after {}\n",
                         res.job.id,
-                        kebab(&res.job.state)
+                        kebab(&res.job.state),
+                        timeout.as_deref().unwrap_or("-")
                     ),
                 )?;
             } else {

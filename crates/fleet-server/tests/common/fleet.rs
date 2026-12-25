@@ -53,6 +53,8 @@ pub struct Fleet {
     pub cache_mb: CacheMb,
     /// Machines whose builds can be placement controls.
     pub places: Places,
+    /// Machines whose workers do not know boot options of speed tests.
+    pub older: Places,
     pub kept: Kept,
     pub disks: Disks,
     pub pressure: Pressure,
@@ -139,9 +141,10 @@ pub fn fake_info(id: &str) -> MachineInfo {
                 "board:rpi5".into(),
                 "warm-builds".into(),
                 "perf".into(),
+                "perf-cmdline".into(),
             ]
         } else if id == "pi1" || id == "laptop" {
-            vec!["perf".into()]
+            vec!["perf".into(), "perf-cmdline".into()]
         } else {
             vec![]
         },
@@ -268,6 +271,7 @@ fn default_result(machine: &str, spec: &TaskSpec, plan: &[String], now: Ts) -> T
 
 struct Worker {
     places: Places,
+    older: Places,
     cache_mb: CacheMb,
     kept: Kept,
     disks: Disks,
@@ -309,6 +313,9 @@ impl Worker {
         let mut info = fake_info(&self.id);
         if self.places.lock().unwrap().contains(&self.id) {
             info.capabilities.push(PLACE_CAPABILITY.into());
+        }
+        if self.older.lock().unwrap().contains(&self.id) {
+            info.capabilities.retain(|c| c != "perf-cmdline");
         }
         info.image_cache_mb = self.cache_mb.lock().unwrap().get(&self.id).copied();
         info.has_cargo |= self.core.config().machines.iter().any(|m| {
@@ -449,6 +456,7 @@ impl Fleet {
             disks: Disks::default(),
             cache_mb: CacheMb::default(),
             places: Places::default(),
+            older: Places::default(),
             kept: Kept::default(),
             pressure: Pressure::default(),
             held: Held::default(),
@@ -484,6 +492,7 @@ impl Fleet {
             disks: self.disks.clone(),
             cache_mb: self.cache_mb.clone(),
             places: self.places.clone(),
+            older: self.older.clone(),
             kept: self.kept.clone(),
             pressure: self.pressure.clone(),
             held: self.held.clone(),

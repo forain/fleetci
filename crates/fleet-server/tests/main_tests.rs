@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use common::fleet::*;
 use common::*;
 use fleet_proto::*;
-use fleet_server::config::{QueueMode, ServerConfig};
+use fleet_server::config::{QueueMode, ServerConfig, SkipConfig};
 use fleet_server::engine::main_tests::{SuiteOptions, ACTOR};
 use fleet_server::git::testrepo::Repo;
 use fleet_server::hub::Health;
@@ -449,6 +449,72 @@ async fn a_test_that_never_passes_on_a_machine_is_not_flaky() {
         .any(|a| a.contains("never passes on mac")));
     let list: Vec<MachineFlakes> = get(&r.f.core, "/api/v1/flakes/machines").await.parse();
     assert_eq!(list[0].pattern(), "never passes on mac");
+
+    // Skip-listed there, it is nothing to be told of any more.
+    let mut cfg = r.f.core.config().clone();
+    cfg.skip.push(SkipConfig {
+        command: "/bin/true".into(),
+        class: None,
+        machine: Some("mac".into()),
+        reason: "cannot pass there".into(),
+    });
+    drop(r.f);
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop", "mac", "pi1"], T0).await;
+    let h: Health = get(&f.core, "/api/v1/health").await.parse();
+    assert!(
+        !h.alerts.iter().any(|a| a.text.contains("never passes")),
+        "{:?}",
+        h.alerts
+    );
+}
+
+#[tokio::test]
+async fn a_suite_with_a_large_guest_runs_only_where_it_fits() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Every fake machine has 64000 MB; the mac is made to say it has less.
+    let large = |mem_mb| SuiteOptions {
+        suites: vec!["one".into()],
+        mem_mb: Some(mem_mb),
+        ..Default::default()
+    };
+    let r = rig(tmp.path(), ("", &[]), |c| {
+        c.main_tests.options.push(large(20_000));
+    })
+    .await;
+    r.settle().await;
+    let of_one: Vec<Job> = r
+        .jobs()
+        .await
+        .into_iter()
+        .filter(|j| j.spec.suites == ["one"])
+        .collect();
+    assert_eq!(of_one.len(), 2);
+    for j in &of_one {
+        let shards = r.f.offers_of(&j.id, TaskKind::TestShard);
+        assert!(!shards.is_empty());
+        for (_, s) in shards {
+            assert_eq!(s.requirements.mem_mb, 20_000);
+        }
+    }
+    let other = r.jobs().await;
+    let gpu = other.iter().find(|j| j.spec.suites == ["gpu"]).unwrap();
+    let (_, s) = &r.f.offers_of(&gpu.id, TaskKind::TestShard)[0];
+    assert!(s.requirements.mem_mb < 20_000);
+
+    // More than any machine has: not started, and the list says why.
+    let dir = tmp.path().join("none");
+    std::fs::create_dir(&dir).unwrap();
+    let r = rig(&dir, ("", &[]), |c| {
+        c.main_tests.options.push(large(100_000));
+    })
+    .await;
+    r.settle().await;
+    assert!(r.jobs().await.iter().all(|j| j.spec.suites != ["one"]));
+    let t = r.test("host:one.py", Arch::X86_64).await;
+    assert_eq!(
+        t.note.as_deref(),
+        Some("no machine has: 100000 MB of memory")
+    );
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ use anyhow::Result;
 use fleet_proto::{
     board_capability, Arch, JobId, JobKind, JobSpec, MachineId, MachineState, MachineView, TaskId,
     TaskKind, TaskOutcome, TaskResult, TaskSpec, TaskState, Ts, Verdict, PERF_CAPABILITY,
+    PERF_CMDLINE_CAPABILITY,
 };
 use fleet_web::{Alert, AlertLevel};
 use serde::{Deserialize, Serialize};
@@ -95,7 +96,7 @@ fn can(m: &MachineView, capability: &str, builds: Option<Arch>) -> bool {
     builds.is_none_or(|a| m.tags.contains(&builder_tag(a)))
         && m.info.as_ref().is_some_and(|i| {
             // Only what compiles needs cargo.
-            (i.has_cargo || capability == PERF_CAPABILITY)
+            (i.has_cargo || capability == PERF_CAPABILITY || capability == PERF_CMDLINE_CAPABILITY)
                 && i.capabilities.iter().any(|c| c == capability)
         })
 }

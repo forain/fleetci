@@ -18,8 +18,8 @@ use super::{tester_tag, Engine};
 use crate::hub::Core;
 use anyhow::{anyhow, Result};
 use fleet_proto::{
-    Arch, JobId, JobKind, JobSpec, MachineId, MachineState, MainTestView, PlannedCommand, Sha,
-    TaskState, Ts, Verdict, ENV_LIST_SUITES,
+    Arch, JobId, JobKind, JobSpec, MachineId, MachineState, MachineView, MainTestView,
+    PlannedCommand, Sha, TaskState, Ts, Verdict, ENV_LIST_SUITES,
 };
 use fleet_web::{Alert, AlertLevel};
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,10 @@ pub struct SuiteOptions {
     /// A command of it may take at least this long, whatever is known about
     /// it. The first run of a long test has no other way to end well.
     pub limit_s: Option<u64>,
+    /// Memory a test shard with such a suite needs, in MB, when that is more
+    /// than `tasks.shard_mem_mb`: its guest is a large one. Whoever asks for
+    /// the run, it starts only where so much is free.
+    pub mem_mb: Option<u64>,
     /// Not run at all, for this reason. It is still listed.
     pub leave_out: Option<String>,
 }
@@ -116,6 +120,9 @@ impl MainTests {
                     "main_tests.options: every_hours cannot be 0; leave_out takes a suite out"
                 ));
             }
+            if o.mem_mb == Some(0) {
+                return Err(anyhow!("main_tests.options: mem_mb cannot be 0"));
+            }
             if o.leave_out.as_ref().is_some_and(|r| r.trim().is_empty()) {
                 return Err(anyhow!("main_tests.options: leave_out needs a reason"));
             }
@@ -146,6 +153,15 @@ impl MainTests {
     pub(super) fn limit_s(&self, suite: &str, arch: Arch) -> u64 {
         let o = self.of(suite, arch).ok();
         o.and_then(|o| o.limit_s).unwrap_or(0)
+    }
+
+    /// See [`SuiteOptions::mem_mb`]; 0: the usual. Also of a suite that is
+    /// left out here: a lane may still run it.
+    pub(super) fn mem_mb(&self, suite: &str, arch: Arch) -> u64 {
+        let mine = self.options.iter().find(|o| {
+            o.suites.iter().any(|s| s == suite) && (o.arches.is_empty() || o.arches.contains(&arch))
+        });
+        mine.and_then(|o| o.mem_mb).unwrap_or(0)
     }
 
     /// The options of a suite; `Err` with the reason when it is not run.
@@ -492,8 +508,15 @@ impl Core {
         Ok(())
     }
 
-    /// Machines that could run a suite, online or not.
-    fn machines_for(&self, arch: Arch, needs: &[String]) -> Vec<MachineId> {
+    /// Machines that could run a suite, online or not. One that has said it
+    /// has less than `mem_mb` of memory in all is none of them.
+    fn machines_for(
+        &self,
+        arch: Arch,
+        needs: &[String],
+        mem_mb: u64,
+        states: &[(MachineView, bool)],
+    ) -> Vec<MachineId> {
         let tag = tester_tag(arch);
         let offers = &self.cfg.main_tests.offers;
         let has = |m: &MachineId| {
@@ -501,10 +524,15 @@ impl Core {
                 .iter()
                 .all(|n| offers.get(n).is_some_and(|l| l.contains(m)))
         };
+        let small = |m: &MachineId| {
+            let info = states.iter().find(|(v, _)| &v.id == m);
+            info.and_then(|(v, _)| v.info.as_ref())
+                .is_some_and(|i| i.mem_mb < mem_mb)
+        };
         self.cfg
             .machines
             .iter()
-            .filter(|m| m.tags.contains(&tag) && has(&m.name))
+            .filter(|m| m.tags.contains(&tag) && has(&m.name) && !small(&m.name))
             .map(|m| m.name.clone())
             .collect()
     }
@@ -515,6 +543,7 @@ impl Core {
             .iter()
             .filter_map(|(k, r)| Some((k.clone(), r.job.clone()?)))
             .collect();
+        let states = self.machine_states().await;
         for (key, id) in open {
             let Ok(rec) = self.job_rec(&id).await else {
                 st.runs.get_mut(&key).expect("listed above").job = None;
@@ -565,7 +594,8 @@ impl Core {
                 .of(suite, arch)
                 .unwrap_or_default()
                 .needs;
-            let others = self.machines_for(arch, &needs);
+            let mem = self.cfg.main_tests.mem_mb(suite, arch);
+            let others = self.machines_for(arch, &needs, mem, &states);
             let new = st.judge(&key, &on, said, &others, now);
             if new {
                 let run = &st.runs[&key];
@@ -726,10 +756,15 @@ impl Core {
             let Ok(opts) = self.cfg.main_tests.of(&suite, arch) else {
                 continue;
             };
-            let able = self.machines_for(arch, &opts.needs);
+            let mem = self.cfg.main_tests.mem_mb(&suite, arch);
+            let able = self.machines_for(arch, &opts.needs, mem, &states);
             let run = st.runs.entry(key).or_default();
             if able.is_empty() {
-                run.note = Some(format!("no machine has: {}", opts.needs.join(", ")));
+                let mut lack = opts.needs.clone();
+                if mem > 0 {
+                    lack.push(format!("{mem} MB of memory"));
+                }
+                run.note = Some(format!("no machine has: {}", lack.join(", ")));
                 continue;
             }
             let on = able

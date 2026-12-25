@@ -1251,6 +1251,11 @@ impl Core {
             let mut t = self.new_task(job, TaskKind::TestShard, leg_name, now);
             t.spec.commands = s.commands;
             t.spec.requirements.pin = pin.clone();
+            // A suite with a large guest.
+            let large = t.spec.commands.iter();
+            let large = large.map(|c| self.cfg.main_tests.mem_mb(&c.suite, arch));
+            let mem = &mut t.spec.requirements.mem_mb;
+            *mem = large.fold(*mem, u64::max);
             if alone {
                 t.spec.requirements.exclusive = Exclusive::Quiet;
             }

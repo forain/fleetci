@@ -248,8 +248,10 @@ are named with `--lines`.
 
 `--base-cmdline` and `--commit-cmdline` give each side its own extra kernel command line. With
 different ones, base and commit may be the same sha: then one build is measured twice, an option
-against its absence (`fleet perf <sha> <sha> --base-cmdline 'opt=off' --commit-cmdline 'opt=on' ...`).
-There is no placement control for it: the images are the same.
+against its absence (`fleet perf <sha> <sha> --base-cmdline 'opt=off' --cmdline 'opt=on' ...`;
+`--cmdline` is short for `--commit-cmdline`). There is no placement control for it: the images are
+the same. The result, the job's note and its page name the options of both sides. Only a worker that
+knows them measures such a test.
 
 One machine builds both commits. The measuring machine is emptied, the base is booted against itself
 (the control), then base and commit in turn, 15 pairs by default. Per number:
@@ -284,7 +286,8 @@ The merge queue runs only some suites, so that a merge does not take hours. With
 - Suites that need something special get it from `[[main_tests.options]]`: a kernel configuration, a
   switch of the harness, only machines that have a GPU. `leave_out` names what cannot run here.
 - A single suite can run every night with nothing else scheduled: leave `main_tests.every_hours` at 0
-  and give the suite an `every_hours` of its own. A test that takes long needs a `limit_s` as well.
+  and give the suite an `every_hours` of its own. A test that takes long needs a `limit_s` as well, and
+  one with a large guest a `mem_mb`.
 - A failure counts against main if the suite has passed on that machine before, or if it fails on two
   machines. Then there is an alert. Lanes and the queue are not touched.
 
@@ -343,6 +346,9 @@ certificates for the server and all machines, and `[tls]` changed to them. All w
 until they have theirs.
 
 ## Read a failure
+
+`fleet wait <job>` returns when the job has ended, however long it was queued: 0 passed, 1 failed,
+3 no verdict. `--timeout 30m` makes it give up with 3 while the job goes on.
 
 ```sh
 fleet result j-000123        # the verdict and one row per command

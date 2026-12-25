@@ -606,7 +606,11 @@ impl TaskHooks for RunnerHooks {
         let warm = self.cfg.warm_builds.is_some();
         let warm = warm.then(|| fleet_proto::WARM_CAPABILITY.to_string());
         let perf = self.cfg.perf.is_some();
-        let perf = perf.then(|| fleet_proto::PERF_CAPABILITY.to_string());
+        let perf = perf.then_some([
+            fleet_proto::PERF_CAPABILITY,
+            fleet_proto::PERF_CMDLINE_CAPABILITY,
+        ]);
+        let perf = perf.into_iter().flatten().map(str::to_string);
         let place = self.cfg.placement_script.is_some();
         let place = place.then(|| fleet_proto::PLACE_CAPABILITY.to_string());
         let all = boards.chain(checks).chain(warm).chain(perf);

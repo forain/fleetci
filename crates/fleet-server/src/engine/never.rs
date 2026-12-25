@@ -8,6 +8,7 @@ use super::WEEK_S;
 use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{Arch, HostTries, JobId, MachineId};
+use fleet_sched::HostClass;
 use fleet_web::{Alert, AlertLevel};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,10 +50,20 @@ impl Core {
     pub(crate) async fn never_on(&self, command: &str, arch: Arch) -> Result<Vec<HostTries>> {
         let since = self.clock.now() - WEEK_S;
         let tries = self.db.tries_of_command(command, arch, since).await?;
-        Ok(never(&tries, |m| match self.cfg.machine(m) {
+        let class = |m: &MachineId| match self.cfg.machine(m) {
             Some(c) => c.host_class().to_string(),
             None => m.to_string(),
-        }))
+        };
+        let mut on = never(&tries, class);
+        // Where it is skip-listed by now there is nothing left to say.
+        let skips = self.cfg.skip_lists();
+        on.retain(|h| {
+            let class = HostClass::new(class(&h.machine));
+            skips
+                .skip_reason(command, &class, Some(&h.machine))
+                .is_none()
+        });
+        Ok(on)
     }
 
     /// Looks at a command that a job passed only on a second machine. Told

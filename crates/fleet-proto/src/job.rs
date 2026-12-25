@@ -193,6 +193,10 @@ pub const WARM_CAPABILITY: &str = "warm-builds";
 
 /// The capability of a worker with a `[runner.perf]` table.
 pub const PERF_CAPABILITY: &str = "perf";
+/// The capability of such a worker that boots each side of a speed test with
+/// its own kernel command line. An older one would leave the options out and
+/// measure something else.
+pub const PERF_CMDLINE_CAPABILITY: &str = "perf-cmdline";
 /// Environment variable of a build that is only for a speed test: its images
 /// get a key of their own, made with this value (the builder's name).
 pub const ENV_KEY_SALT: &str = "FLEET_KEY_SALT";
@@ -387,7 +391,12 @@ impl TaskSpec {
                 Some(PLACE_CAPABILITY.to_string())
             }
             TaskKind::Build => self.board.as_deref().map(board_capability),
-            TaskKind::PerfRun => Some(PERF_CAPABILITY.to_string()),
+            TaskKind::PerfRun => Some(
+                self.perf
+                    .as_ref()
+                    .map_or(PERF_CAPABILITY, |p| p.spec.capability())
+                    .to_string(),
+            ),
             _ => None,
         }
     }

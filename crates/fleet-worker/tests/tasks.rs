@@ -2470,6 +2470,10 @@ fn a_worker_reports_the_checks_and_boards_of_its_config() {
     c.checks.insert("rpi5".into(), CheckCfg::default());
     let hooks = RunnerHooks::new(c, PathBuf::from(EXE), "desk", "/s".into(), None);
     assert_eq!(hooks.capabilities(), ["board:rpi5", "check:rpi5"]);
+    let mut c = RunnerConfig::new("/m", "/c", "h");
+    c.perf = Some(Default::default());
+    let hooks = RunnerHooks::new(c, PathBuf::from(EXE), "desk", "/s".into(), None);
+    assert_eq!(hooks.capabilities(), ["perf", "perf-cmdline"]);
 }
 
 // ---- speed tests
@@ -2615,6 +2619,11 @@ async fn a_speed_test_that_cannot_answer_says_so_early() {
     let s = perf_task(&mut h, "x", "y").await;
     let d = h.run(s).await;
     assert!(d.infra().1.contains("printed no line"), "{}", d.log);
+    assert!(
+        d.infra().1.contains("`fleet perf --lines <RE>`"),
+        "{}",
+        d.log
+    );
     assert_eq!(controls(&h), "on\noff\n");
     // Images that are gone.
     let mut s = perf_task(&mut h, "10", "11").await;

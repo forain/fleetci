@@ -222,7 +222,8 @@ impl Runner {
                 }
                 if boots[at..].iter().all(|b| b.metrics.is_empty()) {
                     return Err(other(format!(
-                        "the command printed no line that matches {:?}",
+                        "the command printed no line with a number that matches {:?}; \
+                         `fleet perf --lines <RE>` says which lines of its output count",
                         lines.as_str()
                     )));
                 }

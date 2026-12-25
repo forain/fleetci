@@ -37,6 +37,14 @@ impl PerfSpec {
     pub fn cmdlines_differ(&self) -> bool {
         self.base_cmdline != self.commit_cmdline
     }
+
+    /// What a worker must have to measure it.
+    pub fn capability(&self) -> &'static str {
+        match self.base_cmdline.is_some() || self.commit_cmdline.is_some() {
+            true => crate::PERF_CMDLINE_CAPABILITY,
+            false => crate::PERF_CAPABILITY,
+        }
+    }
 }
 
 fn d_pairs() -> u32 {
@@ -158,6 +166,11 @@ pub struct PerfReport {
     pub base: Sha,
     pub commit: Sha,
     pub command: String,
+    /// Extra kernel command line of the base's boots and the commit's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cmdline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_cmdline: Option<String>,
     pub machine: MachineId,
     /// Both image sets were built there.
     pub built_on: MachineId,
@@ -174,6 +187,23 @@ pub struct PerfReport {
     /// is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<String>,
+}
+
+impl PerfReport {
+    /// The boot options, when a side had some.
+    pub fn options(&self) -> Option<String> {
+        let side = |c: &Option<String>| match c {
+            Some(c) => format!("\"{c}\""),
+            None => "none".to_string(),
+        };
+        (self.base_cmdline.is_some() || self.commit_cmdline.is_some()).then(|| {
+            format!(
+                "boot options: base {}, commit {}",
+                side(&self.base_cmdline),
+                side(&self.commit_cmdline)
+            )
+        })
+    }
 }
 
 /// What the measuring task sends.

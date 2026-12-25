@@ -27,6 +27,7 @@
 {% endif %}
 {% if !perf.is_empty() %}
 <h3>Speed</h3>
+{% if !perf_options.is_empty() %}<p class="sub">{{ perf_options }}</p>{% endif %}
 <div class="scroll"><table class="events">
   <thead><tr><th>Metric (lower is better)</th><th>Base</th><th>Commit</th><th>Change</th><th>95 %</th><th>Base against itself</th><th>Verdict</th></tr></thead>
   <tbody>{% for r in perf %}<tr>

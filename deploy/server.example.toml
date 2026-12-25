@@ -453,3 +453,6 @@ alert_days  = 7     # an alert for what has not passed on main for so long
 # every_hours = 24              # every night, also while the general every_hours is 0
 # limit_s     = 7200            # it takes long, and nobody has measured it yet
 # needs       = ["build"]       # offers = { build = ["desktop"] }: it compiles
+# [[main_tests.options]]
+# suites = ["large-guest-suite"]
+# mem_mb = 20480                # its guest has 16 GB: only where 20 GB are free

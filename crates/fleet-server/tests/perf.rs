@@ -181,6 +181,47 @@ async fn one_commit_with_two_command_lines_is_built_once_and_booted_both_ways() 
     assert_eq!((&p.a.key, p.a.sha.as_str()), (&p.b.key, SHA_B));
     assert_eq!(p.spec.base_cmdline.as_deref(), Some("opt=off"));
     assert_eq!(p.spec.commit_cmdline.as_deref(), Some("opt=on"));
+
+    // The result says what each side booted with.
+    let options = r#"boot options: base "opt=off", commit "opt=on""#;
+    assert!(done.note.as_ref().unwrap().contains(options), "{done:?}");
+    let report = f.result(&job.id).await.perf.unwrap();
+    assert_eq!(report.options().as_deref(), Some(options));
+    let page = get(&f.core, &format!("/jobs/{}", job.id)).await.text;
+    assert!(page.contains("boot options: base"), "{page}");
+    // A report kept from before there were options.
+    let mut old = serde_json::to_value(&report).unwrap();
+    let old = old.as_object_mut().unwrap();
+    old.remove("base_cmdline");
+    old.remove("commit_cmdline");
+    let old: PerfReport = serde_json::from_value(old.clone().into()).unwrap();
+    assert_eq!(old.options(), None);
+}
+
+#[tokio::test]
+async fn a_worker_that_does_not_know_boot_options_measures_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config_with(tmp.path(), |_| {});
+    let mut f = Fleet::start_with(tmp.path(), cfg, &[], T0).await;
+    f.older.lock().unwrap().insert("desktop".into());
+    for name in ["desktop", "mac", "pi1"] {
+        f.connect(name).await;
+    }
+    f.set_hook(measured(1.0));
+    let mut body = request("x86_64");
+    body["perf"]["commit_cmdline"] = "opt=on".into();
+    let job = f.submit(body).await;
+    for _ in 0..20 {
+        store_uploads(&f).await;
+        f.core.schedule().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(of(&f, &job.id, TaskKind::PerfRun).is_empty());
+    let waits = f.core.job_detail(&job.id).await.unwrap().waits.unwrap();
+    assert!(waits.contains("new enough for boot options"), "{waits}");
+    // Without options it is as able as before.
+    let plain = f.submit(request("x86_64")).await;
+    assert_eq!(finished(&f, &plain.id).await.verdict, Some(Verdict::Pass));
 }
 
 #[tokio::test]
