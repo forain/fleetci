@@ -389,6 +389,10 @@ Then the **row of the command**:
   may have stalled; this holds for `NO_RETRY` commands too. After the second time it has failed, and
   the job's note names the limit and the machines. If it passes, it is flaky-ok. A test that needs
   more time gets it in the harness's `HOST_TIMEOUTS` or `GUEST_TIMEOUTS`.
+- *Host stall:* the detail says `host stall: …` when the disk of the machine completed nothing for
+  `host_stall_s` (worker.toml), or the machine itself stood still, while the command ran. The first
+  re-run is then on another machine. It is still a failed try: it counts, it is listed, and a kernel
+  that reports a held lock has failed like with any other cause.
 - *Failed on one kind of machine only:* a timing assumption, or the machine. `fleet flakes` has the
   numbers per machine. If a test cannot work somewhere, a `[[skip]]` with a reason keeps it off that
   machine; it still runs on the others.

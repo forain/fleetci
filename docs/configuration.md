@@ -299,6 +299,7 @@ Without this table the worker runs no builds and no tests.
 | `default_suites` | `["regress"]` | of a plan without suites |
 | `cargo_commands` | `[]` | tests (part of the name) that need a Rust toolchain on the machine |
 | `boot_timeout_s` | 900 | added to a command's limit: a boot may come first |
+| `host_stall_s` | 0 | a test that fails while the disk of this machine completed nothing for so many seconds, or the machine stood still, gets the reason `host stall` and is repeated on another machine at once. It stays a failed try. The disk is only watched on Linux. 0: off |
 | `kernel_banner_regex` | unset | one group: the build tag in the serial log, checked against the images |
 | `env` | `{}` | environment of builds and tests |
 | `wrapper` | `[]` | a program that prepares the tree and starts the command. Its first argument is the step: `build`, `placement`, `test` or `check`. Exit 70 is a machine failure |

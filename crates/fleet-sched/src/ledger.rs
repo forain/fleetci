@@ -182,6 +182,10 @@ pub enum CommandVerdict {
     NeedsRerun {
         failures: u32,
         failed_on: MachineId,
+        /// That host stood still when it failed there last
+        /// ([`CommandResult::host_stalled`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stalled: bool,
     },
     /// Failed for good.
     Failed {
@@ -298,7 +302,8 @@ struct Tally {
     final_failures: u32,
     /// Times a shard was given the command.
     planned: u32,
-    last_failure: Option<(u32, MachineId)>,
+    /// Attempt, host, and whether the host stood still.
+    last_failure: Option<(u32, MachineId, bool)>,
     last_gap: Option<ReplanReason>,
     skips: Vec<(MachineId, String)>,
     /// Results from shards that ran but whose report has a defect. They
@@ -441,9 +446,10 @@ pub fn verdict_with_skips(
                         if tally
                             .last_failure
                             .as_ref()
-                            .is_none_or(|(a, _)| r.attempt >= *a)
+                            .is_none_or(|(a, ..)| r.attempt >= *a)
                         {
-                            tally.last_failure = Some((r.attempt, r.ran_host.clone()));
+                            let stalled = rows.iter().any(|r| r.host_stalled());
+                            tally.last_failure = Some((r.attempt, r.ran_host.clone(), stalled));
                         }
                         continue;
                     }
@@ -495,10 +501,11 @@ pub fn verdict_with_skips(
             CommandVerdict::Failed {
                 failures: failures + t.unproven_failures,
             }
-        } else if let Some((_, failed_on)) = &t.last_failure {
+        } else if let Some((_, failed_on, stalled)) = &t.last_failure {
             CommandVerdict::NeedsRerun {
                 failures,
                 failed_on: failed_on.clone(),
+                stalled: *stalled,
             }
         } else if let (Some(s), false) = (settled.get(&c.name), t.skips.is_empty()) {
             CommandVerdict::Skipped {
@@ -695,6 +702,7 @@ mod tests {
                 CommandVerdict::NeedsRerun {
                     failures: 1,
                     failed_on: "pi1".into(),
+                    stalled: false,
                 },
             ),
             (
@@ -703,6 +711,7 @@ mod tests {
                 CommandVerdict::NeedsRerun {
                     failures: 1,
                     failed_on: "pi1".into(),
+                    stalled: false,
                 },
             ),
             (
@@ -927,6 +936,7 @@ mod tests {
         let rerun = |n| CommandVerdict::NeedsRerun {
             failures: n,
             failed_on: "pi1".into(),
+            stalled: false,
         };
         let cases: Vec<(&[CommandStatus], LedgerOutcome, CommandVerdict)> = vec![
             (&[Ok], LedgerOutcome::Pass, CommandVerdict::Ok),
@@ -1015,10 +1025,36 @@ mod tests {
                 v.commands["x"],
                 CommandVerdict::NeedsRerun {
                     failures: 2,
-                    failed_on: "pi2".into()
+                    failed_on: "pi2".into(),
+                    stalled: false,
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_stalled_host_is_named_and_its_failure_counts() {
+        let stall = |status, attempt| {
+            let mut r = res("x", status, "pi1", attempt);
+            r.detail = Some("host stall: the disk completed nothing for 20 s".into());
+            shard(&format!("t{attempt}"), "pi1", &["x"], vec![r])
+        };
+        let v = judge(&["x"], &[stall(Fail, 1)]);
+        assert_eq!(
+            v.commands["x"],
+            CommandVerdict::NeedsRerun {
+                failures: 1,
+                failed_on: "pi1".into(),
+                stalled: true,
+            }
+        );
+        // It is no way to a pass: the tries are as many as ever.
+        let all: Vec<_> = (1..=3).map(|i| stall(Fail, i)).collect();
+        assert_eq!(judge(&["x"], &all).outcome, LedgerOutcome::Fail);
+        let mut never = plan(&["x"]);
+        never[0].no_retry = true;
+        let v = verdict(&never, &[stall(Fail, 1)], &SchedConfig::default()).unwrap();
+        assert_eq!(v.outcome, LedgerOutcome::Fail);
     }
 
     #[test]

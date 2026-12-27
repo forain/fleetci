@@ -155,11 +155,15 @@ impl FlakyHostChoice {
 /// Mac for aarch64, the desktop for x86) come before others, which may be
 /// much slower; then free ones; then the fallback class.
 ///
+/// A host that `stalled` while the command ran is left at once: the same
+/// again on a disk that hangs tells nothing.
+///
 /// `hosts` are the machines online and eligible for the command.
 pub fn flaky_rerun_host(
     arch: Arch,
     failures: u32,
     failed_on: &MachineId,
+    stalled: bool,
     tried: &[MachineId],
     hosts: &[FlakyHost],
     config: &SchedConfig,
@@ -169,7 +173,7 @@ pub fn flaky_rerun_host(
         Some(h) if h.free => FlakyHostChoice::SameHost(failed_on.clone()),
         _ => FlakyHostChoice::WaitForSameHost(failed_on.clone()),
     };
-    if failures < 2 && origin.is_some() {
+    if failures < 2 && !stalled && origin.is_some() {
         return same();
     }
     let fallback = match arch {
@@ -442,8 +446,36 @@ mod tests {
             ),
         ];
         for (arch, failures, failed_on, tried, hosts, want) in cases {
-            let got = flaky_rerun_host(arch, failures, &m(failed_on), &ids(tried), &hosts, &cfg);
+            let got = flaky_rerun_host(
+                arch,
+                failures,
+                &m(failed_on),
+                false,
+                &ids(tried),
+                &hosts,
+                &cfg,
+            );
             assert_eq!(got, want, "{arch:?} failed {failures} times on {failed_on}");
         }
+    }
+
+    #[test]
+    fn a_host_that_stood_still_is_left_at_once() {
+        let m = |s: &str| MachineId::new(s);
+        let host = |id: &str| FlakyHost {
+            id: m(id),
+            class: HostClass("pi".into()),
+            free: true,
+        };
+        let cfg = SchedConfig::default();
+        let pick = |hosts: &[FlakyHost], stalled| {
+            let (on, tried) = (m("pi1"), ids(&["pi1"]));
+            flaky_rerun_host(Arch::Aarch64, 1, &on, stalled, &tried, hosts, &cfg)
+        };
+        let both = [host("pi1"), host("pi2")];
+        assert_eq!(pick(&both, false), FlakyHostChoice::SameHost(m("pi1")));
+        assert_eq!(pick(&both, true), FlakyHostChoice::OtherHost(m("pi2")));
+        // There is no other one: it is still repeated.
+        assert_eq!(pick(&both[..1], true), FlakyHostChoice::SameHost(m("pi1")));
     }
 }

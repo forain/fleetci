@@ -26,7 +26,7 @@ use crate::tasks::RunnerReport;
 use crate::workspace::LineObserver;
 use fleet_proto::{
     Accel, CommandResult, CommandStatus, InfraCause, MachineId, TaskId, TaskOutcome, TaskResult,
-    Ts, OVER_LIMIT, QEMU_DIED, RAN_BY_ITS_LOG,
+    Ts, HOST_STALL, OVER_LIMIT, QEMU_DIED, RAN_BY_ITS_LOG,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,14 @@ pub const STOPPED_AFTER: &str = "stopped by the worker after its limit of ";
 /// What [`CommandResult::detail`] says about it.
 fn over_limit(limit_s: &str) -> String {
     format!("{OVER_LIMIT} of {limit_s} s")
+}
+
+/// A detail and the stall of the host at that time.
+fn with_stall(detail: Option<String>, stall: Option<String>) -> Option<String> {
+    match (detail, stall) {
+        (Some(d), Some(s)) => Some(format!("{d}; {s}")),
+        (d, s) => d.or(s),
+    }
 }
 
 /// The command a test task is at. The runner keeps it in a file next to its
@@ -216,6 +224,9 @@ pub struct LedgerParser {
     retrying: Option<(String, u32)>,
     /// A QEMU a signal ended since the last row ([`crate::reap::DIED`]).
     died: Option<String>,
+    /// What the runner last said about a stall of the host since the last
+    /// row ([`crate::stall`]).
+    stall: Option<String>,
 }
 
 impl LedgerParser {
@@ -229,6 +240,10 @@ impl LedgerParser {
                     row.detail.get_or_insert(d);
                 }
             }
+            let stall = self.stall.take();
+            if !matches!(row.status, CommandStatus::Ok | CommandStatus::Skip) {
+                row.detail = with_stall(row.detail, stall);
+            }
             // The harness counts the failed runs only when the last one
             // passed (`flake=`); its retry lines tell them in every case.
             if let Some((name, n)) = self.retrying.take() {
@@ -238,6 +253,12 @@ impl LedgerParser {
             }
             self.rows.push(row.clone());
             return Some(row);
+        }
+        if let Some(what) = line.strip_prefix("[fleet-runner] ") {
+            if what.starts_with(HOST_STALL) {
+                self.stall = Some(what.to_string());
+                return None;
+            }
         }
         if let Some((_, what)) = line.split_once(crate::reap::DIED) {
             if line.starts_with("[fleet-runner] ") {
@@ -457,10 +478,15 @@ fn merge_runs(rows: Vec<CommandResult>, want: u32) -> Option<CommandResult> {
     })?;
     if bad > 0 {
         let which = format!("in {bad} of {got} runs");
-        out.detail = Some(match out.detail.filter(|d| d.starts_with(OVER_LIMIT)) {
-            Some(d) => format!("{d}, {which}"),
-            None => which,
-        });
+        out.detail = Some(
+            match out
+                .detail
+                .filter(|d| d.starts_with(OVER_LIMIT) || d.contains(HOST_STALL))
+            {
+                Some(d) => format!("{d}, {which}"),
+                None => which,
+            },
+        );
     } else if got < want {
         out.status = CommandStatus::NotRun;
         out.detail = Some(format!("only {got} of {want} runs were reported"));
@@ -548,7 +574,10 @@ impl LineObserver for LedgerObserver {
                 accel: self.parser.accel,
                 attempt: self.attempt,
                 prior_failures: 0,
-                detail: Some(over_limit(&c.limit_s.to_string())),
+                detail: with_stall(
+                    Some(over_limit(&c.limit_s.to_string())),
+                    self.parser.stall.take(),
+                ),
                 runs: 1,
             };
             if self.repeats.contains_key(&r.name) {
@@ -657,6 +686,43 @@ mod tests {
             Some("ran into its time limit of 9 s, in 1 of 2 runs")
         );
         assert!(merge_runs(vec![], 3).is_none());
+    }
+
+    #[test]
+    fn a_stall_of_the_host_is_named_with_the_command_that_failed_in_it() {
+        let mut p = LedgerParser::default();
+        let mut row = |stall: &str, row: &str| {
+            assert!(p.feed(stall).is_none());
+            p.feed(row).unwrap()
+        };
+        let stall = "[fleet-runner] host stall: the disk completed nothing for 9 s";
+        let what = "host stall: the disk completed nothing for 9 s";
+        let failed = "=== /bin/x: RC=1 [ok, 1.0s] fails=1 x";
+        let r = row(stall, failed);
+        // The mark is no pass.
+        assert_eq!(r.status, CommandStatus::Fail);
+        assert_eq!(r.detail.as_deref(), Some(what));
+        // Only for the command of that time.
+        assert_eq!(row("x", failed).detail, None);
+        let r = row(stall, "=== /bin/x: RC=0 [ok, 1.0s] fails=0");
+        assert_eq!((r.status, r.detail), (CommandStatus::Ok, None));
+        assert_eq!(row("x", failed).detail, None);
+        let r = row(
+            stall,
+            &format!("=== a: RC=? [timeout, 300.0s] fails=? {STOPPED_AFTER}300s"),
+        );
+        assert_eq!(
+            r.detail,
+            Some(format!("ran into its time limit of 300 s; {what}"))
+        );
+        // A guest that says so by itself is no proof.
+        for l in [
+            "[LOCKHOLD] VIRTIO_BLK: pid 7 held it 21000 ms (I/O under the lock)",
+            "[VIRTIO-BLK] slow request: type 1 unanswered for 17000 ms; still waiting",
+            "    [fleet-runner] host stall: quoted",
+        ] {
+            assert_eq!(row(l, failed).detail, None, "{l}");
+        }
     }
 
     #[test]

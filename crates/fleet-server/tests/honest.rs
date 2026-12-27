@@ -338,6 +338,40 @@ async fn every_try_is_counted_and_shown() {
     );
 }
 
+/// The disk of a machine hung: the next try is on another one at once, and
+/// the failure stays in the result with its cause.
+#[tokio::test]
+async fn a_failure_on_a_host_that_stood_still_is_repeated_elsewhere() {
+    const WHY: &str = "rc 1; host stall: the disk completed nothing for 20 s";
+    for stalled in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = fleet(tmp.path(), |_| {}).await;
+        let runs = AtomicU32::new(0);
+        f.set_hook(move |_, _, r| {
+            for c in r.commands.iter_mut().filter(|c| c.name == X) {
+                if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    c.status = CommandStatus::Fail;
+                    c.rc = Some(1);
+                    c.detail = stalled.then(|| WHY.into());
+                }
+            }
+            Do::Send
+        });
+        let job = f.lane_run(SHA_A, &["aarch64"]).await;
+        assert_eq!(f.finished(&job.id).await.verdict, Some(Verdict::Pass));
+        let asked = asked(&f, &job);
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0] != asked[1], stalled, "{asked:?}");
+        let res = f.result(&job.id).await;
+        assert_eq!((res.ledger.ok, res.ledger.flaky_ok), (1, 1));
+        let first = &res.flaky_ok[0].attempts[0];
+        assert_eq!(first.detail.as_deref(), stalled.then_some(WHY));
+        let events = events_of(&f.core, "job.flaky-rerun").await;
+        let named = if stalled { vec![X] } else { vec![] };
+        assert_eq!(events[0].detail["host_stalled"], serde_json::json!(named));
+    }
+}
+
 /// A job stored before there were skips: the records lack every new field.
 #[tokio::test]
 async fn jobs_from_before_still_load() {

@@ -1940,11 +1940,13 @@ impl Core {
         let mut reruns: BTreeMap<(MachineId, bool), (FlakyHostChoice, bool, Vec<PlannedCommand>)> =
             BTreeMap::new();
         let mut tried_by: BTreeMap<String, Vec<MachineId>> = BTreeMap::new();
+        let mut stalls: BTreeSet<String> = BTreeSet::new();
         for n in v.rerun.iter().filter(|n| !in_flight.contains(n.as_str())) {
             if let (
                 Some(CommandVerdict::NeedsRerun {
                     failed_on,
                     failures,
+                    stalled,
                 }),
                 Some(c),
             ) = (v.commands.get(n), by_name.get(n.as_str()))
@@ -1965,11 +1967,15 @@ impl Core {
                     arch,
                     *failures,
                     failed_on,
+                    *stalled,
                     &tried,
                     &hosts,
                     &self.cfg.admission,
                 );
                 tried_by.insert(n.clone(), tried);
+                if *stalled {
+                    stalls.insert(n.clone());
+                }
                 let free = hosts.iter().any(|h| h.free && &h.id == choice.machine());
                 reruns
                     .entry((choice.machine().clone(), alone))
@@ -2054,13 +2060,15 @@ impl Core {
                 .collect();
             tried.sort();
             tried.dedup();
+            let stalled: Vec<_> = names.iter().filter(|n| stalls.contains(**n)).collect();
             self.emit_full(
                 "job.flaky-rerun",
                 Some(&machine),
                 Some(job_id),
                 None,
                 "scheduler",
-                json!({"leg": leg_name, "tried_on": tried, "choice": choice, "commands": names}),
+                json!({"leg": leg_name, "tried_on": tried, "choice": choice, "commands": names,
+                       "host_stalled": stalled}),
             )
             .await?;
             // Should the machine not take it after all, then rather one that

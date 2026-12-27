@@ -460,7 +460,18 @@ pub const QEMU_DIED: &str = "QEMU died";
 /// because its time was over.
 pub const OVER_LIMIT: &str = "ran into its time limit";
 
+/// In the detail of a command that failed while its host's disk, or the whole
+/// host, stood still ([`CommandResult::host_stalled`]).
+pub const HOST_STALL: &str = "host stall: ";
+
 impl CommandResult {
+    /// It failed while its host stood still. A failure like any other, but
+    /// one to repeat on another machine.
+    pub fn host_stalled(&self) -> bool {
+        matches!(self.status, CommandStatus::Fail | CommandStatus::Timeout)
+            && self.detail.as_ref().is_some_and(|d| d.contains(HOST_STALL))
+    }
+
     /// It did not end within its time, and not because its QEMU crashed.
     pub fn timed_out(&self) -> bool {
         self.status == CommandStatus::Timeout && self.failed_itself()

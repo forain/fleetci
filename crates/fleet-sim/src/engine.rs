@@ -2336,6 +2336,7 @@ impl Sim {
                     let Some(CommandVerdict::NeedsRerun {
                         failures,
                         failed_on,
+                        stalled,
                     }) = v.commands.get(name)
                     else {
                         continue;
@@ -2352,6 +2353,7 @@ impl Sim {
                         arch,
                         *failures,
                         failed_on,
+                        *stalled,
                         &tried,
                         &hosts,
                         &self.cfg.sched,

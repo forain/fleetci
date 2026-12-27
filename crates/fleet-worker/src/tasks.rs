@@ -314,6 +314,11 @@ pub struct RunnerConfig {
     /// Added to a command's time limit: a boot may precede it.
     #[serde(default = "d_boot")]
     pub boot_timeout_s: u64,
+    /// A test that fails while this host's disk completed nothing for so
+    /// long, or the host itself stood still, is marked and repeated on
+    /// another machine. 0: off. See [`crate::stall`].
+    #[serde(default)]
+    pub host_stall_s: u64,
     /// The artifact store; default: the server of `server_url`.
     #[serde(default)]
     pub artifact_store_url: Option<String>,
@@ -375,6 +380,7 @@ impl RunnerConfig {
             perf: None,
             cargo_commands: Vec::new(),
             boot_timeout_s: d_boot(),
+            host_stall_s: 0,
             artifact_store_url: None,
             env: BTreeMap::new(),
             wrapper: Vec::new(),
@@ -3134,6 +3140,11 @@ impl Runner {
             }
         ));
         let t0 = Instant::now();
+        let _stalls = crate::stall::Watcher::start(
+            &self.tf.workspace,
+            Duration::from_secs(self.tf.cfg.host_stall_s),
+            say,
+        );
         let piped = match spawn_piped(cmd) {
             Ok(p) => p,
             Err(e) => {

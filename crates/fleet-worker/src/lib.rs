@@ -52,6 +52,7 @@ pub mod scrub;
 pub mod shim;
 pub mod skips;
 pub mod sparse;
+pub mod stall;
 pub mod store;
 pub mod tasks;
 pub mod tmpfiles;
