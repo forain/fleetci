@@ -670,6 +670,28 @@ pub struct PushDone {
     pub previous: Option<Sha>,
 }
 
+/// The tries of one day (UTC) on one machine, and those that failed although
+/// the command passed on another try in the same leg of the job (`GET /flakes/days`).
+/// The causes are parts of `flaky`; for the rest no cause is known but the
+/// test, or the system under test, itself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlakeDay {
+    /// Its first second.
+    pub day: Ts,
+    pub machine: MachineId,
+    pub tries: u32,
+    pub flaky: u32,
+    /// The host stood still ([`crate::HOST_STALL`]).
+    #[serde(default)]
+    pub host_stall: u32,
+    /// The emulator died under the test ([`crate::QEMU_DIED`]).
+    #[serde(default)]
+    pub qemu_died: u32,
+    /// Stopped at the time limit, with none of the above.
+    #[serde(default)]
+    pub time_limit: u32,
+}
+
 /// One command of the flake ledger (`GET /flakes`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlakeView {

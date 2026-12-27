@@ -226,7 +226,8 @@ fail three times in a row (`infra_retry_cap`), the queue pauses with an alert an
 - With `queue.checkout`, the files of that worktree follow main. Local changes are never
   overwritten: main moves, the files stay, and an alert has the command that brings them along.
 - A flaky test costs far more here than in a lane: a batch that fails by chance is tested in full
-  several times. `fleet flakes` lists the candidates.
+  several times. `fleet flakes` lists the candidates; `fleet flakes --days 14` shows whether it
+  gets better: the failed tries per 1000 of every day, by cause and by machine.
 - `fleet queue pause --reason TEXT`: running batches finish and merge, no new one starts.
 
 **Turning it on:** run `mode = "shadow"` for some days. Everything is tested, and the event

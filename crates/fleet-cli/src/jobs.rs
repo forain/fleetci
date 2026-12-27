@@ -9,13 +9,13 @@ use crate::exit;
 use crate::render::{self, age, kebab, table, utc};
 use clap::Subcommand;
 use fleet_proto::{
-    ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, EvidenceInfo, FlakeView,
-    FlowReport, Job, JobDetail, JobResult, JobState, LedgerRow, LegView, LogChunk, LogInfo,
-    MachineFlakes, MainTestView, PerfReport, PushCheckReport, PushDone, QueueStatus, StageState,
-    TrainStage, Ts, Verdict, WaitResult,
+    ArtifactManifest, ArtifactRecord, ArtifactView, EntryState, Event, EvidenceInfo, FlakeDay,
+    FlakeView, FlowReport, Job, JobDetail, JobResult, JobState, LedgerRow, LegView, LogChunk,
+    LogInfo, MachineFlakes, MainTestView, PerfReport, PushCheckReport, PushDone, QueueStatus,
+    StageState, TrainStage, Ts, Verdict, WaitResult,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::time::Duration;
 
@@ -236,7 +236,7 @@ pub enum WorkCmd {
         older: u32,
     },
     /// Commands that failed and then passed on a re-run, and how every
-    /// command that failed in the last 7 days did on each machine.
+    /// command that failed in the last 7 days did on each machine and day.
     Flakes {
         /// Only the chronic ones (6 or more in 7 days).
         #[arg(long)]
@@ -244,6 +244,10 @@ pub enum WorkCmd {
         /// Only the table per machine.
         #[arg(long, conflicts_with = "chronic")]
         machines: bool,
+        /// Only the rate per day and its causes, for so many days.
+        #[arg(long, value_name = "N", conflicts_with_all = ["chronic", "machines"],
+              value_parser = clap::value_parser!(u32).range(1..=90))]
+        days: Option<u32>,
     },
 }
 
@@ -953,6 +957,64 @@ pub fn machine_flakes_table(list: &[MachineFlakes]) -> String {
     )
 }
 
+/// `2.6`, or `-` without tries.
+fn per_1000(flaky: u32, tries: u32) -> String {
+    if tries == 0 {
+        return "-".into();
+    }
+    format!("{:.1}", f64::from(flaky) * 1000.0 / f64::from(tries))
+}
+
+/// One row per day with the causes, then the rate of every machine.
+pub fn flake_days_table(list: &[FlakeDay]) -> String {
+    let machines: BTreeSet<&str> = list.iter().map(|d| d.machine.as_str()).collect();
+    let mut days: BTreeMap<Ts, Vec<&FlakeDay>> = BTreeMap::new();
+    for d in list {
+        days.entry(d.day).or_default().push(d);
+    }
+    let row = |name: String, of: &[&FlakeDay]| {
+        let sum = |f: fn(&FlakeDay) -> u32| of.iter().map(|d| f(d)).sum::<u32>();
+        let (tries, flaky) = (sum(|d| d.tries), sum(|d| d.flaky));
+        let causes = [
+            sum(|d| d.host_stall),
+            sum(|d| d.qemu_died),
+            sum(|d| d.time_limit),
+        ];
+        let other = flaky.saturating_sub(causes.iter().sum());
+        let mut row = vec![
+            name,
+            tries.to_string(),
+            flaky.to_string(),
+            per_1000(flaky, tries),
+        ];
+        row.extend(causes.iter().map(u32::to_string));
+        row.push(other.to_string());
+        for m in &machines {
+            let on = of.iter().filter(|d| d.machine.as_str() == *m);
+            let (f, t) = on.fold((0, 0), |(f, t), d| (f + d.flaky, t + d.tries));
+            row.push(per_1000(f, t));
+        }
+        row
+    };
+    let mut rows: Vec<Vec<String>> = days
+        .iter()
+        .map(|(day, of)| row(utc(*day).chars().take(10).collect(), of))
+        .collect();
+    rows.push(row("all".into(), &list.iter().collect::<Vec<_>>()));
+    let mut head = vec![
+        "DAY",
+        "TRIES",
+        "FLAKY",
+        "PER 1000",
+        "HOST STALL",
+        "QEMU DIED",
+        "TIME LIMIT",
+        "OTHER",
+    ];
+    head.extend(&machines);
+    table(&head, &rows)
+}
+
 pub fn flakes_table(list: &[FlakeView], now: Ts) -> String {
     let rows: Vec<Vec<String>> = list
         .iter()
@@ -1615,13 +1677,17 @@ pub async fn run(
             }
             Ok(exit::OK)
         }
-        WorkCmd::Flakes { chronic, machines } => {
+        WorkCmd::Flakes {
+            chronic,
+            machines,
+            days,
+        } => {
             let q: Vec<(&str, String)> = if *chronic {
                 vec![("chronic", "1".to_string())]
             } else {
                 vec![]
             };
-            if !machines {
+            if !machines && days.is_none() {
                 let list: Vec<FlakeView> = client.get("/flakes", &q).await?;
                 if json_out {
                     put_json(out, &list)?;
@@ -1639,7 +1705,8 @@ pub async fn run(
                     w(out, flakes_table(&list, now))?;
                 }
             }
-            if *machines || !(*chronic || json_out) {
+            let all = !(*chronic || json_out || days.is_some());
+            if *machines || all {
                 let list: Vec<MachineFlakes> = client.get("/flakes/machines", &[]).await?;
                 if json_out {
                     put_json(out, &list)?;
@@ -1654,6 +1721,26 @@ pub async fn run(
                     )?;
                 } else if *machines {
                     w(out, "nothing failed in the last 7 days\n")?;
+                }
+            }
+            if days.is_some() || all {
+                let n = days.unwrap_or(7);
+                let q = [("days", n.to_string())];
+                let list: Vec<FlakeDay> = client.get("/flakes/days", &q).await?;
+                if json_out {
+                    put_json(out, &list)?;
+                } else if list.is_empty() {
+                    w(out, "no tests ran in these days\n")?;
+                } else {
+                    let gap = if all { "\n" } else { "" };
+                    w(
+                        out,
+                        format!(
+                            "{gap}failed tries of commands that passed on another try of their \
+                             job, per day (UTC), and per 1000 tries on each machine:\n{}",
+                            flake_days_table(&list)
+                        ),
+                    )?;
                 }
             }
             Ok(exit::OK)
@@ -1799,6 +1886,56 @@ async fn queue(
 mod tests {
     use super::*;
     use fleet_proto::{Arch, ArtifactFile, ArtifactKind, BuildKey, HostArtifact};
+
+    #[test]
+    fn the_flaky_rate_is_shown_per_day_cause_and_machine() {
+        let day = |day: Ts, machine: &str, tries, flaky, stall| FlakeDay {
+            day: day * 86400,
+            machine: machine.into(),
+            tries,
+            flaky,
+            host_stall: stall,
+            qemu_died: 0,
+            time_limit: 1,
+        };
+        let t = flake_days_table(&[
+            day(0, "a", 1000, 3, 0),
+            day(0, "b", 500, 6, 4),
+            day(1, "a", 1000, 1, 0),
+        ]);
+        let lines: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+        assert_eq!(
+            lines[1],
+            [
+                "1970-01-01",
+                "1500",
+                "9",
+                "6.0",
+                "4",
+                "0",
+                "2",
+                "3",
+                "3.0",
+                "12.0"
+            ]
+        );
+        assert_eq!(
+            lines[2],
+            [
+                "1970-01-02",
+                "1000",
+                "1",
+                "1.0",
+                "0",
+                "0",
+                "1",
+                "0",
+                "1.0",
+                "-"
+            ]
+        );
+        assert_eq!(lines[3][..4], ["all", "2500", "10", "4.0"]);
+    }
 
     fn rec(host: &str, files: &[(&str, u64, &str)]) -> HostArtifact {
         HostArtifact {

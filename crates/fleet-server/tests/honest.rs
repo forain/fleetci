@@ -367,6 +367,12 @@ async fn a_failure_on_a_host_that_stood_still_is_repeated_elsewhere() {
         let first = &res.flaky_ok[0].attempts[0];
         assert_eq!(first.detail.as_deref(), stalled.then_some(WHY));
         let events = events_of(&f.core, "job.flaky-rerun").await;
+        let days: Vec<FlakeDay> = get(&f.core, "/api/v1/flakes/days").await.parse();
+        let on = days.iter().find(|d| d.machine.as_str() == asked[0]);
+        let on = on.unwrap();
+        assert_eq!((on.flaky, on.host_stall), (1, u32::from(stalled)));
+        assert_eq!(days.iter().map(|d| d.flaky).sum::<u32>(), 1);
+        assert_eq!(days.iter().map(|d| d.tries).sum::<u32>(), 3);
         let named = if stalled { vec![X] } else { vec![] };
         assert_eq!(events[0].detail["host_stalled"], serde_json::json!(named));
     }

@@ -19,9 +19,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use fleet_proto::{
     ArtifactManifest, ArtifactView, BatchSizeRequest, BuildKey, CancelRequest, CompareRequest,
-    Event, FlakeView, Job, JobDetail, JobId, JobKind, JobResult, JobSpec, KeepRequest, LedgerRow,
-    LogChunk, LogInfo, MachineFlakes, PauseRequest, PushRequest, QueueAddRequest, QueueStatus,
-    RetryRequest, Sha, TaskId, WaitResult,
+    Event, FlakeDay, FlakeView, Job, JobDetail, JobId, JobKind, JobResult, JobSpec, KeepRequest,
+    LedgerRow, LogChunk, LogInfo, MachineFlakes, PauseRequest, PushRequest, QueueAddRequest,
+    QueueStatus, RetryRequest, Sha, TaskId, WaitResult,
 };
 use futures_util::stream;
 use serde::de::DeserializeOwned;
@@ -75,6 +75,7 @@ pub fn routes() -> Router<Arc<Core>> {
         .route("/main-tests", get(main_tests))
         .route("/flakes", get(list_flakes))
         .route("/flakes/machines", get(list_machine_flakes))
+        .route("/flakes/days", get(list_flake_days))
 }
 
 /// A JSON body where an empty body means the default.
@@ -640,6 +641,23 @@ async fn list_machine_flakes(State(core): State<Arc<Core>>) -> ApiResult<Json<Ve
         }
     }
     Ok(Json(list))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DaysQuery {
+    days: Option<u32>,
+}
+
+/// Whole days (UTC), today as the last one.
+async fn list_flake_days(
+    State(core): State<Arc<Core>>,
+    Q(q): Q<DaysQuery>,
+) -> ApiResult<Json<Vec<FlakeDay>>> {
+    const DAY_S: i64 = 86400;
+    let days = i64::from(q.days.unwrap_or(7).clamp(1, 90));
+    let today = core.now() - core.now().rem_euclid(DAY_S);
+    let list = core.db().flake_days(today - (days - 1) * DAY_S).await;
+    Ok(Json(list.map_err(internal)?))
 }
 
 async fn list_flakes(

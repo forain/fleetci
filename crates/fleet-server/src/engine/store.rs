@@ -6,8 +6,9 @@ use crate::db::Db;
 use anyhow::{Context, Result};
 use fleet_proto::{
     Accel, Arch, ArtifactKind, ArtifactRecord, ArtifactView, BuildKey, CommandResult,
-    CommandStatus, Exclusive, FlakeView, HostArtifact, HostTries, Job, JobId, JobState, KeyInput,
-    LedgerSummary, MachineFlakes, MachineId, TaskId, TaskSpec, TaskState, Ts, Verdict,
+    CommandStatus, Exclusive, FlakeDay, FlakeView, HostArtifact, HostTries, Job, JobId, JobState,
+    KeyInput, LedgerSummary, MachineFlakes, MachineId, TaskId, TaskSpec, TaskState, Ts, Verdict,
+    HOST_STALL, QEMU_DIED,
 };
 use sqlx::Row;
 use std::collections::BTreeMap;
@@ -731,6 +732,46 @@ impl Db {
             )
         });
         Ok(out)
+    }
+
+    /// Per day and machine since `since`: tries, and the failed ones of
+    /// commands that passed on another try of their job, by cause.
+    pub async fn flake_days(&self, since: Ts) -> Result<Vec<FlakeDay>> {
+        let rows = sqlx::query(
+            "SELECT day, host, SUM(prior + 1), SUM(passed * (prior + bad)),
+                    SUM(passed * bad * stall), SUM(passed * bad * (NOT stall) * died),
+                    SUM(passed * bad * (NOT stall) * (NOT died) * late)
+             FROM (
+               SELECT t.created - t.created % 86400 AS day, c.ran_host AS host,
+                      c.prior_failures AS prior, c.status <> 'ok' AS bad,
+                      c.status = 'timeout' AS late,
+                      instr(coalesce(c.detail, ''), ?2) > 0 AS stall,
+                      instr(coalesce(c.detail, ''), ?3) > 0 AS died,
+                      MAX(c.status = 'ok') OVER (PARTITION BY t.job_id, t.leg, c.name) AS passed
+               FROM tasks t JOIN commands c ON c.task_id = t.id
+               WHERE t.created >= ?1 AND t.kind = 'test-shard'
+                 AND c.status IN ('ok', 'fail', 'timeout') AND c.ran_host <> ''
+                 AND json_extract(t.meta, '$.taken_from') IS NULL)
+             GROUP BY 1, 2 ORDER BY 1, 2",
+        )
+        .bind(since)
+        .bind(HOST_STALL)
+        .bind(QEMU_DIED)
+        .fetch_all(&self.pool)
+        .await?;
+        let n = |r: &sqlx::sqlite::SqliteRow, i: usize| r.get::<i64, _>(i) as u32;
+        Ok(rows
+            .iter()
+            .map(|r| FlakeDay {
+                day: r.get(0),
+                machine: MachineId::new(r.get::<String, _>(1)),
+                tries: n(r, 2),
+                flaky: n(r, 3),
+                host_stall: n(r, 4),
+                qemu_died: n(r, 5),
+                time_limit: n(r, 6),
+            })
+            .collect())
     }
 
     /// Tries and failures of one command per machine since `since`, and the
