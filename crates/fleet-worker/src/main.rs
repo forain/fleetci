@@ -68,6 +68,7 @@ fn main() -> anyhow::Result<()> {
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
         let worker = Worker::new(opts).await?;
+        cfg.vm.apply_and_log();
         tracing::info!(name = %cfg.name, scopes = worker.uses_scopes(), "fleet-worker starting");
         let (trigger, shutdown) = shutdown_pair();
         tokio::spawn(async move {

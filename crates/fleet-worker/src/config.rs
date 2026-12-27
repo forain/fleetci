@@ -65,6 +65,9 @@ pub struct WorkerConfig {
     /// The worker waits no longer than this for it.
     #[serde(default = "default_trim_timeout")]
     pub trim_timeout_s: u64,
+    /// When the kernel writes dirty pages. Absent: nothing is touched.
+    #[serde(default)]
+    pub vm: crate::vm::VmConfig,
     /// Host settings of the real task kinds (plan, build, test, fetch).
     /// Without this table the worker only runs tasks that carry an argv.
     #[serde(default)]
@@ -111,6 +114,7 @@ impl WorkerConfig {
         if cfg.state_dir.is_empty() {
             anyhow::bail!("state_dir must be set");
         }
+        cfg.vm.check()?;
         Ok(cfg)
     }
 
@@ -260,6 +264,24 @@ mod tests {
     }
 
     #[test]
+    fn vm_table() {
+        let parse = |vm: &str| {
+            WorkerConfig::parse(&format!(
+                "name = \"pi1\"\nserver_url = \"x\"\nstate_dir = \"/x\"\n[vm]\n{vm}"
+            ))
+        };
+        let vm = parse("dirty_background_bytes = 16777216\ndirty_expire_centisecs = 500\n")
+            .unwrap()
+            .vm;
+        assert_eq!(vm.dirty_background_bytes, Some(16 << 20));
+        assert_eq!(vm.dirty_bytes, None);
+        assert_eq!(vm.dirty_expire_centisecs, Some(500));
+        assert!(parse("dirty_bytes = 0\n").is_err());
+        assert!(parse("dirty_ratio = 5\n").is_err());
+        assert!(parse("dirty_background_bytes = 2\ndirty_bytes = 2\n").is_err());
+    }
+
+    #[test]
     fn minimal_config_and_errors() {
         let cfg = WorkerConfig::parse(
             "name = \"dev\"\nserver_url = \"ws://127.0.0.1:1/x\"\nstate_dir = \"/tmp/x\"\n",
@@ -268,6 +290,7 @@ mod tests {
         assert_eq!(cfg.systemd_scope, ScopeMode::Auto);
         assert!(cfg.tls_files().unwrap().is_none());
         assert!(cfg.farm_roots.is_empty());
+        assert_eq!(cfg.vm, Default::default());
         // Unknown keys are typos, not extensions.
         assert!(WorkerConfig::parse(
             "name = \"dev\"\nserver_url = \"x\"\nstate_dir = \"/x\"\nfarm_root = []\n"

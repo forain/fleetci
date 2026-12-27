@@ -24,11 +24,12 @@ fn every_setting_of_the_worker_is_in_the_reference() {
     let mut all = fields(config, "WorkerConfig");
     all.extend(fields(tasks, "RunnerConfig"));
     all.extend(fields(measure, "PerfHostCfg"));
+    all.extend(fields(include_str!("../src/vm.rs"), "VmConfig"));
     assert!(all.len() > 50, "{all:?}");
     let missing: Vec<&String> = all
         .iter()
         .filter(|k| !DOC.contains(&format!("`{k}`")) && !DOC.contains(&format!("[runner.{k}")))
-        .filter(|k| *k != "runner")
+        .filter(|k| !["runner", "vm"].contains(&k.as_str()))
         .collect();
     assert!(
         missing.is_empty(),

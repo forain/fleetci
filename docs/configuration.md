@@ -264,6 +264,23 @@ Applied to logs on every worker: `drop_line` (regexes; the line is left out) and
 | `core_dumps` | `false` | |
 | `trim_command`, `trim_timeout_s` | `[]`, 300 | gives room of a work volume back to the disk |
 
+### `[vm]`
+
+For a machine whose disk is an SD card or a USB stick. There Linux lets so much data wait in memory
+that writing it stalls everything for up to half a minute. Each key sets the kernel setting of the
+same name when the worker starts; an absent one is not touched.
+
+| Key | Sets | |
+|---|---|---|
+| `dirty_background_bytes` | `vm.dirty_background_bytes` | the kernel starts to write in the background, e.g. 16777216. Less than `dirty_bytes` |
+| `dirty_bytes` | `vm.dirty_bytes` | programs that write have to wait, e.g. 67108864 |
+| `dirty_expire_centisecs` | `vm.dirty_expire_centisecs` | data of this age is written in any case, e.g. 500 |
+
+They hold for the whole machine and stay until it restarts, also after the worker has stopped. The
+two byte limits replace the kernel's `vm.dirty_background_ratio` and `vm.dirty_ratio`. Only root
+can set them. A worker that is not root, as with all units in `deploy/`, or not on Linux, logs one
+warning and goes on; put the same settings into `/etc/sysctl.d/` there, and the table is not needed.
+
 ### `[runner]`
 
 Without this table the worker runs no builds and no tests.
