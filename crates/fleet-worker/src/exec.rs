@@ -20,7 +20,7 @@ use crate::procs::{self, Identity};
 use crate::scrub::{LineScrubber, Scrubber};
 use crate::workspace::{LineObserver, TaskHooks, Workspace};
 use fleet_proto::{
-    CommandResult, InfraCause, MachineId, TaskId, TaskOutcome, TaskResult, TaskSpec, Ts,
+    CommandResult, InfraCause, MachineId, TaskId, TaskKind, TaskOutcome, TaskResult, TaskSpec, Ts,
 };
 use nix::sys::signal::Signal;
 use serde::{Deserialize, Serialize};
@@ -253,6 +253,9 @@ pub struct ExecOpts {
     pub shim: Option<PathBuf>,
     /// Tasks may dump core; else their limit is 0.
     pub core_dumps: bool,
+    /// CPU weight of builds and compile checks (tests: 100), so that guests
+    /// go first when all CPUs are busy. `None`: the same as tests.
+    pub build_cpu_weight: Option<u32>,
     /// Time between TERM and KILL.
     pub kill_grace: Duration,
     /// How often the output file is read.
@@ -448,6 +451,32 @@ fn infra(cause: InfraCause, detail: impl Into<String>) -> TaskOutcome {
     }
 }
 
+/// The CPU weight of a task, when it is not that of tests.
+fn cpu_weight(kind: TaskKind, build: Option<u32>) -> Option<u32> {
+    matches!(kind, TaskKind::Build | TaskKind::Check)
+        .then_some(build)
+        .flatten()
+}
+
+/// Starts what follows in a scope. The kernel shares the CPUs between scopes
+/// first; a nice value only counts between the processes of one scope.
+fn in_scope(scope: &str, weight: Option<u32>) -> Vec<String> {
+    let mut argv: Vec<String> = ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
+        .map(Into::into)
+        .into();
+    argv.push(format!("--unit={scope}"));
+    argv.extend(weight.map(|w| format!("--property=CPUWeight={w}")));
+    argv.push("--".into());
+    argv
+}
+
+/// The nice value that gives about this weight against programs of nice 0:
+/// each step is a quarter.
+fn nice_for(weight: u32) -> i32 {
+    let steps = (100.0 / f64::from(weight.max(1))).ln() / 1.25f64.ln();
+    (steps.round() as i32).clamp(0, 19)
+}
+
 fn spawn_task(
     a: &SuperviseArgs,
     program: &Path,
@@ -457,11 +486,10 @@ fn spawn_task(
         .create(true)
         .append(true)
         .open(a.state_dir.join(RAW_LOG_FILE))?;
+    let weight = cpu_weight(a.spec.kind, a.opts.build_cpu_weight);
     let mut argv: Vec<std::ffi::OsString> = Vec::new();
     if let Some(scope) = &proc_.scope {
-        argv.extend(["systemd-run", "--user", "--scope", "--quiet", "--collect"].map(Into::into));
-        argv.push(format!("--unit={scope}").into());
-        argv.push("--".into());
+        argv.extend(in_scope(scope, weight).into_iter().map(Into::into));
     }
     if let (Some(shim), Some(rc)) = (&a.opts.shim, &proc_.rc_file) {
         argv.push(shim.into());
@@ -484,6 +512,20 @@ fn spawn_task(
         // A process group of its own: the unit of supervision everywhere.
         .process_group(0)
         .kill_on_drop(false);
+    if let (Some(w), None) = (weight, &proc_.scope) {
+        let nice = nice_for(w);
+        // SAFETY: two system calls, allowed after fork. If they fail, the
+        // build runs like before.
+        unsafe {
+            cmd.pre_exec(move || {
+                use nix::libc;
+                if libc::getpriority(libc::PRIO_PROCESS, 0) < nice {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                }
+                Ok(())
+            });
+        }
+    }
     if !a.opts.core_dumps {
         // Only the soft limit: a test that wants a dump can raise its own.
         // SAFETY: two system calls on a local variable, allowed after fork.
@@ -808,6 +850,25 @@ async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_give_way_to_tests_and_nothing_else_does() {
+        for kind in [TaskKind::Build, TaskKind::Check] {
+            assert_eq!(cpu_weight(kind, Some(20)), Some(20));
+            assert_eq!(cpu_weight(kind, None), None);
+        }
+        for kind in [TaskKind::TestShard, TaskKind::PerfRun, TaskKind::Plan] {
+            assert_eq!(cpu_weight(kind, Some(20)), None);
+        }
+        let argv = in_scope("fleet-x", Some(20));
+        assert_eq!(
+            argv[5..],
+            ["--unit=fleet-x", "--property=CPUWeight=20", "--"]
+        );
+        assert_eq!(in_scope("fleet-x", None)[5..], ["--unit=fleet-x", "--"]);
+        let nice = [100, 80, 20, 10, 1].map(nice_for);
+        assert_eq!(nice, [0, 1, 7, 10, 19]);
+    }
 
     #[test]
     fn nothing_recorded_means_nothing_signalled() {

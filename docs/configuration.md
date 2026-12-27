@@ -262,6 +262,7 @@ Applied to logs on every worker: `drop_line` (regexes; the line is left out) and
 | `kill_grace_s` | 10 | between TERM and KILL |
 | `keep_hours` | 72 | work directories of `--keep` jobs |
 | `core_dumps` | `false` | |
+| `build_cpu_weight` | unset | 1 to 100: share of the CPU of builds and compile checks while all CPUs are busy; a test task has 100. With scopes it is their `CPUWeight`, otherwise a nice value of about that share. A `nice` in the `wrapper` has no effect between scopes. Containers a build starts may have a scope of their own, which this does not reach |
 | `trim_command`, `trim_timeout_s` | `[]`, 300 | gives room of a work volume back to the disk |
 
 ### `[vm]`

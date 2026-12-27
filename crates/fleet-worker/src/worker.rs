@@ -68,6 +68,8 @@ pub struct WorkerOptions {
     pub trim_timeout: Duration,
     /// Tasks may dump core.
     pub core_dumps: bool,
+    /// See [`ExecOpts::build_cpu_weight`].
+    pub build_cpu_weight: Option<u32>,
     /// Where the harness leaves files by fixed name, to be cleaned up after
     /// each task ([`crate::tmpfiles`]). `None`: nothing is.
     pub tmp_dir: Option<PathBuf>,
@@ -103,6 +105,7 @@ impl WorkerOptions {
             trim_command: Vec::new(),
             trim_timeout: Duration::from_secs(300),
             core_dumps: false,
+            build_cpu_weight: None,
             tmp_dir: None,
             keep_for: Duration::from_secs(3 * 24 * 3600),
             evidence_retry: None,
@@ -396,6 +399,7 @@ impl Worker {
             use_scope,
             shim: opts.shim.clone(),
             core_dumps: opts.core_dumps,
+            build_cpu_weight: opts.build_cpu_weight,
             kill_grace: opts.kill_grace,
             log_poll: opts.log_poll,
         };

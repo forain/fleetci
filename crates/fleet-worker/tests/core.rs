@@ -32,6 +32,7 @@ struct Harness {
     trim: Vec<String>,
     headroom_mb: u64,
     keep_for: Option<Duration>,
+    build_cpu_weight: Option<u32>,
 }
 
 impl Harness {
@@ -58,6 +59,7 @@ impl Harness {
             trim: vec![],
             headroom_mb: 0,
             keep_for: None,
+            build_cpu_weight: None,
         };
         h.start().await;
         h
@@ -81,6 +83,7 @@ impl Harness {
         o.trim_command = self.trim.clone();
         o.evidence_retry = Some(Duration::from_millis(50));
         o.keep_for = self.keep_for.unwrap_or(o.keep_for);
+        o.build_cpu_weight = self.build_cpu_weight;
         if let Some(h) = &self.hooks {
             o.hooks = h.clone();
         }
@@ -324,6 +327,28 @@ fn assert_seqs_increase(msgs: &[WorkerMsg]) {
         seqs.windows(2).all(|w| w[0] < w[1]),
         "seq not strictly increasing: {seqs:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_scopes_a_build_is_nice_and_a_test_is_not() {
+    let mut h = Harness::new().await;
+    h.crash().await;
+    h.build_cpu_weight = Some(20);
+    h.start().await;
+    let mut peer = h.connect().await;
+    // The tests themselves may run under `nice`.
+    let own = std::process::Command::new("nice").output().unwrap().stdout;
+    let own: i32 = String::from_utf8(own).unwrap().trim().parse().unwrap();
+    for (id, kind, want) in [
+        ("j-n.t1", TaskKind::Build, own.max(7)),
+        ("j-n.t2", TaskKind::TestShard, own),
+    ] {
+        let mut s = spec(id, &["sh", "-c", "exit $(nice)"]);
+        s.kind = kind;
+        peer.tx.send(offer(s)).await.unwrap();
+        let (_, result) = until_done(&mut peer, id, true).await;
+        assert_eq!(result.rc, Some(want), "{id}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

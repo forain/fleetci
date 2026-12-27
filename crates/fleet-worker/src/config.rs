@@ -56,6 +56,10 @@ pub struct WorkerConfig {
     /// is in the task's log either way.
     #[serde(default)]
     pub core_dumps: bool,
+    /// Share of the CPU for builds and compile checks while all CPUs are
+    /// busy; tests have 100. Absent: the same as tests.
+    #[serde(default)]
+    pub build_cpu_weight: Option<u32>,
     /// Gives freed blocks of the work volume back to the host's disk, e.g.
     /// `["sudo", "-n", "/usr/bin/fstrim", "<farm>/fleet/work/cache"]`. Run
     /// after the image cache was cut down and the disk still lacks room for
@@ -115,6 +119,12 @@ impl WorkerConfig {
             anyhow::bail!("state_dir must be set");
         }
         cfg.vm.check()?;
+        if cfg
+            .build_cpu_weight
+            .is_some_and(|w| !(1..=100).contains(&w))
+        {
+            anyhow::bail!("build_cpu_weight must be 1 to 100");
+        }
         Ok(cfg)
     }
 
@@ -178,6 +188,7 @@ impl WorkerConfig {
         o.trim_command = self.trim_command.clone();
         o.trim_timeout = std::time::Duration::from_secs(self.trim_timeout_s);
         o.core_dumps = self.core_dumps;
+        o.build_cpu_weight = self.build_cpu_weight;
         o.kill_grace = std::time::Duration::from_secs(self.kill_grace_s);
         o
     }
@@ -201,6 +212,7 @@ mod tests {
             is_pi = true
             systemd_scope = "never"
             kill_grace_s = 3
+            build_cpu_weight = 20
             "#,
         )
         .unwrap();
@@ -217,6 +229,13 @@ mod tests {
         let o = cfg.options();
         assert_eq!(o.kill_grace, std::time::Duration::from_secs(3));
         assert_eq!(o.farm_roots, vec!["/srv/farm".to_string()]);
+        assert_eq!(o.build_cpu_weight, Some(20));
+        for bad in ["0", "101"] {
+            let text = format!(
+                "name = \"a\"\nserver_url = \"wss://x\"\nstate_dir = \"/s\"\nbuild_cpu_weight = {bad}"
+            );
+            assert!(WorkerConfig::parse(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]
