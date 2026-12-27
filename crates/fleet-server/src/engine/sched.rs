@@ -1158,8 +1158,29 @@ impl Core {
         let Some(rec) = eng.jobs.get_mut(&job) else {
             return Ok(());
         };
+        let commands: BTreeSet<&str> = rec
+            .tasks
+            .get(task)
+            .into_iter()
+            .flat_map(|t| t.spec.commands.iter().map(|c| c.name.as_str()))
+            .collect();
+        let timed_out = rec
+            .tasks
+            .values()
+            .filter_map(|t| t.result.as_ref())
+            .any(|r| {
+                &r.machine == machine
+                    && r.commands
+                        .iter()
+                        .any(|c| c.timed_out() && commands.contains(c.name.as_str()))
+            });
+        let before = if timed_out {
+            "ran into its time limit"
+        } else {
+            "gave no result"
+        };
         let text = format!(
-            "{task} ran on {machine} again, where it gave no result before: no other machine could start it soon"
+            "{task} ran on {machine} again, where it {before} before: no other machine could start it soon"
         );
         rec.job.note = Some(match rec.job.note.take() {
             Some(n) if n.contains(&text) => n,

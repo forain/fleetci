@@ -1471,6 +1471,60 @@ async fn a_shard_that_runs_again_on_the_same_machine_is_noted() {
     );
 }
 
+/// The report of a shard the worker stopped at `name`: what came before it,
+/// its timeout row, nothing of the rest and no final lines.
+fn stop_at(r: &mut TaskResult, name: &str) {
+    let Some(i) = r.commands.iter().position(|c| c.name == name) else {
+        return;
+    };
+    r.commands.truncate(i + 1);
+    r.commands[i].status = CommandStatus::Timeout;
+    r.commands[i].rc = None;
+    r.commands[i].detail = Some("ran into its time limit of 1200 s".into());
+    r.rc = None;
+    r.final_lines_seen = false;
+    r.boots_seen = None;
+}
+
+#[tokio::test]
+async fn a_command_that_runs_out_of_time_twice_has_failed_and_the_limit_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start_with(tmp.path(), fleet_config(tmp.path()), &["desktop"], T0).await;
+    f.set_plan(&["t1", "t2", "t3"]);
+    let shards: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let seen = shards.clone();
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            let names = s.commands.iter().map(|c| c.name.clone()).collect();
+            seen.lock().unwrap().push(names);
+            stop_at(r, "t2");
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail), "{:?}", done.note);
+    let note = done.note.unwrap();
+    for want in [
+        "t2 ran into its time limit of 1200 s on desktop",
+        "ran on desktop again, where it ran into its time limit before",
+    ] {
+        assert!(note.contains(want), "{want}: {note}");
+    }
+    assert!(!note.contains("no final status"), "{note}");
+    let res = f.result(&job.id).await;
+    assert_eq!(res.bad.len(), 1);
+    assert_eq!(
+        res.bad[0].story(),
+        "failed 2 of 2 tries, the last ran into its time limit of 1200 s"
+    );
+    assert_eq!((res.ledger.ok, res.ledger.failed), (2, 1));
+    let of_x: Vec<Vec<String>> = shards.lock().unwrap().clone();
+    let with_t2: Vec<_> = of_x.iter().filter(|s| s.contains(&"t2".into())).collect();
+    assert_eq!(with_t2.len(), 2, "{of_x:?}");
+    assert_eq!(with_t2[1], &["t2"], "by itself the second time: {of_x:?}");
+}
+
 #[tokio::test]
 async fn a_lane_shard_makes_room_for_the_queue_and_loses_no_try() {
     let tmp = tempfile::tempdir().unwrap();

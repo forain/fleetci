@@ -811,6 +811,12 @@ mod tests {
         for (verdict, attempts, want) in cases {
             assert_eq!(row(verdict, attempts).story(), want);
         }
+        let mut stopped = try_(Timeout, 0);
+        stopped.detail = Some(format!("{} of 9 s", crate::OVER_LIMIT));
+        assert_eq!(
+            row("failed", vec![stopped.clone(), stopped]).story(),
+            "failed 2 of 2 tries, the last ran into its time limit of 9 s"
+        );
         let mut taken = row("ok", vec![try_(Ok, 0)]);
         taken.reason = None;
         taken.taken_from = Some("j-000007".into());

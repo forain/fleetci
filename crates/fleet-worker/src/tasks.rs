@@ -3158,6 +3158,16 @@ impl Runner {
             false,
         ));
         let out_dir = self.tf.workspace.join("logs").join(format!("tests-{tag}"));
+        let report_file = self.tf.report.as_path();
+        let at = |command: Option<&String>| {
+            let now = command.map(|c| ledger::Current {
+                command: c.clone(),
+                since: crate::now_ts(),
+                limit_s: fallback,
+            });
+            ledger::Current::save(now.as_ref(), report_file);
+        };
+        at(pending.first());
         let (rc, stopped) = piped.run(
             Some(HostRows::new(out_dir.join("logs"))),
             |l| {
@@ -3167,6 +3177,7 @@ impl Runner {
                     if let Some(i) = s.1.iter().position(|p| p == &row.name) {
                         s.1.remove(i);
                     }
+                    at(s.1.first());
                     s.2 = Instant::now();
                 }
                 if let (Some(re), Some(tag)) = (banner, kernel_tag) {
@@ -3192,8 +3203,9 @@ impl Runner {
         if let Some(why) = &stopped {
             let (name, limit) = why.split_once('\t').unwrap_or((why, "?"));
             emit(&format!(
-                "=== {name}: RC=? [timeout, {:.1}s] fails=? stopped by the worker after its limit of {limit}s",
-                since.elapsed().as_secs_f64()
+                "=== {name}: RC=? [timeout, {:.1}s] fails=? {}{limit}s",
+                since.elapsed().as_secs_f64(),
+                ledger::STOPPED_AFTER,
             ));
         }
         emit(&format!("runtests rc={rc} {}s", t0.elapsed().as_secs()));

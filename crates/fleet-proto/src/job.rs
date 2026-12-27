@@ -456,7 +456,16 @@ pub const RAN_BY_ITS_LOG: &str = "ran, by its log";
 /// QEMU: that says nothing about the commit.
 pub const QEMU_DIED: &str = "QEMU died";
 
+/// How [`CommandResult::detail`] begins for a command the worker stopped
+/// because its time was over.
+pub const OVER_LIMIT: &str = "ran into its time limit";
+
 impl CommandResult {
+    /// It did not end within its time, and not because its QEMU crashed.
+    pub fn timed_out(&self) -> bool {
+        self.status == CommandStatus::Timeout && self.failed_itself()
+    }
+
     /// It ran and failed, and not because its QEMU crashed.
     pub fn failed_itself(&self) -> bool {
         let died = self

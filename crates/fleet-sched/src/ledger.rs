@@ -305,7 +305,15 @@ struct Tally {
     /// prove no pass.
     unproven_oks: u32,
     unproven_failures: u32,
+    /// Those of them that ran out of time: the worker ends the shard there,
+    /// so they never come with a proper report.
+    timeouts: u32,
 }
+
+/// Tries of a command that runs out of time each time: one more than the
+/// first, because the machine may have stalled. The limit stays the same, so
+/// further ones only cost that time again.
+const TIMEOUT_TRIES: u32 = 2;
 
 impl Tally {
     /// Tries a command may use up without a final status. One that did give
@@ -393,6 +401,7 @@ pub fn verdict_with_skips(
                             CommandStatus::Ok => tally.unproven_oks += 1,
                             CommandStatus::Fail | CommandStatus::Timeout => {
                                 tally.unproven_failures += 1;
+                                tally.timeouts += u32::from(r.timed_out());
                             }
                             CommandStatus::Skip | CommandStatus::NotRun => {}
                         }
@@ -480,6 +489,10 @@ pub fn verdict_with_skips(
             CommandVerdict::Ok
         } else if t.oks > 0 {
             CommandVerdict::FlakyOk { failures }
+        } else if t.timeouts >= TIMEOUT_TRIES && t.unproven_oks == 0 {
+            CommandVerdict::Failed {
+                failures: failures + t.unproven_failures,
+            }
         } else if let Some((_, failed_on)) = &t.last_failure {
             CommandVerdict::NeedsRerun {
                 failures,
@@ -1156,6 +1169,34 @@ mod tests {
         let only = shard("t1", "m1", &["x"], vec![skipped("x", "m1", "no GPU")]);
         let v = verdict_with_skips(&p[1..], &[only], &cfg, &settle(&[("x", true)])).unwrap();
         assert_eq!(v.outcome, LedgerOutcome::InfraError);
+    }
+
+    #[test]
+    fn a_command_that_runs_out_of_time_gets_one_more_try() {
+        // "a" had passed when the worker stopped the shard at "x"; "z" was
+        // still to come.
+        let stopped = |t: &str, host: &str| ShardReport {
+            final_lines_seen: false,
+            boots_seen: None,
+            ..shard(
+                t,
+                host,
+                &["a", "x", "z"],
+                vec![res("a", Ok, host, 1), res("x", Timeout, host, 1)],
+            )
+        };
+        let names = ["a", "x", "z"];
+        let v = judge(&names, &[stopped("t1", "m1")]);
+        assert_eq!(v.replan, names, "the machine may have stalled");
+        let v = judge(&names, &[stopped("t1", "m1"), stopped("t2", "m2")]);
+        assert_eq!(v.commands["x"], CommandVerdict::Failed { failures: 2 });
+        assert_eq!(v.replan, ["a", "z"], "no fault of theirs");
+
+        // A crash of its QEMU is not its time limit.
+        let mut died = stopped("t1", "m1");
+        died.results[1].detail = Some(format!("{}: signal 11", fleet_proto::QEMU_DIED));
+        let v = judge(&names, &[died.clone(), died]);
+        assert_eq!(v.replan, names);
     }
 
     #[test]

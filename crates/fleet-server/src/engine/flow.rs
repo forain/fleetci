@@ -13,7 +13,7 @@ use fleet_proto::LedgerSummary;
 use fleet_proto::{
     Arch, CommandResult, CommandStatus, Exclusive, HeldImages, InfraCause, Job, JobId, JobState,
     KeyInput, MachineId, MachineState, PlannedCommand, ServerMsg, TaskId, TaskKind, TaskOutcome,
-    TaskResult, TaskState, Ts, Verdict, WorkerMsg, ENV_COMPARE,
+    TaskResult, TaskState, Ts, Verdict, WorkerMsg, ENV_COMPARE, OVER_LIMIT,
 };
 use fleet_sched::estimate::task_history_name;
 use fleet_sched::ledger::{CommandVerdict, LedgerOutcome, ShardReport};
@@ -170,6 +170,32 @@ fn tries_of<'a>(results: impl Iterator<Item = &'a CommandResult>, name: &str) ->
         }
     }
     (failures, failures + oks)
+}
+
+/// Where a command ran out of its time, in the order of the tries.
+fn timeouts<'a>(
+    reports: &'a [ShardReport],
+    name: &'a str,
+) -> impl Iterator<Item = &'a CommandResult> {
+    let rows = reports.iter().flat_map(|r| r.results.iter());
+    rows.filter(move |c| c.name == name && c.timed_out())
+}
+
+/// `x ran into its time limit of 1200 s on a, b`, for one that never did
+/// anything else.
+fn timeout_note(reports: &[ShardReport], name: &str) -> Option<String> {
+    let last = timeouts(reports, name).last()?;
+    let mut hosts: Vec<&str> = timeouts(reports, name)
+        .map(|c| c.ran_host.as_str())
+        .collect();
+    hosts.dedup();
+    let what = last.detail.as_deref();
+    let what = what.filter(|d| d.starts_with(OVER_LIMIT));
+    Some(format!(
+        "{name} {} on {}",
+        what.unwrap_or(OVER_LIMIT),
+        hosts.join(", ")
+    ))
 }
 
 impl Core {
@@ -1882,17 +1908,33 @@ impl Core {
             .filter(|n| !in_flight.contains(n.as_str()) && !v.skip_reports.contains_key(*n))
             .filter_map(|n| by_name.get(n.as_str()).map(|c| (*c).clone()))
             .collect();
-        // Hosts that were given these commands and gave no final status.
-        let mut avoid: Vec<MachineId> = Vec::new();
-        for r in &reports {
-            if r.planned
-                .iter()
-                .any(|p| replan.iter().any(|c| &c.name == p))
-                && !avoid.contains(&r.machine)
-            {
-                avoid.push(r.machine.clone());
-            }
-        }
+        // One that ran out of time runs by itself: it would take the others
+        // of its shard with it again.
+        let (slow, rest): (Vec<PlannedCommand>, Vec<PlannedCommand>) = replan
+            .into_iter()
+            .partition(|c| timeouts(&reports, &c.name).next().is_some());
+        // Each with the hosts that were given the commands and gave no final
+        // status.
+        let replan: Vec<(Vec<MachineId>, Vec<PlannedCommand>)> = std::iter::once(rest)
+            .chain(slow.into_iter().map(|c| vec![c]))
+            .filter(|cmds| !cmds.is_empty())
+            .map(|cmds| {
+                let mut avoid: Vec<MachineId> = Vec::new();
+                for r in &reports {
+                    if r.planned.iter().any(|p| cmds.iter().any(|c| &c.name == p))
+                        && !avoid.contains(&r.machine)
+                    {
+                        avoid.push(r.machine.clone());
+                    }
+                }
+                (avoid, cmds)
+            })
+            .collect();
+        let out_of_time: Vec<String> = v
+            .failed
+            .iter()
+            .filter_map(|n| timeout_note(&reports, n))
+            .collect();
         // Where each one is to run again; commands that run alone apart from
         // the others.
         let mut reruns: BTreeMap<(MachineId, bool), (FlakyHostChoice, bool, Vec<PlannedCommand>)> =
@@ -1971,12 +2013,15 @@ impl Core {
         // A skip is never tried again on the machine that gave it while
         // another one is left (that is why it is not final): not as a wish
         // that gives way after a while, but as a rule.
-        let replans = std::iter::once(((avoid, vec![]), replan)).chain(
-            skip_replans
-                .into_iter()
-                .map(|(tried, cmds)| ((tried.clone(), tried), cmds)),
-        );
-        for ((avoid, exclude), replan) in replans.filter(|(_, r)| !r.is_empty()) {
+        let replans = replan
+            .into_iter()
+            .map(|(avoid, cmds)| ((avoid, vec![]), cmds))
+            .chain(
+                skip_replans
+                    .into_iter()
+                    .map(|(tried, cmds)| ((tried.clone(), tried), cmds)),
+            );
+        for ((avoid, exclude), replan) in replans {
             self.emit_full(
                 "job.replan",
                 None,
@@ -2062,6 +2107,7 @@ impl Core {
             ),
         };
         let mut notes: Vec<String> = note.into_iter().collect();
+        notes.extend(out_of_time);
         let leg = eng.jobs.get(job_id).and_then(|j| j.legs.get(leg_name));
         notes.extend(leg.and_then(|l| super::alone::note(&l.planned, &l.failed)));
         if !unexpected.is_empty() {

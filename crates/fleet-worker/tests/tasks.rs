@@ -2130,6 +2130,28 @@ async fn harness_faults_never_read_as_a_pass() {
     );
     assert_eq!(d.status("host:shared.sh"), None);
     assert!(!d.result.final_lines_seen);
+    let why = |d: &Done| {
+        let mut rows = d.result.commands.iter();
+        let r = rows.find(|r| r.name == "/bin/nettest --quick").unwrap();
+        r.detail.clone().unwrap_or_default()
+    };
+    assert_eq!(why(&d), "ran into its time limit of 1 s");
+
+    // The limit of the whole task: the runner is stopped too, and still the
+    // command it was at is named.
+    let mut s = h.shard(&key, &planned);
+    s.env
+        .insert("FAKE_HANG".into(), "/bin/nettest --quick".into());
+    s.timeout_s = 8;
+    s.command_timeouts.insert("/bin/nettest --quick".into(), 60);
+    let d = h.run(s).await;
+    d.completed();
+    assert_eq!(d.result.rc, None, "{}", d.log);
+    let names: Vec<&str> = d.result.commands.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["/bin/vfstest", "/bin/nettest --quick"], "{}", d.log);
+    assert_eq!(d.result.commands[1].status, CommandStatus::Timeout);
+    assert_eq!(why(&d), "ran into its time limit of 8 s");
+    assert!(!d.result.final_lines_seen);
 }
 
 // ---- artifact transfer

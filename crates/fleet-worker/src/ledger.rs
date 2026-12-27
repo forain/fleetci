@@ -26,12 +26,52 @@ use crate::tasks::RunnerReport;
 use crate::workspace::LineObserver;
 use fleet_proto::{
     Accel, CommandResult, CommandStatus, InfraCause, MachineId, TaskId, TaskOutcome, TaskResult,
-    QEMU_DIED, RAN_BY_ITS_LOG,
+    Ts, OVER_LIMIT, QEMU_DIED, RAN_BY_ITS_LOG,
 };
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// What the runner adds to the row of a command it stopped, before the
+/// limit in seconds.
+pub const STOPPED_AFTER: &str = "stopped by the worker after its limit of ";
+
+/// What [`CommandResult::detail`] says about it.
+fn over_limit(limit_s: &str) -> String {
+    format!("{OVER_LIMIT} of {limit_s} s")
+}
+
+/// The command a test task is at. The runner keeps it in a file next to its
+/// report: when the whole task runs into its limit, the runner is stopped
+/// too and cannot name the command any more.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Current {
+    pub command: String,
+    pub since: Ts,
+    /// The limit of the whole task, seconds.
+    pub limit_s: u64,
+}
+
+impl Current {
+    fn file(report: &Path) -> PathBuf {
+        report.with_file_name("current.json")
+    }
+
+    /// Best effort: without it the row of the command is missing.
+    pub fn save(now: Option<&Self>, report: &Path) {
+        let file = Self::file(report);
+        let _ = match now.and_then(|c| serde_json::to_vec(c).ok()) {
+            Some(data) => std::fs::write(file, data),
+            None => std::fs::remove_file(file),
+        };
+    }
+
+    fn load(report: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(Self::file(report)).ok()?).ok()
+    }
+}
 
 /// One `=== ` line.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +153,9 @@ pub fn parse_row(line: &str) -> Option<Row> {
                 Some(rest.to_string())
             }
             CommandStatus::Ok if rest.ends_with(RAN_BY_ITS_LOG) => Some(RAN_BY_ITS_LOG.into()),
+            CommandStatus::Timeout => rest
+                .strip_prefix(STOPPED_AFTER)
+                .map(|l| over_limit(l.trim_end_matches('s'))),
             _ => None,
         };
         let prior_failures = flake_re()
@@ -413,7 +456,11 @@ fn merge_runs(rows: Vec<CommandResult>, want: u32) -> Option<CommandResult> {
         }
     })?;
     if bad > 0 {
-        out.detail = Some(format!("in {bad} of {got} runs"));
+        let which = format!("in {bad} of {got} runs");
+        out.detail = Some(match out.detail.filter(|d| d.starts_with(OVER_LIMIT)) {
+            Some(d) => format!("{d}, {which}"),
+            None => which,
+        });
     } else if got < want {
         out.status = CommandStatus::NotRun;
         out.detail = Some(format!("only {got} of {want} runs were reported"));
@@ -487,6 +534,29 @@ impl LineObserver for LedgerObserver {
 
     fn finish(&mut self, result: &mut TaskResult) {
         let report = RunnerReport::load(&self.report);
+        // Only a task over its time limit ends like this.
+        let out_of_time =
+            report.is_none() && result.rc.is_none() && result.outcome == TaskOutcome::Completed;
+        if let (true, true, Some(c)) = (self.ledger, out_of_time, Current::load(&self.report)) {
+            let r = CommandResult {
+                task: self.task.clone(),
+                name: c.command,
+                status: CommandStatus::Timeout,
+                rc: None,
+                seconds: (crate::now_ts() - c.since).max(0) as f64,
+                ran_host: self.machine.clone(),
+                accel: self.parser.accel,
+                attempt: self.attempt,
+                prior_failures: 0,
+                detail: Some(over_limit(&c.limit_s.to_string())),
+                runs: 1,
+            };
+            if self.repeats.contains_key(&r.name) {
+                self.partial.entry(r.name.clone()).or_default().push(r);
+            } else {
+                self.sent.push(r);
+            }
+        }
         for (name, runs) in std::mem::take(&mut self.partial) {
             self.sent.extend(merge_runs(
                 runs,
@@ -580,6 +650,12 @@ mod tests {
             (NotRun, 2, "only 2 of 3 runs were reported".into())
         );
         assert_eq!(of(&[Ok, Timeout], 3).0, Timeout);
+        let stopped = row(Timeout, Some("ran into its time limit of 9 s"));
+        let r = merge_runs(vec![row(Ok, None), stopped], 3).unwrap();
+        assert_eq!(
+            r.detail.as_deref(),
+            Some("ran into its time limit of 9 s, in 1 of 2 runs")
+        );
         assert!(merge_runs(vec![], 3).is_none());
     }
 
@@ -641,6 +717,14 @@ mod tests {
         assert_eq!(r.status, CommandStatus::Fail);
         let r = parse_row("=== a: RC=? [timeout, 300.0s] fails=? rc-only").unwrap();
         assert_eq!((r.status, r.rc), (CommandStatus::Timeout, None));
+        assert_eq!(r.detail, None);
+        let r = parse_row(&format!(
+            "=== a: RC=? [timeout, 300.0s] fails=? {STOPPED_AFTER}300s"
+        ));
+        assert_eq!(
+            r.unwrap().detail.as_deref(),
+            Some("ran into its time limit of 300 s")
+        );
         let r = parse_row("=== a: RC=0 [skip, 0.0s] fails=0").unwrap();
         assert_eq!(r.status, CommandStatus::Skip);
         for l in [
