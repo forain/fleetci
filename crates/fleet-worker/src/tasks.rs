@@ -1612,15 +1612,15 @@ impl Runner {
     }
 
     /// Marks the commands as the commit's own harness sees them: those for
-    /// another architecture and those that are never retried. Without an
-    /// answer nothing is guessed.
+    /// another architecture, those that are never retried, and the time
+    /// limits it declares. Without an answer nothing is guessed.
     fn mark(&self, tree: &Path, planned: &mut [PlannedCommand]) {
         let names: Vec<&str> = planned.iter().map(|p| p.name.as_str()).collect();
         let marks = self.ask_harness(tree, &names).unwrap_or_else(|why| {
             say(format!(
                 "note: the harness did not say which scripts are for one architecture only ({why}); \
                  such scripts are recognised when they skip themselves. Nor did it say which \
-                 commands are never retried"
+                 commands are never retried and which need a longer time limit"
             ));
             HarnessMarks::default()
         });
@@ -1637,6 +1637,7 @@ impl Runner {
                 .filter(|a| a.as_str() != self.arch())
                 .map(|a| format!("{a} only"));
             p.no_retry = marks.no_retry.contains(&p.name);
+            p.limit_s = marks.limits.get(&p.name).copied();
         }
     }
 
@@ -1926,6 +1927,7 @@ impl Runner {
                 planned.push(PlannedCommand {
                     not_applicable: None,
                     no_retry: false,
+                    limit_s: None,
                     repeat,
                     self_boots: self_boots(&harness_dir, &name),
                     needs_cargo: compiles(&harness_dir, &name)
@@ -2017,6 +2019,7 @@ impl Runner {
                 planned.push(PlannedCommand {
                     not_applicable: None,
                     no_retry: false,
+                    limit_s: None,
                     repeat: 1,
                     self_boots: false,
                     needs_cargo: false,
@@ -3279,6 +3282,8 @@ struct HarnessMarks {
     arch_only: BTreeMap<String, String>,
     /// Commands of which one failed attempt is the verdict.
     no_retry: BTreeSet<String>,
+    /// Declared time limits in seconds, by command.
+    limits: BTreeMap<String, u64>,
     /// What it has, but in a form that is not understood.
     notes: Vec<String>,
 }
@@ -3290,8 +3295,10 @@ const MARKS_MARK: &str = "FLEET-MARKS ";
 /// Loads the harness as a module and prints its `HOST_ARCH_ONLY` and which
 /// of the commands on stdin its `NO_RETRY` matches. The pattern is matched
 /// here because it is Python's. A commit without one retries everything.
+/// The time limits are looked up as the harness does it: `HOST_TIMEOUTS` by
+/// the script of a host command, `GUEST_TIMEOUTS` by a part of a guest one.
 const MARKS_PY: &str = r#"
-import importlib.util, json, os, re, sys
+import importlib.util, json, math, os, re, sys
 names = json.load(sys.stdin)
 path = os.path.abspath(sys.argv[1])
 sys.argv = [path]
@@ -3310,7 +3317,25 @@ try:
     no_retry = [n for n in names if pattern is not None and re.search(pattern, n)]
 except Exception as e:
     notes.append("NO_RETRY of the harness is not understood (%s): every command is retried" % e)
-print("FLEET-MARKS " + json.dumps({"arch_only": arch_only, "no_retry": no_retry, "notes": notes}))
+limits = {}
+def declare(name, seconds):
+    if seconds > 0:
+        limits[name] = max(limits.get(name, 0), math.ceil(seconds))
+try:
+    for script, t in dict(getattr(mod, "HOST_TIMEOUTS", {})).items():
+        for n in names:
+            if n.split()[:1] == ["host:" + script]:
+                declare(n, t)
+except Exception as e:
+    notes.append("HOST_TIMEOUTS of the harness is not understood (%s): limits come from estimates" % e)
+try:
+    for part, t in dict(getattr(mod, "GUEST_TIMEOUTS", {})).items():
+        for n in names:
+            if part in n and not n.startswith("host:"):
+                declare(n, t)
+except Exception as e:
+    notes.append("GUEST_TIMEOUTS of the harness is not understood (%s): limits come from estimates" % e)
+print("FLEET-MARKS " + json.dumps({"arch_only": arch_only, "no_retry": no_retry, "limits": limits, "notes": notes}))
 "#;
 
 enum HarnessEnd {

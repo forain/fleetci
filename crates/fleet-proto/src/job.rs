@@ -322,6 +322,11 @@ pub struct PlannedCommand {
     /// is the verdict, and a later pass does not hide it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_retry: bool,
+    /// The time limit in seconds that the harness of the commit declares for
+    /// this command, on a host whose guests run at full speed. `None`: it
+    /// declares none, or the worker that planned the job did not ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_s: Option<u64>,
 }
 
 fn one() -> u32 {

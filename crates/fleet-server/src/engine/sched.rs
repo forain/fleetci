@@ -19,14 +19,18 @@ use fleet_proto::{
     TaskState, Ts, Verdict,
 };
 use fleet_sched::{
-    command_timeout_s, ActiveTask, Decision, Estimator, HeldLease, HostState, ImageSource,
-    LocalArtifact, QueuedTask, SchedState, SpeedClass, WaitingBuild,
+    command_timeout_s, declared_limit_s, ActiveTask, Decision, Estimator, HeldLease, HostState,
+    ImageSource, LocalArtifact, QueuedTask, SchedState, SpeedClass, WaitingBuild,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Added to the priority of a compile check, within its class.
 const CHECK_PRIORITY: i32 = 1000;
+
+/// What a worker adds to a command's limit for a boot (its `boot_timeout_s`
+/// by default).
+const BOOT_MARGIN_S: u64 = 900;
 
 impl Core {
     /// One scheduling pass. Runs on every relevant event and from the tick.
@@ -1048,6 +1052,8 @@ impl Core {
             let est = Estimator::new(&eng.history, &eng.speeds, cfg);
             let speed = SpeedClass::of(&t.spec, accel);
             let mut sum = 0u64;
+            // Commands with a limit of their own, and all the others.
+            let (mut own, mut others) = (0u64, 0u64);
             let scheduled = eng
                 .jobs
                 .get(&t.spec.job)
@@ -1061,15 +1067,33 @@ impl Core {
                     let arch = t.spec.requirements.arch;
                     limit = limit.max(self.cfg.main_tests.limit_s(&c.suite, arch));
                 }
+                // What the harness declares is no guess: no cap cuts it.
+                let declared = declared_limit_s(c, accel);
+                limit = limit.max(declared.unwrap_or(0));
                 // The worker applies the limit to each run.
-                sum = sum.saturating_add(limit.saturating_mul(c.repeat.max(1).into()));
+                let all = limit.saturating_mul(c.repeat.max(1).into());
+                sum = sum.saturating_add(all);
+                let part = if declared.is_some() {
+                    &mut own
+                } else {
+                    &mut others
+                };
+                *part = part.saturating_add(all);
                 timeouts.insert(c.name.clone(), limit);
             }
-            total = Some(
-                sum.saturating_add(cfg.timeout_slack_s as u64)
-                    .min(self.cfg.tasks.shard_timeout_max_s)
-                    .max(1),
-            );
+            let slack = cfg.timeout_slack_s as u64;
+            let cap = self.cfg.tasks.shard_timeout_max_s;
+            let mut all = sum.saturating_add(slack).min(cap).max(1);
+            if own > 0 {
+                // The cap is for the guesses. A declared limit comes on top,
+                // with the time for a boot that the worker adds to it.
+                all = all.max(
+                    own.saturating_add(others.min(cap))
+                        .saturating_add(slack)
+                        .saturating_add(BOOT_MARGIN_S),
+                );
+            }
+            total = Some(all);
         }
         let spec = by_measure(eng, t);
         let t = eng.task_mut(task).expect("checked above");

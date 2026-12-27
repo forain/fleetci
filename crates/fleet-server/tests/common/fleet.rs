@@ -185,6 +185,7 @@ pub fn planned(name: &str) -> PlannedCommand {
         not_applicable: None,
         repeat: 1,
         no_retry: false,
+        limit_s: None,
     }
 }
 

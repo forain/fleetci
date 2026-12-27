@@ -1496,6 +1496,58 @@ async fn the_plan_marks_commands_that_the_harness_never_retries() {
     assert!(d.result.planned.iter().any(|c| c.not_applicable.is_some()));
 }
 
+/// The limits are looked up the way the harness does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_plan_hands_over_the_time_limits_the_harness_declares() {
+    let mut h = Host::new("desk", false, None, |c, _| {
+        c.harness = "harness/runtests.py".into();
+        c.harness_interpreter = "python3".into();
+    })
+    .await;
+    let m = h.mirror();
+    let limits = |d: &Done| -> Vec<(String, u64)> {
+        let p = d.result.planned.iter();
+        p.filter_map(|c| Some((c.name.clone(), c.limit_s?)))
+            .collect()
+    };
+    write(&m.join("harness/runtests.py"), HARNESS_PY, false);
+    h.sha = commit(&m, "no limits");
+    let d = h.plan().await;
+    d.completed();
+    assert!(limits(&d).is_empty());
+    assert!(!d.log.contains("TIMEOUTS"), "{}", d.log);
+
+    let with = |line: &str| HARNESS_PY.replace("import sys\n", &format!("import sys\n{line}\n"));
+    let line = "HOST_TIMEOUTS = {'own.sh': 6000, 'shared': 50}\n\
+                GUEST_TIMEOUTS = {'/bin/vfs': 900, 'vfstest': 1000.5, 'shared.sh': 70}";
+    write(&m.join("harness/runtests.py"), &with(line), false);
+    h.sha = commit(&m, "limits");
+    let d = h.plan().await;
+    d.completed();
+    let want = [
+        ("/bin/vfstest", 1001),
+        ("host:own.sh --deep", 6000),
+        ("host:own.sh", 6000),
+    ];
+    assert_eq!(
+        limits(&d),
+        want.map(|(n, l)| (n.to_string(), l)),
+        "{}",
+        d.log
+    );
+
+    // Not understood: said so, and the other marks stay.
+    let line = "HOST_TIMEOUTS = {'own.sh': 'long'}\nGUEST_TIMEOUTS = {'vfstest': 900}";
+    write(&m.join("harness/runtests.py"), &with(line), false);
+    h.sha = commit(&m, "broken limits");
+    let d = h.plan().await;
+    d.completed();
+    assert_eq!(limits(&d), [("/bin/vfstest".to_string(), 900)]);
+    let said = "note: HOST_TIMEOUTS of the harness is not understood";
+    assert!(d.log.contains(said), "{}", d.log);
+    assert!(d.result.planned.iter().any(|c| c.not_applicable.is_some()));
+}
+
 const INIT: &str = "userland/target/x86_64-unknown-none/release/init";
 
 /// The real kernel-module tests copy the tree and rebuild it with
@@ -2049,6 +2101,7 @@ async fn harness_faults_never_read_as_a_pass() {
         not_applicable: None,
         repeat: 1,
         no_retry: false,
+        limit_s: None,
     });
     let s = h.shard(&key, &cmds);
     let d = h.run(s).await;

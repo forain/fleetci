@@ -602,7 +602,8 @@ fn worst_case_s(
         if e.source == crate::EstimateSource::Default {
             return None;
         }
-        let limit = crate::command_timeout_s(e.seconds, u64::MAX, &state.config);
+        let limit = crate::command_timeout_s(e.seconds, u64::MAX, &state.config)
+            .max(crate::declared_limit_s(c, accel).unwrap_or(0));
         total += limit as f64 * f64::from(c.repeat.max(1));
     }
     Some(total)

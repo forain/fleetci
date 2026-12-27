@@ -1524,6 +1524,38 @@ async fn a_lane_shard_makes_room_for_the_queue_and_loses_no_try() {
     assert_eq!(events_of(&f.core, "task.preempted").await.len(), 1);
 }
 
+/// The harness knows how long its tests may take. An estimate or a cap below
+/// that would stop a run that is still in order.
+#[tokio::test]
+async fn a_limit_that_the_harness_declares_is_never_cut() {
+    for (declared, command, task) in [
+        // Nothing declared: an estimate of a minute, as before.
+        (None, 1080, 2 * 1080 + 900),
+        (Some(300), 1080, 2 * 1080 + 900 + 900),
+        (Some(6000), 6000, 6000 + 1080 + 900 + 900),
+        // Above both caps.
+        (Some(20_000), 20_000, 20_000 + 1080 + 900 + 900),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fleet::start_with(tmp.path(), fleet_config(tmp.path()), &["desktop"], T0).await;
+        f.set_plan(&["host:long.py --minutes 60", "t1"]);
+        f.set_hook(move |_, s, r| {
+            if s.kind == TaskKind::Plan {
+                r.planned[0].limit_s = declared;
+            }
+            Do::Send
+        });
+        let job = f.lane_run(SHA_A, &["x86_64"]).await;
+        f.finished(&job.id).await;
+        let shards = f.offers_of(&job.id, TaskKind::TestShard);
+        assert_eq!(shards.len(), 1, "{:?}", f.offer_log());
+        let s = &shards[0].1;
+        assert_eq!(s.command_timeouts["host:long.py --minutes 60"], command);
+        assert_eq!(s.command_timeouts["t1"], 1080);
+        assert_eq!(s.timeout_s, task, "{declared:?}");
+    }
+}
+
 // ----- is it the commit or the machine
 
 /// Builds of aarch64 fail on the machines `on` with this in the result.

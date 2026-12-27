@@ -135,8 +135,13 @@ Stopped lane work is queued again and loses no try.
 | `check_cpus`, `check_mem_mb`, `check_disk_mb` | 2, 4096, 4096 | a compile check |
 | `fetch_disk_mb`, `fetch_delta_disk_mb` | 7168, 2048 | receiving the first image set, and later ones |
 | `plan_timeout_s`, `build_timeout_s`, `check_timeout_s`, `fetch_timeout_s` | 900, 7200, 1800, 3600 | |
-| `suite_timeout_s` | 3600 | no command gets more |
-| `shard_timeout_max_s` | 14400 | nor a shard |
+| `suite_timeout_s` | 3600 | no command gets more, unless the harness declares it |
+| `shard_timeout_max_s` | 14400 | nor a shard; declared limits come on top |
+
+The harness of the tested commit can declare time limits in seconds: `HOST_TIMEOUTS` by the script of a
+`host:` command, `GUEST_TIMEOUTS` by a part of a guest command's name. The plan step reads both. A
+command never gets less than its declared limit (three times that where the guest is emulated), and its
+task gets that plus the time for a boot.
 
 `shard_mem_mb` times `max_guests` has to fit into the memory of a machine, less the reserve; if it
 does not, `max_guests` is never reached.

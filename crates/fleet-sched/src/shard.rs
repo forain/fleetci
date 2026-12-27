@@ -381,6 +381,7 @@ mod tests {
             not_applicable: None,
             repeat: 1,
             no_retry: false,
+            limit_s: None,
         }
     }
     fn host_test(name: &str) -> PlannedCommand {

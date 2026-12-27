@@ -7,7 +7,9 @@
 
 use crate::config::SchedConfig;
 use crate::skip::HostClass;
-use fleet_proto::{Accel, Arch, CommandResult, CommandStatus, MachineId, TaskKind, TaskSpec};
+use fleet_proto::{
+    Accel, Arch, CommandResult, CommandStatus, MachineId, PlannedCommand, TaskKind, TaskSpec,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -483,6 +485,21 @@ pub fn command_timeout_s(estimate_s: f64, suite_timeout_s: u64, config: &SchedCo
     t.min(suite_timeout_s).max(1)
 }
 
+/// How much longer the harness waits for everything where the guest is
+/// emulated (`wait_scale` of its driver).
+const TCG_WAIT_SCALE: u64 = 3;
+
+/// The time limit the harness itself gives a command on a host with this
+/// accelerator. A shorter one would stop a run that is still in order.
+pub fn declared_limit_s(c: &PlannedCommand, accel: Option<Accel>) -> Option<u64> {
+    let scale = if accel == Some(Accel::Tcg) {
+        TCG_WAIT_SCALE
+    } else {
+        1
+    };
+    c.limit_s.map(|l| l.saturating_mul(scale))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +676,21 @@ mod tests {
         h.record("c", &hc("mac"), None, 100.0);
         let got = s.observe_command(&h, &cfg, &m("pi1"), SpeedClass::Host, "c", 200.0);
         assert!((got - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_emulated_guest_gets_three_times_the_declared_limit() {
+        let mut c = crate::testkit::cmd("host:long.py");
+        assert_eq!(declared_limit_s(&c, Some(Accel::Tcg)), None);
+        c.limit_s = Some(6000);
+        for (accel, want) in [
+            (None, 6000),
+            (Some(Accel::Kvm), 6000),
+            (Some(Accel::Hvf), 6000),
+            (Some(Accel::Tcg), 18_000),
+        ] {
+            assert_eq!(declared_limit_s(&c, accel), Some(want));
+        }
     }
 
     #[test]

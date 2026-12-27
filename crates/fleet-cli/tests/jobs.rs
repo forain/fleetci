@@ -250,6 +250,7 @@ fn result(spec: &TaskSpec, s: &Script, outcome: TaskOutcome) -> TaskResult {
                         not_applicable: (s.skips && *n == "t2").then(|| "aarch64 only".into()),
                         repeat: 1,
                         no_retry: false,
+                        limit_s: None,
                     })
                     .collect();
             }
