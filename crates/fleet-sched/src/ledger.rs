@@ -485,10 +485,12 @@ pub fn verdict_with_skips(
             }
         } else if failures > config.flaky_max_reruns || (c.no_retry && t.final_failures > 0) {
             CommandVerdict::Failed { failures }
-        } else if t.oks > 0 && failures == 0 {
+        } else if t.oks > 0 && failures + t.timeouts == 0 {
             CommandVerdict::Ok
         } else if t.oks > 0 {
-            CommandVerdict::FlakyOk { failures }
+            CommandVerdict::FlakyOk {
+                failures: failures + t.timeouts,
+            }
         } else if t.timeouts >= TIMEOUT_TRIES && t.unproven_oks == 0 {
             CommandVerdict::Failed {
                 failures: failures + t.unproven_failures,
@@ -1191,6 +1193,12 @@ mod tests {
         let v = judge(&names, &[stopped("t1", "m1"), stopped("t2", "m2")]);
         assert_eq!(v.commands["x"], CommandVerdict::Failed { failures: 2 });
         assert_eq!(v.replan, ["a", "z"], "no fault of theirs");
+
+        // It passed on the second try, on whichever machine: that is told.
+        let v = judge(&names, &[stopped("t1", "m1"), all("t2", "m2", &names, Ok)]);
+        assert_eq!(v.outcome, LedgerOutcome::Pass);
+        assert_eq!(v.commands["x"], CommandVerdict::FlakyOk { failures: 1 });
+        assert_eq!(v.flaky_ok, ["x"]);
 
         // A crash of its QEMU is not its time limit.
         let mut died = stopped("t1", "m1");

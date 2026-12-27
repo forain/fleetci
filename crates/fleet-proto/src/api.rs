@@ -437,11 +437,20 @@ impl LedgerRow {
             "ok" if runs > 1 => format!("all {runs} runs passed"),
             "flaky-ok" => {
                 let (failed, tries) = (self.failures(), self.tries());
-                each(if tries == failed + 1 {
+                let s = each(if tries == failed + 1 {
                     format!("passed on try {tries} of {tries}")
                 } else {
                     format!("passed {} of {tries} tries", tries - failed)
-                })
+                });
+                let limit = |a: &LedgerAttempt| {
+                    a.detail
+                        .clone()
+                        .filter(|d| d.starts_with(crate::OVER_LIMIT))
+                };
+                match self.attempts.iter().find_map(limit) {
+                    Some(d) => format!("{s}, {d} before"),
+                    None => s,
+                }
             }
             "failed" if !self.attempts.is_empty() => {
                 let s = format!("failed {} of {} tries", self.failures(), self.tries());
@@ -813,6 +822,10 @@ mod tests {
         }
         let mut stopped = try_(Timeout, 0);
         stopped.detail = Some(format!("{} of 9 s", crate::OVER_LIMIT));
+        assert_eq!(
+            row("flaky-ok", vec![stopped.clone(), try_(Ok, 0)]).story(),
+            "passed on try 2 of 2, ran into its time limit of 9 s before"
+        );
         assert_eq!(
             row("failed", vec![stopped.clone(), stopped]).story(),
             "failed 2 of 2 tries, the last ran into its time limit of 9 s"

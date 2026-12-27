@@ -1526,6 +1526,44 @@ async fn a_command_that_runs_out_of_time_twice_has_failed_and_the_limit_is_named
 }
 
 #[tokio::test]
+async fn a_pass_after_a_time_out_elsewhere_is_listed_as_flaky() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start(tmp.path()).await;
+    f.set_plan(&["t1", "t2"]);
+    let first: Arc<Mutex<Option<String>>> = Arc::default();
+    let on = first.clone();
+    f.set_hook(move |m, s, r| {
+        if s.kind == TaskKind::TestShard && s.commands.iter().any(|c| c.name == "t2") {
+            let mut on = on.lock().unwrap();
+            if on.is_none() {
+                *on = Some(m.to_string());
+                stop_at(r, "t2");
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let res = f.result(&job.id).await;
+    let flaky: Vec<&str> = res.flaky_ok.iter().map(|r| r.command.as_str()).collect();
+    assert_eq!(flaky, ["t2"]);
+    let row = &res.flaky_ok[0];
+    assert_eq!(
+        row.story(),
+        "passed on try 2 of 2, ran into its time limit of 1200 s before"
+    );
+    let hosts: Vec<String> = row
+        .attempts
+        .iter()
+        .map(|a| a.host.as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(Some(&hosts[0]), first.lock().unwrap().as_ref());
+    assert_ne!(hosts[0], hosts[1], "the second try went elsewhere");
+    assert_eq!((res.ledger.ok, res.ledger.flaky_ok), (1, 1));
+}
+
+#[tokio::test]
 async fn a_lane_shard_makes_room_for_the_queue_and_loses_no_try() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fleet_config(tmp.path());

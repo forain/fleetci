@@ -387,7 +387,7 @@ Then the **row of the command**:
 - *Ran into its time limit:* the worker stopped the command, or its whole task, when the time was
   over. It gets one more try, by itself and on another machine if there is one, because the machine
   may have stalled; this holds for `NO_RETRY` commands too. After the second time it has failed, and
-  the job's note names the limit and the machines. A test that needs
+  the job's note names the limit and the machines. If it passes, it is flaky-ok. A test that needs
   more time gets it in the harness's `HOST_TIMEOUTS` or `GUEST_TIMEOUTS`.
 - *Failed on one kind of machine only:* a timing assumption, or the machine. `fleet flakes` has the
   numbers per machine. If a test cannot work somewhere, a `[[skip]]` with a reason keeps it off that
