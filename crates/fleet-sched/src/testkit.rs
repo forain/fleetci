@@ -274,6 +274,7 @@ pub fn run_on(h: &mut HostState, t: &QueuedTask, elapsed: i64) {
     h.active.push(ActiveTask {
         may_stop: t.class == PriorityClass::Lane,
         extra: false,
+        kept: false,
         spec: t.spec.clone(),
         state: TaskState::Running,
         class: t.class,

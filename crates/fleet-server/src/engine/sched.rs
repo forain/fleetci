@@ -591,6 +591,8 @@ impl Core {
                         active.push(ActiveTask {
                             may_stop: may_stop(eng, j, t) || extra.contains(t.id()),
                             extra: extra.contains(t.id()),
+                            kept: super::base::class_of(j) == fleet_proto::PriorityClass::Soak
+                                && t.meta.stopped >= MAX_SOAK_STOPS,
                             spec: by_measure(eng, t),
                             state: t.state,
                             class: super::base::class_of(j),
@@ -1509,6 +1511,9 @@ impl Core {
 const DRAIN_GRACE_S: i64 = 180;
 /// A lane task is stopped for the merge queue at most this often.
 const MAX_STOPS: u32 = 2;
+/// Soak work gives way to everything else, but a long test on a machine that
+/// is often wanted would never end: after this many stops it keeps its place.
+const MAX_SOAK_STOPS: u32 = 4;
 
 /// The class of the job, or for a build or a transfer that of the most
 /// important job that waits for it: a lane run may have asked for the images

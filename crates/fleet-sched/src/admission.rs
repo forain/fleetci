@@ -661,6 +661,7 @@ mod tests {
         h.active.push(ActiveTask {
             may_stop: false,
             extra: false,
+            kept: false,
             spec: shard("l", Arch::Aarch64, &["y"]).spec,
             state: TaskState::Leased,
             class: fleet_proto::PriorityClass::Lane,
@@ -711,6 +712,7 @@ mod tests {
         h.active.push(ActiveTask {
             may_stop: false,
             extra: false,
+            kept: false,
             spec: leased,
             state: TaskState::Leased,
             class: fleet_proto::PriorityClass::Lane,

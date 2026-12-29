@@ -30,6 +30,10 @@ pub struct ActiveTask {
     /// wanted: the first to be stopped when somebody does.
     #[serde(default)]
     pub extra: bool,
+    /// Soak work that was stopped often enough: it keeps its place until it
+    /// ends.
+    #[serde(default)]
+    pub kept: bool,
 }
 
 /// An exclusive lease on a machine (quiet or device).

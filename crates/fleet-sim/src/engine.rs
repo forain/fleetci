@@ -868,6 +868,7 @@ impl Sim {
                 may_stop: self.jobs[t.job].input.kind == JobKind::LaneRun
                     && (t.stops < 2 || self.lane_extra.contains(&i)),
                 extra: self.lane_extra.contains(&i),
+                kept: self.jobs[t.job].input.kind == JobKind::Soak && t.stops >= 4,
                 spec,
                 state: if t.state == TState::Running {
                     TaskState::Running

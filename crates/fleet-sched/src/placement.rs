@@ -1054,8 +1054,9 @@ fn evaluate(
             });
         }
     }
-    let preemptible =
-        |t: &ActiveTask| t.class == PriorityClass::Soak && task.class > PriorityClass::Soak;
+    let preemptible = |t: &ActiveTask| {
+        t.class == PriorityClass::Soak && !t.kept && task.class > PriorityClass::Soak
+    };
 
     if runs_alone(spec, el.image) {
         // The host must be empty: what runs drains first, soak is stopped.
@@ -2494,6 +2495,16 @@ mod tests {
         let out = plan(&state(vec![p.clone(), pi2()], vec![lane.clone()]));
         assert_eq!(places(&out), [("lane", "pi2")]);
         assert!(out.preempted().is_empty());
+
+        // Stopped often enough: it keeps its place, and the other one goes.
+        let mut kept = p.clone();
+        kept.active[1].kept = true;
+        let out = plan(&state(vec![kept.clone()], vec![lane.clone()]));
+        let stopped: Vec<&str> = out.preempted().iter().map(|t| t.as_str()).collect();
+        assert_eq!(stopped, ["soak-b"]);
+        kept.active[0].kept = true;
+        let out = plan(&state(vec![kept], vec![lane.clone()]));
+        assert!(out.decisions.is_empty());
 
         // Mixed host: only the soak task is stopped, never the lane task.
         let mut mixed = pi1();
