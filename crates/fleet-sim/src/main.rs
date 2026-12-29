@@ -1,14 +1,10 @@
-//! `fleet-sim`: replay recorded history, or run a built-in scenario, against
-//! the scheduler and the merge queue, and print the reports.
+//! `fleet-sim`: run a built-in scenario, or a recorded stretch of a real fleet,
+//! against the scheduler and the merge queue, and print the reports.
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use fleet_proto::Arch;
-use fleet_sim::{
-    lane_arch_from_name, month_start, parse_batchq, parse_lanes, parse_runtests, Fault, FaultKind,
-    FleetModel, History, ParseReport, Report, Scenario, Sim, SimConfig, Workload,
-};
-use std::path::{Path, PathBuf};
+use fleet_sim::{Fault, FaultKind, FleetModel, Report, Scenario, SimConfig};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "fleet-sim", about = "Discrete-event simulator for FleetCI")]
@@ -45,28 +41,6 @@ struct Common {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Replay recorded history.
-    Replay {
-        /// The merge-queue ledger.
-        #[arg(long)]
-        batchq: Option<PathBuf>,
-        /// Lane histories. The architecture comes from the file name
-        /// (`a64`/`x64`), or from a prefix: `aarch64:<file>`.
-        #[arg(long, num_args = 1..)]
-        lanes: Vec<String>,
-        /// Runner logs: a directory (searched for `runtests-*.log`), a
-        /// file, or a glob (`*` within a path component, `**` across).
-        #[arg(long)]
-        runtests: Option<String>,
-        /// Leave the queue entries out of the replay.
-        #[arg(long)]
-        no_queue: bool,
-        /// Leave the lane runs out of the replay.
-        #[arg(long)]
-        no_lanes: bool,
-        #[command(flatten)]
-        common: Common,
-    },
     /// Replay a recorded stretch of a real fleet (see `night`): the rules up
     /// to 0.2.6, the merge queue first, and lane limits on top.
     Night {
@@ -89,48 +63,6 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
-}
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
-            walk(&p, out);
-        } else {
-            out.push(p);
-        }
-    }
-}
-
-/// The runner logs a `--runtests` argument names, in path order.
-fn runner_logs(arg: &str) -> Vec<PathBuf> {
-    let path = Path::new(arg);
-    let mut all = Vec::new();
-    if path.is_dir() {
-        walk(path, &mut all);
-        all.retain(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("runtests-") && n.ends_with(".log"))
-        });
-        return all;
-    }
-    if !arg.contains('*') && !arg.contains('?') {
-        return vec![path.to_path_buf()];
-    }
-    // Walk from the last directory before the first wildcard.
-    let fixed = arg.split(['*', '?']).next().unwrap_or("");
-    let root = match fixed.rfind('/') {
-        Some(i) => &fixed[..=i],
-        None => ".",
-    };
-    walk(Path::new(root), &mut all);
-    all.retain(|p| p.to_str().is_some_and(|s| fleet_queue::glob_match(arg, s)));
-    all
 }
 
 fn config(c: &Common) -> SimConfig {
@@ -161,80 +93,6 @@ fn print(report: &Report, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(report)?);
     } else {
         print!("{report}");
-    }
-    Ok(())
-}
-
-fn replay(
-    batchq: Option<PathBuf>,
-    lanes: Vec<String>,
-    runtests: Option<String>,
-    no_queue: bool,
-    no_lanes: bool,
-    common: Common,
-) -> Result<()> {
-    let mut history = History::default();
-    for arg in &lanes {
-        let (arch, path) = match arg.split_once(':') {
-            Some((a, p)) if a.parse::<Arch>().is_ok() => (a.parse::<Arch>().ok(), p),
-            _ => (None, arg.as_str()),
-        };
-        let arch = arch.or_else(|| {
-            Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(lane_arch_from_name)
-        });
-        let Some(arch) = arch else {
-            bail!("cannot tell the architecture of {path}: use aarch64:<file> or x86_64:<file>");
-        };
-        let text = std::fs::read(path).with_context(|| format!("reading {path}"))?;
-        history.merge(parse_lanes(&String::from_utf8_lossy(&text), arch));
-    }
-    if let Some(p) = &batchq {
-        // The ledger prints only the day of the month: anchor it on the
-        // month of the lane histories, which carry epoch seconds.
-        let anchor = history
-            .jobs
-            .iter()
-            .map(|j| j.arrival)
-            .max()
-            .map_or(0, month_start);
-        let text = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
-        history.merge(parse_batchq(&String::from_utf8_lossy(&text), anchor));
-    }
-    if let Some(arg) = &runtests {
-        let logs = runner_logs(arg);
-        if logs.is_empty() {
-            bail!("no runner logs match {arg}");
-        }
-        for p in logs {
-            if let Ok(bytes) = std::fs::read(&p) {
-                history.merge(parse_runtests(&String::from_utf8_lossy(&bytes)));
-            }
-        }
-    }
-    let fleet = fleet(&common)?.unwrap_or_default();
-    let cfg = config(&common);
-    let mut workload = Workload::from_history(&history, &fleet, cfg.seed);
-    if no_queue {
-        workload.entries.clear();
-    }
-    if no_lanes {
-        workload.jobs.clear();
-    }
-    let untested = workload.recorded.untested_entries;
-    let aborted = workload.recorded.aborted_jobs;
-    let (n_jobs, n_entries) = (workload.jobs.len(), workload.entries.len());
-    let mut sim = Sim::new(&fleet, workload, cfg);
-    sim.run();
-    let mut report = sim.report();
-    report.parsed = Some(ParseReport::of(&history));
-    print(&report, common.json)?;
-    if !common.json {
-        println!(
-            "replayed {n_jobs} lane runs and {n_entries} queue entries; left out: {untested} entries never tested, {aborted} aborted lane runs"
-        );
     }
     Ok(())
 }
@@ -327,14 +185,6 @@ fn scenario(name: &str, common: Common) -> Result<()> {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Replay {
-            batchq,
-            lanes,
-            runtests,
-            no_queue,
-            no_lanes,
-            common,
-        } => replay(batchq, lanes, runtests, no_queue, no_lanes, common),
         Cmd::Night {
             file,
             seeds,

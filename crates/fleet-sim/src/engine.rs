@@ -7,8 +7,8 @@
 //!   simulated seconds; a placed shard whose images are not on its host
 //!   holds its slot there while the host builds the key (non-Pi hosts) or
 //!   fetches it (Pis), one build per (host, key);
-//! - a running task ends after its true duration: the recorded seconds on
-//!   that host class, or the recorded seconds elsewhere scaled by the true
+//! - a running task ends after its true duration: the measured seconds on
+//!   that host class, or the measured seconds elsewhere scaled by the true
 //!   speeds, with seeded noise;
 //! - shard results go through [`fleet_sched::ledger::verdict`], the infra
 //!   retry policy and the flaky re-run rule;
@@ -19,8 +19,8 @@
 //! drawn in event order.
 
 use crate::fleet::{FleetModel, MachineModel};
-use crate::history::AvailKind;
 use crate::prng::{hash64, synth_sha, SplitMix64};
+use crate::workload::AvailKind;
 use crate::workload::{EntryInput, Fault, FaultKind, JobInput, Truth, Workload};
 use fleet_proto::*;
 use fleet_queue::{Action, Event, LaneMerge, MergeOutcome, NewEntry, Queue, QueueConfig, StageId};
@@ -58,7 +58,7 @@ pub struct SimConfig {
     /// With tasks waiting and nothing running or due for this long, the
     /// waiting jobs end as infra errors and the run stops.
     pub stall_limit_s: i64,
-    /// The scheduler starts with the recorded durations as its history.
+    /// The scheduler starts with the workload's durations as its history.
     pub seed_history: bool,
     /// What every build on an overflow builder is (it then takes that
     /// kind's seed from `sched.build_seeds`). `None`: its tree is unknown,
@@ -269,7 +269,6 @@ pub struct JobView {
     pub culprits: Vec<String>,
     /// Shards started per machine.
     pub shards_on: BTreeMap<String, u32>,
-    pub recorded_wall_s: Option<f64>,
     /// Ground truth: a planned command fails every time.
     pub truth_failing: bool,
     /// Ground truth: planned commands that never really ran and passed.
@@ -296,7 +295,6 @@ pub struct EntryView {
     pub bad: bool,
     pub arrival: Ts,
     pub merged: Option<Ts>,
-    pub recorded_merge: Option<Ts>,
     pub state: Option<EntryState>,
     pub strikes: u32,
     pub reason: Option<String>,
@@ -367,7 +365,6 @@ pub struct Sim {
     pub(crate) stalled: Vec<String>,
     /// Times nothing at all moved until the simulator gave up on what waits.
     pub standstills: u32,
-    pub(crate) recorded: crate::workload::Recorded,
 }
 
 fn shard_requirements(needs: &Needs, arch: Arch, pin: Option<MachineId>) -> Requirements {
@@ -530,7 +527,6 @@ impl Sim {
             queue_errors: 0,
             stalled: vec![],
             standstills: 0,
-            recorded: workload.recorded,
         };
         for (machine, sha, arch) in &workload.warm {
             if let Some(&h) = sim.host_ix.get(machine) {
@@ -2614,8 +2610,6 @@ impl Sim {
             flaky: BTreeMap::new(),
             sha: tip.0.clone(),
             priority: 0,
-            recorded_wall_s: None,
-            recorded_host: None,
             lane: None,
             cancel_at: None,
         };
@@ -2679,7 +2673,6 @@ impl Sim {
                     flaky_ok: j.flaky_ok,
                     culprits: j.culprits.clone(),
                     shards_on: j.shards_on.clone(),
-                    recorded_wall_s: j.input.recorded_wall_s,
                     truth_failing: !j.input.failing.is_empty(),
                     truth_missing: missing,
                 }
@@ -2701,7 +2694,6 @@ impl Sim {
                     bad: e.input.bad,
                     arrival: e.input.arrival,
                     merged: e.merged,
-                    recorded_merge: e.input.recorded_merge,
                     state: q.map(|q| q.state),
                     strikes: q.map_or(0, |q| q.strikes),
                     reason: q.and_then(|q| q.reason.clone()),

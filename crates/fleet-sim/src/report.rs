@@ -2,7 +2,6 @@
 //! finished [`Sim`]; tests assert on them and the binary prints them.
 
 use crate::engine::Sim;
-use crate::history::{History, ParseStats};
 use fleet_proto::{EntryState, JobKind, Verdict};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -71,7 +70,7 @@ impl IdleReport {
     }
 }
 
-/// Assertion (c): queue throughput against the recorded history.
+/// Assertion (c): queue throughput.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct QueueReport {
     pub entries: usize,
@@ -88,12 +87,6 @@ pub struct QueueReport {
     pub merges_per_day: f64,
     pub mean_add_to_merge_s: Option<f64>,
     pub mean_batch_s: Option<f64>,
-    pub recorded_merges: usize,
-    pub recorded_span_days: f64,
-    pub recorded_merges_per_day: f64,
-    pub recorded_mean_add_to_merge_s: Option<f64>,
-    pub recorded_batches: usize,
-    pub recorded_mean_batch_s: Option<f64>,
     pub paused: bool,
     pub pause_reason: Option<String>,
     pub alerts: Vec<String>,
@@ -119,19 +112,12 @@ pub struct MakespanRow {
     pub jobs: usize,
     pub mean_sim_s: f64,
     pub max_sim_s: f64,
-    /// Over the jobs with a recorded wall time.
-    pub compared: usize,
-    pub mean_recorded_s: Option<f64>,
-    pub mean_sim_of_compared_s: Option<f64>,
-    pub faster: usize,
-    pub slower: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct JobMakespan {
     pub job: String,
     pub sim_s: f64,
-    pub recorded_s: Option<f64>,
 }
 
 /// Report (d): utilisation per host and makespans.
@@ -143,62 +129,10 @@ pub struct UsageReport {
     pub jobs: Vec<JobMakespan>,
 }
 
-/// What the parsers recovered.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ParseReport {
-    pub batchq: ParseStats,
-    pub lanes: ParseStats,
-    pub runtests: ParseStats,
-    pub queue_entries: usize,
-    pub queue_entries_tested: usize,
-    pub batches: usize,
-    pub recorded_merges: usize,
-    pub failed_alone: u32,
-    pub conflicts: u64,
-    pub flaky_events: u64,
-    pub queue_stops: usize,
-    pub lane_runs: usize,
-    pub runner_logs: usize,
-    pub duration_samples: usize,
-    pub distinct_commands: usize,
-    pub plan_sizes: BTreeMap<String, usize>,
-}
-
-impl ParseReport {
-    pub fn of(h: &History) -> Self {
-        let mut names: Vec<&str> = h.samples.iter().map(|s| s.command.as_str()).collect();
-        names.sort_unstable();
-        names.dedup();
-        ParseReport {
-            batchq: h.batchq.clone(),
-            lanes: h.lanes.clone(),
-            runtests: h.runtests.clone(),
-            queue_entries: h.entries.len(),
-            queue_entries_tested: h.entries.iter().filter(|e| e.tested).count(),
-            batches: h.batches.len(),
-            recorded_merges: h.recorded_merges(),
-            failed_alone: h.entries.iter().map(|e| e.failed_alone).sum(),
-            conflicts: h.conflicts,
-            flaky_events: h.flaky_events,
-            queue_stops: h.queue_stops.len(),
-            lane_runs: h.jobs.len(),
-            runner_logs: h.runs.len(),
-            duration_samples: h.samples.len(),
-            distinct_commands: names.len(),
-            plan_sizes: h
-                .plans
-                .iter()
-                .map(|(a, p)| (a.as_str().to_string(), p.len()))
-                .collect(),
-        }
-    }
-}
-
 /// Everything one run reports.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Report {
     pub seed: u64,
-    pub parsed: Option<ParseReport>,
     pub verdicts: VerdictReport,
     pub idle: IdleReport,
     pub queue: QueueReport,
@@ -288,7 +222,6 @@ impl Sim {
         }
     }
 
-    /// (c) Queue throughput, simulated against recorded.
     /// Of every merged lane: seconds it waited, and when it merged.
     pub fn merge_waits(&self) -> Vec<(i64, i64)> {
         self.entries()
@@ -297,16 +230,12 @@ impl Sim {
             .collect()
     }
 
+    /// (c) Queue throughput.
     pub fn queue_report(&self) -> QueueReport {
         let entries = self.entries();
         let mut r = QueueReport {
             entries: entries.len(),
             batch_jobs: self.batch_jobs,
-            recorded_merges: self.recorded.merges,
-            recorded_span_days: self.recorded.span_s / 86_400.0,
-            recorded_mean_add_to_merge_s: self.recorded.mean_add_to_merge_s,
-            recorded_batches: self.recorded.batches,
-            recorded_mean_batch_s: self.recorded.mean_batch_total_s,
             paused: self.queue().is_paused(),
             pause_reason: self.queue().pause_reason().map(str::to_string),
             alerts: self.alerts.clone(),
@@ -337,9 +266,9 @@ impl Sim {
         if let (Some(a), Some(b)) = (first, last) {
             r.span_days = (b - a).max(0) as f64 / 86_400.0;
         }
-        let per_day = |n: usize, days: f64| if days > 0.0 { n as f64 / days } else { 0.0 };
-        r.merges_per_day = per_day(r.merged, r.span_days);
-        r.recorded_merges_per_day = per_day(r.recorded_merges, r.recorded_span_days);
+        if r.span_days > 0.0 {
+            r.merges_per_day = r.merged as f64 / r.span_days;
+        }
         let batch: Vec<f64> = self
             .jobs()
             .iter()
@@ -350,7 +279,7 @@ impl Sim {
         r
     }
 
-    /// (d) Utilisation per host and makespans against the recorded walls.
+    /// (d) Utilisation per host and makespans.
     pub fn usage_report(&self) -> UsageReport {
         let span_s = (self.end_time() - self.start_time()).max(1) as f64;
         let hosts = self
@@ -368,7 +297,7 @@ impl Sim {
                 },
             )
             .collect();
-        let mut by_kind: BTreeMap<String, (JobKind, Vec<(f64, Option<f64>)>)> = BTreeMap::new();
+        let mut by_kind: BTreeMap<String, (JobKind, Vec<f64>)> = BTreeMap::new();
         let mut jobs = Vec::new();
         for j in self.jobs() {
             let Some(done) = j.finished else { continue };
@@ -380,32 +309,18 @@ impl Sim {
                 .entry(format!("{:?}", j.kind))
                 .or_insert((j.kind, vec![]))
                 .1
-                .push((sim_s, j.recorded_wall_s));
+                .push(sim_s);
             if j.kind != JobKind::QueueBatch {
-                jobs.push(JobMakespan {
-                    job: j.name,
-                    sim_s,
-                    recorded_s: j.recorded_wall_s,
-                });
+                jobs.push(JobMakespan { job: j.name, sim_s });
             }
         }
         let makespan = by_kind
             .into_values()
-            .map(|(kind, v)| {
-                let sims: Vec<f64> = v.iter().map(|x| x.0).collect();
-                let both: Vec<(f64, f64)> =
-                    v.iter().filter_map(|(s, r)| r.map(|r| (*s, r))).collect();
-                MakespanRow {
-                    kind,
-                    jobs: v.len(),
-                    mean_sim_s: mean(&sims).unwrap_or(0.0),
-                    max_sim_s: sims.iter().copied().fold(0.0, f64::max),
-                    compared: both.len(),
-                    mean_recorded_s: mean(&both.iter().map(|b| b.1).collect::<Vec<_>>()),
-                    mean_sim_of_compared_s: mean(&both.iter().map(|b| b.0).collect::<Vec<_>>()),
-                    faster: both.iter().filter(|(s, r)| s < r).count(),
-                    slower: both.iter().filter(|(s, r)| s > r).count(),
-                }
+            .map(|(kind, sims)| MakespanRow {
+                kind,
+                jobs: sims.len(),
+                mean_sim_s: mean(&sims).unwrap_or(0.0),
+                max_sim_s: sims.iter().copied().fold(0.0, f64::max),
             })
             .collect();
         UsageReport {
@@ -420,7 +335,6 @@ impl Sim {
     pub fn report(&self) -> Report {
         Report {
             seed: self.cfg.seed,
-            parsed: None,
             verdicts: self.verdict_report(),
             idle: self.idle_report(),
             queue: self.queue_report(),
@@ -433,45 +347,8 @@ fn opt(x: Option<f64>) -> String {
     x.map_or("-".to_string(), |v| format!("{v:.0}"))
 }
 
-impl fmt::Display for ParseReport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "parsed history")?;
-        for (name, s) in [
-            ("queue ledger", &self.batchq),
-            ("lane histories", &self.lanes),
-            ("runner logs", &self.runtests),
-        ] {
-            writeln!(
-                f,
-                "  {name:<15} files {:>4}  lines {:>7}  used {:>7}  ignored {:>7}  unknown {:>6}",
-                s.files, s.lines, s.used, s.ignored, s.unknown
-            )?;
-        }
-        writeln!(
-            f,
-            "  queue: {} entries ({} tested), {} batches, {} merges, {} failed-alone, {} conflicts, {} flaky passes, {} stops",
-            self.queue_entries,
-            self.queue_entries_tested,
-            self.batches,
-            self.recorded_merges,
-            self.failed_alone,
-            self.conflicts,
-            self.flaky_events,
-            self.queue_stops
-        )?;
-        writeln!(
-            f,
-            "  lane runs: {}; runner logs with results: {}; samples: {} over {} commands; plan sizes: {:?}",
-            self.lane_runs, self.runner_logs, self.duration_samples, self.distinct_commands, self.plan_sizes
-        )
-    }
-}
-
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(p) = &self.parsed {
-            write!(f, "{p}")?;
-        }
         let v = &self.verdicts;
         writeln!(f, "(a) verdicts against ground truth (seed {})", self.seed)?;
         writeln!(
@@ -515,7 +392,7 @@ impl fmt::Display for Report {
             writeln!(f, "  given up as unplaceable: {}", i.stalled_jobs.len())?;
         }
         let q = &self.queue;
-        if q.entries > 0 || q.recorded_merges > 0 {
+        if q.entries > 0 {
             writeln!(f, "(c) merge queue")?;
             writeln!(
                 f,
@@ -527,16 +404,6 @@ impl fmt::Display for Report {
                 opt(q.mean_add_to_merge_s),
                 q.batch_jobs,
                 opt(q.mean_batch_s)
-            )?;
-            writeln!(
-                f,
-                "  recorded:  {} merged in {:.2} days = {:.1}/day; mean first-test-to-merge {} s; {} batches, mean {} s",
-                q.recorded_merges,
-                q.recorded_span_days,
-                q.recorded_merges_per_day,
-                opt(q.recorded_mean_add_to_merge_s),
-                q.recorded_batches,
-                opt(q.recorded_mean_batch_s)
             )?;
             writeln!(
                 f,
@@ -577,16 +444,8 @@ impl fmt::Display for Report {
         for m in &u.makespan {
             writeln!(
                 f,
-                "  makespan {:?}: {} jobs, mean {:.0} s, max {:.0} s; vs recorded wall on {}: sim {} s, recorded {} s ({} faster, {} slower)",
-                m.kind,
-                m.jobs,
-                m.mean_sim_s,
-                m.max_sim_s,
-                m.compared,
-                opt(m.mean_sim_of_compared_s),
-                opt(m.mean_recorded_s),
-                m.faster,
-                m.slower
+                "  makespan {:?}: {} jobs, mean {:.0} s, max {:.0} s",
+                m.kind, m.jobs, m.mean_sim_s, m.max_sim_s
             )?;
         }
         Ok(())

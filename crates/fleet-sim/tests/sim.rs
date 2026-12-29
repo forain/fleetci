@@ -4,8 +4,7 @@ use fleet_proto::{Arch, JobKind, Verdict};
 use fleet_sim::scenario::{MAC_BUSY_ARRIVAL_S, MAC_HOLD_S};
 use fleet_sim::workload::command;
 use fleet_sim::{
-    parse_batchq, parse_lanes, parse_runtests, Fault, FaultKind, FleetModel, JobInput, Scenario,
-    Sim, SimConfig, Truth, Workload,
+    Fault, FaultKind, FleetModel, JobInput, Scenario, Sim, SimConfig, Truth, Workload,
 };
 
 fn run_faults(faults: Vec<Fault>, seed: u64) -> Sim {
@@ -238,63 +237,6 @@ fn availability_events_cost_time_but_no_verdict() {
     assert_eq!((s.check)(&sim), Vec::<String>::new());
 }
 
-/// The whole path on synthetic logs in the three recorded formats.
-#[test]
-fn replay_of_synthetic_history() {
-    let mut h = parse_lanes("1300400 mac 400 2\n1300900 pi:pi1 300 1\n", Arch::Aarch64);
-    h.merge(parse_lanes("1300700 desk 372\n", Arch::X86_64));
-    h.merge(parse_batchq(
-        "\
-16-01:00 testing [one two ] on 11111111 -> 22222222
-16-01:40 MERGED [one two ] main=22222222 (tested x86_64+aarch64)
-16-01:40 timing: build x86 120s a64 100s; tests x86 600s/2 shards a64 500s/2 shards; total 2400s
-16-01:41 testing [three four ] on 22222222 -> 33333333
-16-02:20 batch of 2 failed, splitting
-16-02:21 testing [three ] on 22222222 -> 44444444
-16-03:00 FAILED alone: three abcd1234 (1 of 2)
-16-03:01 testing [four ] on 22222222 -> 55555555
-16-03:40 MERGED [four ] main=55555555 (tested x86_64+aarch64)
-16-03:41 testing [three ] on 55555555 -> 66666666
-16-04:20 FAILED alone: three abcd1234 (2 of 2)
-16-04:20 skip three abcd1234: 2 strikes
-",
-        0,
-    ));
-    for (arch, accel) in [("aarch64", "hvf"), ("x86_64", "kvm")] {
-        let mut log = format!("runtests: arch={arch} accel={accel} shards=2\n");
-        for i in 0..8 {
-            log += &format!("=== /bin/test{i}: RC=0 [ok, {}.5s] fails=0\n", 20 + i);
-        }
-        log += "boots failed: 0/2; overall: PASS\nruntests rc=0 90s\n";
-        h.merge(parse_runtests(&log));
-    }
-    assert_eq!(h.batchq.unknown + h.lanes.unknown + h.runtests.unknown, 0);
-    let fleet = FleetModel::default();
-    let w = Workload::from_history(&h, &fleet, 1);
-    assert_eq!((w.jobs.len(), w.entries.len()), (3, 4));
-    assert_eq!(w.recorded.merges, 3);
-    let mut sim = Sim::new(&fleet, w, SimConfig::default());
-    sim.run();
-    let r = sim.report();
-    assert!(r.verdicts.ok(), "{:?}", r.verdicts);
-    assert_eq!(r.verdicts.unfinished, 0);
-    assert_eq!(r.queue.merged, 3);
-    assert_eq!(r.queue.culprits, ["three"]);
-    assert_eq!(r.queue.recorded_merges, 3);
-    assert!(r.queue.recorded_merges_per_day > 0.0);
-    let lanes = r
-        .usage
-        .makespan
-        .iter()
-        .find(|m| m.kind == JobKind::LaneRun)
-        .unwrap();
-    assert_eq!((lanes.jobs, lanes.compared), (3, 3));
-    assert!(r.usage.hosts.iter().any(|h| h.shards > 0));
-    // The report prints.
-    let text = r.to_string();
-    assert!(text.contains("(a) verdicts") && text.contains("(c) merge queue"));
-}
-
 fn one_aarch64_job() -> Workload {
     let mut w = Workload {
         truth: Truth::new(30.0),
@@ -304,7 +246,7 @@ fn one_aarch64_job() -> Workload {
     for n in &names {
         w.truth
             .set(n, Arch::Aarch64, "mac", fleet_proto::Accel::Hvf, 200.0);
-        w.samples.push(fleet_sim::history::DurationSample {
+        w.samples.push(fleet_sim::DurationSample {
             command: n.clone(),
             arch: Arch::Aarch64,
             accel: fleet_proto::Accel::Hvf,

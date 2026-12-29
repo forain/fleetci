@@ -2,9 +2,9 @@
 
 use crate::engine::{Sim, SimConfig};
 use crate::fleet::FleetModel;
-use crate::history::{AvailEvent, AvailKind, DurationSample};
 use crate::prng::synth_sha;
 use crate::workload::{command, EntryInput, JobInput, Truth, Workload};
+use crate::workload::{AvailEvent, AvailKind, DurationSample};
 use fleet_proto::{Accel, Arch, JobKind, Verdict};
 
 /// A scenario: a fleet, a workload, and what must hold afterwards.
@@ -251,7 +251,6 @@ fn queue_culprit() -> Scenario {
             lane,
             arrival: i,
             bad: i == 5,
-            recorded_merge: None,
         });
     }
     Scenario {
@@ -373,7 +372,6 @@ pub fn queue_exclusives(before: bool) -> Scenario {
             lane,
             arrival: 1800 + i * 600,
             bad: false,
-            recorded_merge: None,
         });
     }
     let tests = names("t", 50);

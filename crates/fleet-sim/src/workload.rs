@@ -1,9 +1,7 @@
 //! What a simulation runs: jobs, queue entries, the true durations, and
 //! the faults to inject.
 
-use crate::fleet::FleetModel;
-use crate::history::{AvailEvent, DurationSample, History, RecordedOutcome};
-use crate::prng::{synth_sha, SplitMix64};
+use crate::prng::synth_sha;
 use fleet_proto::{Accel, Arch, JobKind, PlannedCommand, Ts};
 use fleet_sched::median;
 use serde::{Deserialize, Serialize};
@@ -28,6 +26,43 @@ pub fn command(name: &str) -> PlannedCommand {
     }
 }
 
+/// One measured run of a command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DurationSample {
+    pub command: String,
+    pub arch: Arch,
+    pub accel: Accel,
+    /// The host class of the machine that ran it.
+    pub class: String,
+    pub seconds: f64,
+    pub ok: bool,
+}
+
+/// What happens to a machine for a while.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AvailKind {
+    /// A health stall: the machine carries the unhealthy flag, takes nothing
+    /// new, and what runs goes on.
+    Stall,
+    /// The machine is offline; what ran there is lost.
+    Outage,
+    /// Booted into the device OS for a device job; what ran there is lost.
+    Away,
+    /// A perf job holds a quiet lease: nothing new starts.
+    Quiet,
+}
+
+/// A machine availability event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailEvent {
+    pub machine: String,
+    pub kind: AvailKind,
+    /// Seconds after the start of the simulation.
+    pub start_s: i64,
+    pub duration_s: i64,
+}
+
 /// One job to simulate, with its ground truth.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobInput {
@@ -47,8 +82,6 @@ pub struct JobInput {
     /// A synthetic full sha; jobs with the same sha share builds.
     pub sha: String,
     pub priority: i32,
-    pub recorded_wall_s: Option<f64>,
-    pub recorded_host: Option<String>,
     /// The lane the job is for.
     #[serde(default)]
     pub lane: Option<String>,
@@ -72,8 +105,6 @@ impl JobInput {
             flaky: BTreeMap::new(),
             sha: synth_sha(name),
             priority: 0,
-            recorded_wall_s: None,
-            recorded_host: None,
             lane: None,
             cancel_at: None,
         }
@@ -89,7 +120,6 @@ pub struct EntryInput {
     pub arrival: Ts,
     /// Ground truth: a batch that holds this entry fails.
     pub bad: bool,
-    pub recorded_merge: Option<Ts>,
 }
 
 /// True seconds per command and host class.
@@ -120,7 +150,7 @@ impl Truth {
     }
 
     /// True seconds of `command` on a host of `class` with speed `factor`:
-    /// the recorded seconds on that class where known, else the recorded
+    /// the measured seconds on that class where known, else the measured
     /// seconds elsewhere scaled by the speeds, else the default divided by
     /// the speed. `class_factor` gives the true speed of another class.
     pub fn seconds(
@@ -150,21 +180,6 @@ impl Truth {
     }
 }
 
-/// What the recorded history achieved, for comparison.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Recorded {
-    pub merges: usize,
-    pub span_s: f64,
-    pub mean_add_to_merge_s: Option<f64>,
-    pub batches: usize,
-    pub mean_batch_total_s: Option<f64>,
-    /// Entries the ledger mentions that were never part of a tested batch;
-    /// they are not simulated.
-    pub untested_entries: usize,
-    /// Lane runs too short to be real runs; they are not simulated.
-    pub aborted_jobs: usize,
-}
-
 /// Everything one simulation runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Workload {
@@ -182,15 +197,6 @@ pub struct Workload {
     /// Image sets already on a machine: (machine, sha, arch).
     pub warm: Vec<(String, String, Arch)>,
     pub availability: Vec<AvailEvent>,
-    pub recorded: Recorded,
-}
-
-fn mean(xs: &[f64]) -> Option<f64> {
-    if xs.is_empty() {
-        None
-    } else {
-        Some(xs.iter().sum::<f64>() / xs.len() as f64)
-    }
 }
 
 impl Workload {
@@ -202,127 +208,6 @@ impl Workload {
             .chain(self.entries.iter().map(|e| e.arrival))
             .min()
             .unwrap_or(0)
-    }
-
-    /// Builds the workload a recorded history describes.
-    ///
-    /// - Lane runs become lane jobs of as many commands as the history says
-    ///   (4 where it does not), drawn from the recorded command list.
-    /// - Each tested queue entry becomes an entry that arrives at its first
-    ///   mention; it is bad when it failed alone and never merged.
-    /// - A queue batch job runs the whole recorded command list on both
-    ///   architectures.
-    pub fn from_history(h: &History, fleet: &FleetModel, seed: u64) -> Self {
-        let mut rng = SplitMix64::new(seed ^ 0x5eed_0f_a_10ad);
-        let mut w = Workload {
-            truth: Truth::new(30.0),
-            ..Default::default()
-        };
-        // True seconds: the median per (command, arch, class, accel).
-        let mut by: BTreeMap<(String, Arch, String, Accel), Vec<f64>> = BTreeMap::new();
-        for s in h.samples.iter().filter(|s| s.ok) {
-            by.entry((s.command.clone(), s.arch, s.class.clone(), s.accel))
-                .or_default()
-                .push(s.seconds);
-        }
-        for ((cmd, arch, class, accel), secs) in &by {
-            if let Some(m) = median(secs) {
-                w.truth.set(cmd, *arch, class, *accel, m);
-            }
-        }
-        w.samples = h.samples.iter().filter(|s| s.ok).cloned().collect();
-        // Cold builds: cache hits take a second or two and say nothing.
-        let cold =
-            |xs: Vec<f64>| median(&xs.into_iter().filter(|s| *s >= 30.0).collect::<Vec<_>>());
-        if let Some(s) = cold(h.batches.iter().filter_map(|b| b.build_x86_s).collect()) {
-            w.truth.build_s.insert(Arch::X86_64, s);
-        }
-        if let Some(s) = cold(h.batches.iter().filter_map(|b| b.build_a64_s).collect()) {
-            w.truth.build_s.insert(Arch::Aarch64, s);
-        }
-        // The command pools.
-        let fallback: Vec<String> = h
-            .plans
-            .values()
-            .max_by_key(|p| p.len())
-            .cloned()
-            .unwrap_or_else(|| (0..40).map(|i| format!("suite-{i:02}")).collect());
-        for arch in Arch::ALL {
-            let names = h.plans.get(&arch).unwrap_or(&fallback);
-            w.queue_commands
-                .insert(arch, names.iter().map(|n| command(n)).collect());
-        }
-        // Lane runs.
-        for (i, j) in h.jobs.iter().enumerate() {
-            if j.wall_s < 5.0 {
-                w.recorded.aborted_jobs += 1;
-                continue;
-            }
-            let pool = &w.queue_commands[&j.arch];
-            let n = (j.suites.unwrap_or(4).max(1) as usize).min(pool.len());
-            let mut picked: BTreeSet<usize> = BTreeSet::new();
-            while picked.len() < n {
-                picked.insert(rng.below(pool.len()));
-            }
-            let name = format!("lane-{}-{i:04}", j.arch.as_str());
-            w.jobs.push(JobInput {
-                sha: synth_sha(&name),
-                name,
-                arrival: j.arrival,
-                kind: JobKind::LaneRun,
-                arches: vec![j.arch],
-                commands: [(j.arch, picked.iter().map(|&k| pool[k].clone()).collect())].into(),
-                exclusive: BTreeSet::new(),
-                failing: BTreeSet::new(),
-                flaky: BTreeMap::new(),
-                priority: 0,
-                recorded_wall_s: Some(j.wall_s),
-                recorded_host: j.host.clone(),
-                lane: None,
-                cancel_at: None,
-            });
-        }
-        // Queue entries.
-        let mut waits = Vec::new();
-        for (i, e) in h.entries.iter().enumerate() {
-            if !e.tested {
-                w.recorded.untested_entries += 1;
-                continue;
-            }
-            if let Some(m) = e.merged_at {
-                waits.push((m - e.arrival) as f64);
-            }
-            w.entries.push(EntryInput {
-                lane: e.lane.clone(),
-                sha: synth_sha(&format!("{}#{i}", e.lane)),
-                arrival: e.arrival,
-                bad: e.outcome == RecordedOutcome::Failed,
-                recorded_merge: e.merged_at,
-            });
-        }
-        w.entries.sort_by(|a, b| a.arrival.cmp(&b.arrival));
-        w.recorded.merges = waits.len();
-        w.recorded.mean_add_to_merge_s = mean(&waits);
-        let first = w.entries.first().map(|e| e.arrival);
-        let last = h
-            .entries
-            .iter()
-            .filter_map(|e| e.merged_at.or(e.removed_at))
-            .chain(h.batches.iter().map(|b| b.start))
-            .max();
-        if let (Some(a), Some(b)) = (first, last) {
-            w.recorded.span_s = (b - a).max(0) as f64;
-        }
-        w.recorded.batches = h.batches.len();
-        w.recorded.mean_batch_total_s = mean(
-            &h.batches
-                .iter()
-                .filter_map(|b| b.total_s)
-                .collect::<Vec<_>>(),
-        );
-        w.availability = h.availability.clone();
-        w.availability.extend(fleet.availability.iter().cloned());
-        w
     }
 }
 
@@ -463,7 +348,6 @@ impl std::str::FromStr for Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{parse_batchq, parse_lanes, parse_runtests};
 
     #[test]
     fn fault_text_form() {
@@ -487,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn truth_prefers_the_recorded_class() {
+    fn truth_prefers_the_measured_class() {
         let mut t = Truth::new(30.0);
         t.set("c", Arch::Aarch64, "mac", Accel::Hvf, 10.0);
         let speed = |class: &str, _: Accel| if class == "mac" { 1.0 } else { 0.5 };
@@ -506,51 +390,5 @@ mod tests {
             60.0
         );
         assert_eq!(t.build_seconds(Arch::X86_64), 450.0);
-    }
-
-    #[test]
-    fn workload_from_synthetic_history() {
-        let mut h = parse_batchq(
-            "\
-03-10:00 testing [good bad ] on 11111111 -> 22222222
-03-10:30 timing: build x86 300s a64 250s; tests x86 900s/3 shards a64 800s/3 shards; total 1800s
-03-10:30 batch of 2 failed, splitting
-03-10:31 testing [good ] on 11111111 -> 33333333
-03-11:00 MERGED [good ] main=33333333 (tested x86_64+aarch64)
-03-11:01 testing [bad ] on 33333333 -> 44444444
-03-11:30 FAILED alone: bad abcdef01 (1 of 2)
-03-11:31 skip ghost 0123abcd: branch lane/ghost missing
-",
-            1_000_000,
-        );
-        h.merge(parse_lanes(
-            "1300000 mac 100 2\n1300100 mac 1 2\n",
-            Arch::Aarch64,
-        ));
-        h.merge(parse_runtests(
-            "runtests: arch=aarch64 accel=hvf shards=2\n=== /bin/a: RC=0 [ok, 5.0s] fails=0\n=== /bin/b: RC=0 [ok, 7.0s] fails=0\n=== /bin/c: RC=1 [ok, 9.0s] fails=1 x\n",
-        ));
-        let w = Workload::from_history(&h, &FleetModel::default(), 1);
-        assert_eq!(w.entries.len(), 2);
-        assert_eq!(w.recorded.untested_entries, 1);
-        let bad = w.entries.iter().find(|e| e.lane == "bad").unwrap();
-        assert!(bad.bad && bad.recorded_merge.is_none());
-        let good = w.entries.iter().find(|e| e.lane == "good").unwrap();
-        assert!(!good.bad);
-        assert_eq!(w.recorded.merges, 1);
-        assert_eq!(w.recorded.mean_add_to_merge_s, Some(3600.0));
-        assert_eq!(w.recorded.mean_batch_total_s, Some(1800.0));
-        assert_eq!(w.truth.build_seconds(Arch::X86_64), 300.0);
-        assert_eq!(w.truth.build_seconds(Arch::Aarch64), 250.0);
-        // One real lane run, one aborted.
-        assert_eq!(w.jobs.len(), 1);
-        assert_eq!(w.recorded.aborted_jobs, 1);
-        assert_eq!(w.jobs[0].commands[&Arch::Aarch64].len(), 2);
-        assert_eq!(w.jobs[0].recorded_wall_s, Some(100.0));
-        // x86_64 has no recorded list of its own: it borrows the other.
-        assert_eq!(w.queue_commands[&Arch::X86_64].len(), 3);
-        // Only passing runs are duration truth.
-        assert_eq!(w.samples.len(), 2);
-        assert_eq!(w.start(), 1_000_000 + 2 * 86_400 + 10 * 3600);
     }
 }

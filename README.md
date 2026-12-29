@@ -134,7 +134,7 @@ a network you trust.
 | `fleet-delta` | Block-level image differences |
 | `fleet-perf` | Numbers of speed tests: reading them, statistics, the gate |
 | `fleet-proto` | Types shared by all of them |
-| `fleet-sim` | Replays recorded history against the scheduler |
+| `fleet-sim` | Simulates the fleet against the scheduler and the merge queue |
 
 `cargo test --workspace` runs everything; no machine or QEMU is needed.
 

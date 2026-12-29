@@ -5,7 +5,7 @@
 //! really is. The scheduler under test starts from its own seed table and
 //! has to learn the rest from the results it is fed.
 
-use crate::history::AvailEvent;
+use crate::workload::AvailEvent;
 use anyhow::{bail, Context, Result};
 use fleet_proto::{Accel, Arch, GuestCap, MachineTag};
 use serde::{Deserialize, Serialize};
@@ -332,7 +332,7 @@ impl FleetModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::AvailKind;
+    use crate::workload::AvailKind;
 
     #[test]
     fn default_is_the_design_fleet() {

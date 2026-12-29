@@ -6,7 +6,7 @@
 
 use crate::engine::{Needs, Sim, SimConfig};
 use crate::fleet::{FleetModel, MachineModel};
-use crate::history::DurationSample;
+use crate::workload::DurationSample;
 use crate::workload::{EntryInput, JobInput, Truth, Workload};
 use fleet_proto::{Accel, Arch, PlannedCommand, Ts};
 use serde::{Deserialize, Serialize};
