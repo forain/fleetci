@@ -19,8 +19,8 @@ use fleet_proto::{
     TaskState, Ts, Verdict,
 };
 use fleet_sched::{
-    command_timeout_s, declared_limit_s, ActiveTask, Decision, Estimator, HeldLease, HostState,
-    ImageSource, LocalArtifact, QueuedTask, SchedState, SpeedClass, WaitingBuild,
+    asked_seconds, command_timeout_s, declared_limit_s, ActiveTask, Decision, Estimator, HeldLease,
+    HostState, ImageSource, LocalArtifact, QueuedTask, SchedState, SpeedClass, WaitingBuild,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1070,10 +1070,15 @@ impl Core {
                 // What the harness declares is no guess: no cap cuts it.
                 let declared = declared_limit_s(c, accel);
                 limit = limit.max(declared.unwrap_or(0));
+                // Nor is the time the command is told to run for.
+                let asked = asked_seconds(&c.name);
+                if asked > 0.0 {
+                    limit = limit.max((asked + cfg.timeout_slack_s) as u64);
+                }
                 // The worker applies the limit to each run.
                 let all = limit.saturating_mul(c.repeat.max(1).into());
                 sum = sum.saturating_add(all);
-                let part = if declared.is_some() {
+                let part = if declared.is_some() || asked > 0.0 {
                     &mut own
                 } else {
                     &mut others

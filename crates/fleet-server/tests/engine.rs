@@ -1630,7 +1630,7 @@ async fn a_limit_that_the_harness_declares_is_never_cut() {
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let f = Fleet::start_with(tmp.path(), fleet_config(tmp.path()), &["desktop"], T0).await;
-        f.set_plan(&["host:long.py --minutes 60", "t1"]);
+        f.set_plan(&["host:long.py --rounds 21", "t1"]);
         f.set_hook(move |_, s, r| {
             if s.kind == TaskKind::Plan {
                 r.planned[0].limit_s = declared;
@@ -1642,7 +1642,7 @@ async fn a_limit_that_the_harness_declares_is_never_cut() {
         let shards = f.offers_of(&job.id, TaskKind::TestShard);
         assert_eq!(shards.len(), 1, "{:?}", f.offer_log());
         let s = &shards[0].1;
-        assert_eq!(s.command_timeouts["host:long.py --minutes 60"], command);
+        assert_eq!(s.command_timeouts["host:long.py --rounds 21"], command);
         assert_eq!(s.command_timeouts["t1"], 1080);
         assert_eq!(s.timeout_s, task, "{declared:?}");
     }
@@ -2218,4 +2218,24 @@ async fn new_and_changed_guest_commands_run_alone_in_a_lane_run() {
     let g = groups(&f, &job.id);
     assert!(g["/bin/prog -x"].starts_with("alone-"), "the first one");
     assert_eq!(g["/bin/new /tmp/dir"], "suite", "no more than that");
+}
+
+/// A command that is told to run for an hour gets more than an hour, also the
+/// first time, and also above the suite's cap.
+#[tokio::test]
+async fn a_command_gets_the_time_it_is_told_to_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start_with(tmp.path(), fleet_config(tmp.path()), &["desktop"], T0).await;
+    f.set_plan(&["host:long.py --minutes 600", "t1"]);
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    f.finished(&job.id).await;
+    let shards = f.offers_of(&job.id, TaskKind::TestShard);
+    let limits: Vec<_> = shards
+        .iter()
+        .flat_map(|s| s.1.command_timeouts.clone())
+        .collect();
+    let of = |name: &str| limits.iter().find(|l| l.0 == name).map(|l| l.1);
+    assert_eq!(of("host:long.py --minutes 600"), Some(36_000 + 900));
+    assert_eq!(of("t1"), Some(1080));
+    assert!(shards.iter().any(|s| s.1.timeout_s > 36_900));
 }

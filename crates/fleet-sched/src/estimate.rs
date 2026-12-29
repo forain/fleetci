@@ -348,7 +348,7 @@ impl<'a> Estimator<'a> {
             class,
             accel,
             speed_class,
-            self.config.default_command_s,
+            self.config.default_command_s.max(asked_seconds(name)),
         )
     }
 
@@ -468,6 +468,24 @@ pub fn task_history_name(spec: &TaskSpec) -> String {
     format!("task:{kind}:{}", spec.requirements.arch.as_str())
 }
 
+/// The seconds a command is told to run for: `--minutes 60` is an hour. Such a
+/// command has no history the first time, and the default would stop it long
+/// before its end. 0 where it names no time.
+pub fn asked_seconds(name: &str) -> f64 {
+    let mut words = name.split_whitespace();
+    while let Some(w) = words.next() {
+        let n = match w.strip_prefix("--minutes") {
+            Some("") => words.next(),
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        if let Some(n) = n.and_then(|n| n.parse::<u32>().ok()) {
+            return f64::from(n) * 60.0;
+        }
+    }
+    0.0
+}
+
 /// Per-command timeout (7.4): 3 x estimate + 900 s, capped by the suite's
 /// own timeout. Never zero.
 pub fn command_timeout_s(estimate_s: f64, suite_timeout_s: u64, config: &SchedConfig) -> u64 {
@@ -524,6 +542,14 @@ mod tests {
         for (xs, want) in cases {
             assert_eq!(median(xs), *want, "{xs:?}");
         }
+    }
+
+    #[test]
+    fn a_command_that_names_its_time_gets_it() {
+        assert_eq!(asked_seconds("host:soak.py --minutes 60"), 3600.0);
+        assert_eq!(asked_seconds("host:soak.py --minutes=5 x"), 300.0);
+        assert_eq!(asked_seconds("host:soak.py --rounds 21"), 0.0);
+        assert_eq!(asked_seconds("host:soak.py --minutes"), 0.0);
     }
 
     #[test]
