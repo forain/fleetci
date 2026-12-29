@@ -253,7 +253,7 @@ pub enum ImagePolicy {
     /// The host tests only images it built itself.
     BuildHere,
     /// The host may be sent images. Only honoured where the machine policy
-    /// has `receives_images` (the Pis).
+    /// has `receives_images`.
     MayReceive,
     /// The task uses no images (cargo check, manifest compare).
     NoImages,
@@ -373,7 +373,7 @@ pub struct TaskSpec {
     /// 1 for the first attempt.
     pub attempt: u32,
     /// `Build` tasks: upload the finished artifact to the server's store,
-    /// because a Pi will fetch it. Never set for hosts' own test images.
+    /// because a machine that receives images will fetch it. Never set for hosts' own test images.
     #[serde(default)]
     pub upload: bool,
     /// `PerfRun` tasks: what is measured.

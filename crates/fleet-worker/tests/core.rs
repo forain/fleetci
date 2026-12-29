@@ -126,6 +126,7 @@ impl Harness {
             farm_roots: vec![self.farm.to_str().unwrap().to_string()],
             protected_paths: vec![],
             never_reboot: false,
+            speed_first: false,
         }
     }
 

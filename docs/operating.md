@@ -138,7 +138,16 @@ Steps:
    `max_guests` says.
 
 A machine that may not build but tests (`receives_images = true`) gets its images from the server;
-later ones as differences.
+later ones as differences. That needs an online builder of its architecture. Set `transfer_s`, and
+`max_parallel_builds = 0`, and leave out the `builder-*` role.
+
+**Changing a machine from building to receiving** needs a restart of the server only: the
+worker gets its new policy when it connects again. Nothing has to be cancelled. A speed test that
+measures goes on, and one that has both images there uses them; builds that waited for this machine
+are cancelled and made by another builder. A placement control that had yet to be built there is
+left out, and the result says so.
+
+**A machine mainly for speed tests:** set `speed_first = true` in its `[machines.policy]`.
 
 **Removing one:** drain it, wait until it is empty, stop its worker, delete its `[[machines]]`
 entry and restart the server. Its certificate stays valid as such, but a name that is not in

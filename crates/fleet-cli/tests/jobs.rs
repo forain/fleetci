@@ -345,6 +345,7 @@ async fn rig_with(tweak: impl FnOnce(&mut ServerConfig)) -> Rig {
             farm_roots: vec!["/farm/desktop".into()],
             protected_paths: vec![],
             never_reboot: false,
+            speed_first: false,
         },
         class: None,
         transfer_s: None,

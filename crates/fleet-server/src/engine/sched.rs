@@ -6,7 +6,7 @@
 //!
 //! A test shard needs its host's own build, so a shard the scheduler places
 //! on a host without the image is *bound* to that host while a `Build` (or,
-//! on a Pi, a `FetchArtifact`) runs there. Bound shards are looked at again
+//! on one that receives images, a `FetchArtifact`) runs there. Bound shards are looked at again
 //! in a second pass each tick and move to another host when that gives an
 //! earlier estimated finish (7.2.5).
 
@@ -1230,7 +1230,7 @@ impl Core {
         self.add_task(eng, b).await
     }
 
-    /// The fetch of the shard's key onto a Pi, and the uploading build it
+    /// The fetch of the shard's key onto a machine that receives images, and the uploading build it
     /// needs when the store does not hold the artifact yet.
     async fn ensure_fetch(
         &self,

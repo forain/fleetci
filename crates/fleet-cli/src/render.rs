@@ -233,12 +233,13 @@ pub fn machine_detail(m: &MachineView, now: Ts) -> String {
     kv(
         "policy",
         format!(
-            "max_guests={} max_builds={} disk_floor={}G receives_images={} never_reboot={}",
+            "max_guests={} max_builds={} disk_floor={}G receives_images={} never_reboot={} speed_first={}",
             m.policy.max_guests,
             m.policy.max_parallel_builds,
             m.policy.disk_floor_gb,
             m.policy.receives_images,
-            m.policy.never_reboot
+            m.policy.never_reboot,
+            m.policy.speed_first
         ),
     );
     if let Some(s) = &m.snapshot {

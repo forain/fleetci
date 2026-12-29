@@ -22,7 +22,7 @@ pub enum ImageSource {
     Local,
     /// The host has to build the key itself first (policy 4.3).
     BuildHere,
-    /// The host receives the image set (the Pis only).
+    /// The host receives the image set (`receives_images`).
     Transfer,
 }
 
@@ -179,7 +179,7 @@ pub fn eligible(
     skips: &SkipLists,
     now: Ts,
 ) -> Result<Eligible, Ineligible> {
-    check(task, host, skips, now, false)
+    check(task, host, skips, now, Leases::Count)
 }
 
 /// [`eligible`] for a host that empties for shards that run alone, or runs
@@ -191,7 +191,27 @@ pub(crate) fn eligible_beside_drain(
     skips: &SkipLists,
     now: Ts,
 ) -> Result<Eligible, Ineligible> {
-    check(task, host, skips, now, true)
+    check(task, host, skips, now, Leases::BesideDrain)
+}
+
+/// [`eligible`] once whatever has the host for itself now is over.
+pub(crate) fn eligible_once_free(
+    task: &QueuedTask,
+    host: &HostState,
+    skips: &SkipLists,
+    now: Ts,
+) -> Result<Eligible, Ineligible> {
+    check(task, host, skips, now, Leases::Ignore)
+}
+
+/// What [`check`] makes of leases and of tasks that have the host for
+/// themselves.
+#[derive(Clone, Copy, PartialEq)]
+enum Leases {
+    Count,
+    /// Those of shards that run alone are overlooked.
+    BesideDrain,
+    Ignore,
 }
 
 fn check(
@@ -199,7 +219,7 @@ fn check(
     host: &HostState,
     skips: &SkipLists,
     now: Ts,
-    beside_drain: bool,
+    leases: Leases,
 ) -> Result<Eligible, Ineligible> {
     let spec = &task.spec;
     let req = &spec.requirements;
@@ -223,10 +243,11 @@ fn check(
     // A quiet lease shuts the host for everything else; so does a device
     // lease, because the machine is about to leave for its device boot.
     // Shards that run alone share theirs: they run one after the other.
-    let quiet = is_quiet_shard(spec);
+    let shares = is_quiet_shard(spec) || leases == Leases::BesideDrain;
+    let count = leases != Leases::Ignore;
     if let Some(l) = host
         .live_leases(now)
-        .find(|l| l.holder != spec.id && !(l.shards && (quiet || beside_drain)))
+        .find(|l| count && l.holder != spec.id && !(l.shards && shares))
     {
         return Err(Ineligible::LeaseHeld {
             kind: l.kind,
@@ -237,9 +258,7 @@ fn check(
     // started at once on an idle host.
     let alone = |s: &fleet_proto::TaskSpec| s.requirements.exclusive != Exclusive::None;
     if let Some(t) = host.active.iter().find(|t| {
-        alone(&t.spec)
-            && t.spec.id != spec.id
-            && !((quiet || beside_drain) && is_quiet_shard(&t.spec))
+        count && alone(&t.spec) && t.spec.id != spec.id && !(shares && is_quiet_shard(&t.spec))
     }) {
         return Err(Ineligible::LeaseHeld {
             kind: t.spec.requirements.exclusive,

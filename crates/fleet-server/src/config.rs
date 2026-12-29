@@ -140,7 +140,8 @@ pub struct MachineConfig {
     /// (design 7.1, 7.4, 8.6). Default: the machine name.
     #[serde(default)]
     pub class: Option<String>,
-    /// Measured seconds to send an image set to this machine (the Pis).
+    /// Measured seconds to send an image set to this machine, when it has
+    /// `receives_images`.
     #[serde(default)]
     pub transfer_s: Option<f64>,
 }
@@ -852,6 +853,44 @@ mod tests {
             .iter()
             .any(|p| p == "/path/to/backups"));
         assert!(!cfg.scrub.drop_line.is_empty());
+    }
+
+    #[test]
+    fn a_laptop_can_receive_images_and_be_kept_for_speed_tests() {
+        let laptop = r#"tags = ["builder-x86", "tester-x86", "device-laptop"]
+
+[machines.policy]
+receives_images     = false
+max_guests          = 4
+max_parallel_builds = 1
+"#;
+        let new = r#"tags = ["tester-x86", "device-laptop", "perf-host"]
+transfer_s = 60.0
+
+[machines.policy]
+speed_first         = true
+receives_images     = true
+max_guests          = 4
+max_parallel_builds = 0
+"#;
+        assert!(EXAMPLE.contains(laptop));
+        let cfg = ServerConfig::from_toml(&EXAMPLE.replace(laptop, new)).unwrap();
+        let l = cfg.machine(&"laptop".into()).unwrap();
+        assert!(l.policy.speed_first && l.policy.receives_images);
+        assert_eq!(
+            (l.policy.max_parallel_builds, l.transfer_s),
+            (0, Some(60.0))
+        );
+        let others = cfg.machines.iter().filter(|m| m.policy.speed_first);
+        assert_eq!(others.count(), 1, "off when it is left out");
+
+        // A worker or server that does not know a field takes the rest.
+        let mut sent = serde_json::to_value(&l.policy).unwrap();
+        assert_eq!(sent["speed_first"], true);
+        sent["from_a_later_version"] = 1.into();
+        sent.as_object_mut().unwrap().remove("speed_first");
+        let old: fleet_proto::MachinePolicy = serde_json::from_value(sent).unwrap();
+        assert!(!old.speed_first && old.receives_images);
     }
 
     #[test]

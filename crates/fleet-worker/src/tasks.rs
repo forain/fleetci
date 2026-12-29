@@ -2808,7 +2808,7 @@ impl Runner {
 
     fn fetch(&mut self) -> Result<i32, Fail> {
         if !self.tf.receives_images {
-            // Policy 4.3: only the Pis receive images. Anywhere else this
+            // Policy 4.3: only machines set to receive images do. Anywhere else this
             // task is a scheduler error, not something to work around.
             return Err((
                 InfraCause::PathRefused,

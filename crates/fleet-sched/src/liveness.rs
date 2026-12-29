@@ -337,6 +337,10 @@ fn world(seed: u64) -> World {
     if hosts.is_empty() {
         hosts = fleet();
     }
+    // Machines kept for speed tests hold nothing up either.
+    for h in &mut hosts {
+        h.view.policy.speed_first = r.one_in(4);
+    }
     let mut queued = Vec::new();
     let mut skips = SkipLists::default();
     for i in 0..(8 + r.next(25)) {

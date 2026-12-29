@@ -60,7 +60,7 @@ pub use state::{
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "error", rename_all = "kebab-case")]
 pub enum SchedError {
-    /// Policy 4.3: only hosts with `receives_images` (the Pis) may be sent an
+    /// Policy 4.3: only hosts with `receives_images` may be sent an
     /// image. Asking for a transfer to any other host is an error, not a
     /// reason to fall back to something else.
     #[error("image transfer to {machine} refused: the host does not receive images (policy 4.3)")]

@@ -93,16 +93,16 @@ async fn finished(f: &Fleet, id: &JobId) -> Job {
 async fn store_uploads(f: &Fleet) {
     for (m, s) in f.offers() {
         if s.kind == TaskKind::Build && s.upload {
-            put(f, s.key.as_ref().unwrap(), &m).await;
+            put(f, s.requirements.arch, s.key.as_ref().unwrap(), &m).await;
             f.release(&m, &s.id);
         }
     }
 }
 
-async fn put(f: &Fleet, key: &BuildKey, built_on: &str) {
+async fn put(f: &Fleet, arch: Arch, key: &BuildKey, built_on: &str) {
     let rec = ArtifactRecord {
         key: key.clone(),
-        arch: Arch::Aarch64,
+        arch,
         board: None,
         kind: ArtifactKind::ImageSet,
         built_on: built_on.into(),
@@ -230,8 +230,8 @@ async fn images_of_two_builders_are_never_compared() {
     let f = fleet(tmp.path()).await;
     f.set_hook(measured(1.0));
     let key = |s: &str| fake_key(&Sha::new(s), Arch::Aarch64);
-    put(&f, &key(SHA_A), "mac").await;
-    put(&f, &key(SHA_B), "desktop").await;
+    put(&f, Arch::Aarch64, &key(SHA_A), "mac").await;
+    put(&f, Arch::Aarch64, &key(SHA_B), "desktop").await;
     let job = f.submit(request("aarch64")).await;
     let done = finished(&f, &job.id).await;
     assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
@@ -253,7 +253,13 @@ async fn images_of_one_builder_are_used_as_they_are() {
     let f = fleet(tmp.path()).await;
     f.set_hook(measured(1.0));
     for s in [SHA_A, SHA_B] {
-        put(&f, &fake_key(&Sha::new(s), Arch::Aarch64), "mac").await;
+        put(
+            &f,
+            Arch::Aarch64,
+            &fake_key(&Sha::new(s), Arch::Aarch64),
+            "mac",
+        )
+        .await;
     }
     let job = f.submit(request("aarch64")).await;
     assert_eq!(finished(&f, &job.id).await.verdict, Some(Verdict::Pass));
@@ -549,7 +555,13 @@ async fn a_machine_without_cargo_can_be_set_up_for_speed_tests() {
         _ => holds_measurements(m, s, r),
     });
     for s in [SHA_A, SHA_B] {
-        put(&f, &fake_key(&Sha::new(s), Arch::Aarch64), "mac").await;
+        put(
+            &f,
+            Arch::Aarch64,
+            &fake_key(&Sha::new(s), Arch::Aarch64),
+            "mac",
+        )
+        .await;
     }
     // The Pi is busy, and is emptied.
     let mut body = serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["aarch64"]});
@@ -906,7 +918,7 @@ async fn until_control(f: &Fleet, id: &JobId, kind: TaskKind) -> (String, TaskSp
     for _ in 0..500 {
         for (m, s) in f.offers() {
             if s.kind == TaskKind::Build && s.upload && !ours(&s) {
-                put(f, s.key.as_ref().unwrap(), &m).await;
+                put(f, s.requirements.arch, s.key.as_ref().unwrap(), &m).await;
                 f.release(&m, &s.id);
             }
         }
@@ -958,7 +970,7 @@ async fn a_control_does_not_wait_for_ever_for_a_machine_that_is_away() {
         let (on, t) = until_control(&f, &job.id, kind).await;
         f.kill(gone).await;
         if on != gone {
-            put(&f, t.key.as_ref().unwrap(), &on).await;
+            put(&f, Arch::Aarch64, t.key.as_ref().unwrap(), &on).await;
             f.release(&on, &t.id);
         }
         let after = minutes(&f, &job.id, 40).await;
@@ -1065,4 +1077,183 @@ async fn without_a_control_the_first_verdict_stands() {
     assert_eq!(done.verdict, Some(Verdict::Fail));
     assert!(done.note.unwrap().contains("neither commit has x.py"));
     assert_eq!(controls(&f, &job.id, TaskKind::Build).len(), 1);
+}
+
+/// The laptop of [`with_laptop`], and with `receives` as it is set up to be
+/// sent the images that the desktop builds.
+fn laptop_config(dir: &Path, receives: bool) -> ServerConfig {
+    config_with(dir, |c| {
+        let mut l = c.machines[0].clone();
+        l.name = "laptop".into();
+        l.tags = vec![MachineTag::TesterX86, MachineTag::PerfHost];
+        l.policy.max_guests = 2;
+        l.policy.speed_first = true;
+        l.policy.max_parallel_builds = 1;
+        if receives {
+            l.policy.receives_images = true;
+            l.policy.max_parallel_builds = 0;
+            l.transfer_s = Some(60.0);
+        } else {
+            l.tags.push(MachineTag::BuilderX86);
+        }
+        for m in &mut c.machines {
+            m.tags.retain(|t| *t != MachineTag::PerfHost);
+        }
+        c.machines.push(l);
+    })
+}
+
+const BOTH: [&str; 2] = ["desktop", "laptop"];
+
+/// Both can place code for a control, and say so.
+async fn both(dir: &Path, receives: bool) -> Fleet {
+    let mut f = Fleet::start_with(dir, laptop_config(dir, receives), &[], T0).await;
+    f.places.lock().unwrap().extend(BOTH.map(String::from));
+    for m in BOTH {
+        f.connect(m).await;
+    }
+    f
+}
+
+/// The server stops, the laptop's settings change, and it starts again.
+async fn becomes_a_receiver(mut f: Fleet, dir: &Path) -> Fleet {
+    // Every message so far is stored first.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    for m in BOTH {
+        f.kill(m).await;
+    }
+    drop(f);
+    both(dir, true).await
+}
+
+#[tokio::test]
+async fn a_laptop_that_receives_images_measures_what_the_desktop_built() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = both(tmp.path(), true).await;
+    f.set_hook(slower(1.08, 1.05));
+    let job = f.submit(request("x86_64")).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail), "{:?}", done.note);
+    let builds = of(&f, &job.id, TaskKind::Build);
+    // Base, commit and the placement control.
+    assert_eq!(builds.len(), 3);
+    assert!(builds.iter().all(|(m, s)| m == "desktop" && s.upload));
+    let sent = of(&f, &job.id, TaskKind::FetchArtifact);
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|(m, _)| m == "laptop"));
+    let runs = of(&f, &job.id, TaskKind::PerfRun);
+    assert!(runs.len() == 2 && runs.iter().all(|(m, _)| m == "laptop"));
+    assert_eq!(controls(&f, &job.id, TaskKind::PerfRun).len(), 1);
+}
+
+#[tokio::test]
+async fn builds_planned_on_a_laptop_that_becomes_a_receiver_are_made_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = both(tmp.path(), false).await;
+    // One build runs, the other waits for it: one at a time.
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::Build => Do::Hold,
+        _ => Do::Send,
+    });
+    let job = f.submit(request("x86_64")).await;
+    let build = |m: &str, s: &TaskSpec| m == "laptop" && s.kind == TaskKind::Build;
+    f.offer_where("a build", build).await;
+    let f = becomes_a_receiver(f, tmp.path()).await;
+    f.set_hook(measured(1.0));
+    // The one that ran is lost with its worker here, as after a reboot.
+    f.advance(LEASE_GRACE_S as i64 + 15).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let builds = of(&f, &job.id, TaskKind::Build);
+    assert_eq!(builds.len(), 2);
+    for (m, s) in &builds {
+        assert!(m == "desktop" && s.upload, "{m}");
+        assert_eq!(s.env[ENV_KEY_SALT], "desktop");
+    }
+    assert_eq!(of(&f, &job.id, TaskKind::FetchArtifact).len(), 2);
+}
+
+#[tokio::test]
+async fn a_measurement_goes_on_with_what_the_laptop_built_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = both(tmp.path(), false).await;
+    f.set_hook(holds_measurements);
+    let job = f.submit(request("x86_64")).await;
+    let (_, before) = f.offer_where("the measurement", measures).await;
+    let f = becomes_a_receiver(f, tmp.path()).await;
+    f.set_hook(measured(1.0));
+    f.advance(LEASE_GRACE_S as i64 + 15).await;
+    let done = finished(&f, &job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let all = [TaskKind::Build, TaskKind::FetchArtifact];
+    assert!(all.iter().all(|k| of(&f, &job.id, *k).is_empty()));
+    for (m, s) in of(&f, &job.id, TaskKind::PerfRun) {
+        assert!(m == "laptop" && s.perf == before.perf);
+    }
+}
+
+#[tokio::test]
+async fn a_control_that_the_laptop_was_to_build_is_left_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = both(tmp.path(), false).await;
+    let end = slower(1.08, 1.05);
+    f.set_hook(move |m, s, r| {
+        let control = s.env.get(ENV_PERF_SIDE).is_some_and(|x| x == "control");
+        match end(m, s, r) {
+            Do::Send if control => Do::Hold,
+            other => other,
+        }
+    });
+    let job = f.submit(request("x86_64")).await;
+    let (on, _) = until_control(&f, &job.id, TaskKind::Build).await;
+    assert_eq!(on, "laptop");
+    let f = becomes_a_receiver(f, tmp.path()).await;
+    f.set_hook(measured(1.0));
+    let took = minutes(&f, &job.id, 30).await;
+    assert!(took.is_some(), "it waits for ever");
+    let done = f.core.job_detail(&job.id).await.unwrap().job;
+    assert_eq!(done.verdict, Some(Verdict::Fail));
+    let p = f.result(&job.id).await.perf.unwrap().placement.unwrap();
+    assert!(
+        p.contains("laptop, which built both, builds no more"),
+        "{p}"
+    );
+}
+
+#[tokio::test]
+async fn a_lane_run_does_not_wait_for_a_build_on_a_former_builder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = both(tmp.path(), false).await;
+    f.set_hook(|_, s, _| match s.kind {
+        TaskKind::Build => Do::Hold,
+        _ => Do::Send,
+    });
+    // The desktop is away: the laptop is to build and test.
+    f.kill("desktop").await;
+    f.advance(100).await;
+    let job = f.lane_run(SHA_A, &["x86_64"]).await;
+    let build = |m: &str, s: &TaskSpec| m == "laptop" && s.kind == TaskKind::Build;
+    f.offer_where("a build", build).await;
+    let f = becomes_a_receiver(f, tmp.path()).await;
+    f.advance(LEASE_GRACE_S as i64 + 15).await;
+    for _ in 0..60 {
+        store_uploads(&f).await;
+        f.advance(10).await;
+        if f.core
+            .job_detail(&job.id)
+            .await
+            .unwrap()
+            .job
+            .verdict
+            .is_some()
+        {
+            break;
+        }
+    }
+    let done = f.core.job_detail(&job.id).await.unwrap().job;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert!(f
+        .offers()
+        .iter()
+        .all(|(m, s)| m == "desktop" || s.kind != TaskKind::Build));
 }

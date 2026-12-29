@@ -5,8 +5,8 @@
 //!   from [`fleet_sched::plan_shards_for_classes`];
 //! - [`fleet_sched::plan`] runs after every event and every `tick_s`
 //!   simulated seconds; a placed shard whose images are not on its host
-//!   holds its slot there while the host builds the key (non-Pi hosts) or
-//!   fetches it (Pis), one build per (host, key);
+//!   holds its slot there while the host builds the key or, where it receives
+//!   images, fetches it, one build per (host, key);
 //! - a running task ends after its true duration: the measured seconds on
 //!   that host class, or the measured seconds elsewhere scaled by the true
 //!   speeds, with seeded noise;
@@ -415,6 +415,7 @@ fn why_kind(w: &WhyNot) -> String {
         WhyNot::AwaitingPreemption => "awaiting-preemption".to_string(),
         WhyNot::LaterFinish { .. } => "later-finish".to_string(),
         WhyNot::TooSlow { .. } => "too-slow".to_string(),
+        WhyNot::SpeedFirst => "speed-first".to_string(),
         WhyNot::Avoided => "avoided".to_string(),
         WhyNot::Emulated => "emulated".to_string(),
         WhyNot::Reserved { .. } => "reserved".to_string(),
@@ -913,6 +914,7 @@ impl Sim {
                     farm_roots: vec!["/farm".to_string()],
                     protected_paths: vec![],
                     never_reboot: false,
+                    speed_first: m.speed_first,
                 },
                 info: Some(MachineInfo {
                     image_cache_mb: None,

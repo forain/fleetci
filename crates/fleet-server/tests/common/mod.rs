@@ -29,6 +29,7 @@ pub fn policy(root: &str) -> MachinePolicy {
         farm_roots: vec![root.to_string()],
         protected_paths: vec!["/protected".to_string()],
         never_reboot: false,
+        speed_first: false,
     }
 }
 

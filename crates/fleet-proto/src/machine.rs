@@ -85,8 +85,9 @@ pub enum MachineState {
 /// filesystem part to the worker (design 10.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachinePolicy {
-    /// Only the Pis may receive images (policy 4.3). For every other host a
-    /// transferred image is a scheduler error.
+    /// The machine gets its images from a builder instead of building them
+    /// (policy 4.3). For every other machine a transferred image is a
+    /// scheduler error.
     pub receives_images: bool,
     pub max_guests: u32,
     pub max_parallel_builds: u32,
@@ -107,6 +108,10 @@ pub struct MachinePolicy {
     /// The farm never reboots this machine (the Mac).
     #[serde(default)]
     pub never_reboot: bool,
+    /// The machine is kept for speed tests: an ordinary test shard goes
+    /// there only when no other machine can take it.
+    #[serde(default)]
+    pub speed_first: bool,
 }
 
 /// Static facts a worker reports when it registers.

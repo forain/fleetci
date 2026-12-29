@@ -44,6 +44,7 @@ fn policy(root: &str) -> MachinePolicy {
         farm_roots: vec![root.to_string()],
         protected_paths: vec![],
         never_reboot: true,
+        speed_first: false,
     }
 }
 

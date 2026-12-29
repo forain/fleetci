@@ -586,6 +586,7 @@ impl Host {
                     farm_roots: vec![farm.to_str().unwrap().to_string()],
                     protected_paths: vec![],
                     never_reboot: false,
+                    speed_first: false,
                 },
                 scrub: ScrubConfig::default(),
                 acked_seq: last_seq,

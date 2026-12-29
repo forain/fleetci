@@ -95,7 +95,9 @@ when the machine was too noisy to tell. To use a Linux machine with KVM for it:
 give it the role `perf-host` in `server.toml`, install
 `deploy/fleet-perf-host.example.sh` with `deploy/fleet-perf.sudoers.example`,
 and add the `[runner.perf]` table shown there to its `worker.toml`. A machine
-with `receives_images = false` must be a builder too. Its `artifact_cache_gb`
+with `receives_images = false` must be a builder too; one with `true` is sent
+what a builder made. `speed_first = true` keeps other tests away from it while
+another machine can take them. Its `artifact_cache_gb`
 must hold two image sets: they stay there until the test has run. When a
 `start` command fails, the test ends at once and says so. Tests for one machine
 run one after the other. Work that waited while one ran goes in between, once;

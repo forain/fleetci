@@ -66,6 +66,7 @@ share one.
 | `farm_roots` | required | absolute paths; the worker writes only below these |
 | `protected_paths` | `[]` | never written to, also below a farm root |
 | `never_reboot` | `false` | |
+| `speed_first` | `false` | kept for speed tests: an ordinary test shard comes here only when no other online machine can take it (or none had room for 10 minutes). Speed tests, device tests, the merge queue and `--machine` runs are not affected |
 
 ### `[admission]`
 

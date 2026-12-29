@@ -589,10 +589,25 @@ impl Core {
 
         // Whose images.
         let mut stored = self.perf_stored(a, b, arch).await?;
+        let builds = |v: &MachineView| self.may_build(v, arch);
+        // Measured with what the machine has, or about to be: also when it
+        // built that itself and has become one that receives since.
+        let has =
+            |eng: &Engine, k: &[BuildKey]| k.iter().all(|k| eng.has_artifact(&on, k, arch, None));
+        let settled = leg.keys.len() == 2 && (running || has(eng, &leg.keys));
+        if let Some(x) = leg.builder.clone().filter(|_| receives && !settled) {
+            // It may have stopped being a builder: then another one makes
+            // both, unless its images are all stored.
+            if states.iter().any(|(v, _)| v.id == x && !builds(v)) {
+                let own = [a, b].map(|k| fleet_perf::salted(k, x.as_str()));
+                if !self.perf_stored(&own[0], &own[1], arch).await?.0 {
+                    leg.builder = None;
+                }
+            }
+        }
         if !receives {
             leg.builder = None;
-        } else if leg.builder.is_none() && !stored.0 {
-            let tag = builder_tag(arch);
+        } else if leg.builder.is_none() && !stored.0 && !(settled && leg.keys == keys) {
             let load = |m: &MachineId| {
                 eng.all_tasks()
                     .filter(|t| t.is_open() && t.spec.kind == TaskKind::Build)
@@ -603,7 +618,7 @@ impl Core {
             };
             leg.builder = states
                 .iter()
-                .filter(|(v, c)| *c && v.state == MachineState::Online && v.tags.contains(&tag))
+                .filter(|(v, c)| *c && v.state == MachineState::Online && builds(v))
                 .map(|(v, _)| &v.id)
                 .min_by_key(|m| load(m))
                 .cloned();
@@ -640,6 +655,19 @@ impl Core {
                 TaskKind::Build
             };
             let there = !(receives && kind == TaskKind::Build);
+            // A build that waits for a machine which was to make it before
+            // the settings changed never starts: planned again.
+            if let Some(t) = of_side(&rec, TaskKind::Build, name).find(|t| {
+                let at = leg.builder.as_ref().unwrap_or(&on);
+                let other = t.spec.key.as_ref() != Some(key)
+                    || t.spec.requirements.pin.as_ref() != Some(at);
+                t.is_open() && !t.is_active() && other
+            }) {
+                self.cancel_task(eng, t.id(), "its images are made elsewhere now", now)
+                    .await?;
+                // The next pass sees it cancelled.
+                continue;
+            }
             match step(&rec, kind, Some(name)) {
                 Step::Open => {}
                 Step::Todo | Step::Done(_) if there && before.is_some() => {
@@ -735,6 +763,18 @@ impl Core {
         let set = self.config().perf.clone();
         let done = match step(rec, TaskKind::PerfRun, None) {
             Step::Open => {
+                // Queued for images that are no longer the ones to compare.
+                let old = rec.tasks.values().find(|t| {
+                    let p = t.spec.perf.as_ref();
+                    t.is_open()
+                        && !t.is_active()
+                        && p.is_some_and(|p| [&p.a.key, &p.b.key] != [&keys[0], &keys[1]])
+                });
+                if let Some(t) = old {
+                    self.cancel_task(eng, t.id(), "its images are made anew", now)
+                        .await?;
+                    return Ok(None);
+                }
                 self.perf_let_go(eng, rec, on, now).await?;
                 return Ok(None);
             }
@@ -854,6 +894,15 @@ impl Core {
         t
     }
 
+    /// True when the settings let this machine build for `arch`.
+    fn may_build(&self, v: &MachineView, arch: Arch) -> bool {
+        let cfg = self.config();
+        v.tags.contains(&builder_tag(arch))
+            && cfg
+                .machine(&v.id)
+                .is_some_and(|m| m.policy.max_parallel_builds > 0)
+    }
+
     /// Something was slower: takes the placement control one step further.
     /// Whatever goes wrong with it, the first verdict stands and says so.
     async fn perf_control(
@@ -919,6 +968,17 @@ impl Core {
         // All of it is tied to two machines, and one of them may not come
         // back.
         let states = self.machine_states().await;
+        // Or it is no builder any more.
+        let retired = states
+            .iter()
+            .any(|(v, _)| v.id == from && !self.may_build(v, arch));
+        let no_builder = format!("{from}, which built both, builds no more");
+        if retired && open.iter().any(|t| t.spec.kind == TaskKind::Build) {
+            for t in &open {
+                self.cancel_task(eng, t.id(), &no_builder, now).await?;
+            }
+            return without(leg, report, no_builder);
+        }
         let online = |m: &MachineId| {
             states
                 .iter()
@@ -996,6 +1056,9 @@ impl Core {
                     .perf_stored(&first.commit, &first.commit, arch)
                     .await?
                     .0;
+            if !stored && retired {
+                return without(leg, report, no_builder);
+            }
             if !stored && !online(&from) {
                 return without(leg, report, not_online);
             }
@@ -1018,6 +1081,9 @@ impl Core {
                 };
                 v.id == from && v.info.as_ref().is_some_and(can)
             });
+            if !stored && retired {
+                return without(leg, report, no_builder);
+            }
             if !(stored || online(&from) && places) {
                 let why = format!("{not_online} or has no placement_script in its worker.toml");
                 return without(leg, report, why);

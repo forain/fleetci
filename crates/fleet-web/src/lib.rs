@@ -687,6 +687,7 @@ mod tests {
             farm_roots: vec!["/farm".into()],
             protected_paths: vec![],
             never_reboot: false,
+            speed_first: false,
         }
     }
 

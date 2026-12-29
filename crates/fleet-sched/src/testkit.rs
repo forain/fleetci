@@ -38,6 +38,7 @@ fn host(
                 farm_roots: vec!["/farm".to_string()],
                 protected_paths: vec![],
                 never_reboot: name == "mac",
+                speed_first: false,
             },
             info: Some(MachineInfo {
                 image_cache_mb: None,

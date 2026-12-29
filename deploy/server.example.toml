@@ -412,6 +412,7 @@ max_parallel_builds = 0
 reserved_cpus       = 0
 disk_floor_gb       = 20
 never_reboot        = false
+# speed_first       = true   # mainly for speed tests: other tests only when no other machine can
 farm_roots          = ["/path/to/pi/leandros-farm"]
 protected_paths     = []
 

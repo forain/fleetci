@@ -9,7 +9,8 @@
 
 use crate::admission::{admit, free_mem_mb, guest_limit, guests_in_use, Adjust, Inadmissible};
 use crate::eligibility::{
-    check_image_transfer, eligible, eligible_beside_drain, ImageSource, Ineligible,
+    check_image_transfer, eligible, eligible_beside_drain, eligible_once_free, ImageSource,
+    Ineligible,
 };
 use crate::state::{
     is_measurement, is_quiet_shard, ActiveTask, HostState, LaneRoom, QueuedTask, SchedState,
@@ -143,6 +144,10 @@ pub enum WhyNot {
     /// The task gave no result there, and another host can start it soon
     /// ([`SchedConfig::avoid_wait_s`](crate::SchedConfig)).
     Avoided,
+    /// The machine is kept for speed tests
+    /// ([`speed_first`](fleet_proto::MachinePolicy)), and another one can
+    /// take the task now or once it has room.
+    SpeedFirst,
     /// An overflow builder with no measured or configured duration for
     /// this kind of build: it gets no build on a guess.
     NoBuildEstimate {
@@ -198,6 +203,9 @@ impl std::fmt::Display for WhyNot {
             ),
             WhyNot::Avoided => {
                 write!(f, "gave no result last time, another can start it soon")
+            }
+            WhyNot::SpeedFirst => {
+                write!(f, "is kept for speed tests, another can take it")
             }
             WhyNot::NoBuildEstimate { .. } => write!(f, "has no known time for this build"),
             WhyNot::OverflowNotNeeded { .. } => write!(f, "is not needed for the build"),
@@ -1241,6 +1249,58 @@ fn spare(state: &SchedState, w: &Work<'_>) -> bool {
         && w.host.live_leases(state.now).next().is_none()
 }
 
+/// For how long a shard waits for a machine that something passing keeps
+/// from it (pressure, a late heartbeat, load that is not the farm's) before
+/// it may go to one that is kept for speed tests.
+const SPEED_FIRST_WAIT_S: i64 = 600;
+
+/// `host` is kept for speed tests ([`fleet_proto::MachinePolicy`],
+/// `speed_first`) and `task` is an ordinary shard that a machine without that
+/// setting can take, now or once it has room. Whatever stops all of those for
+/// longer (offline, drained, no disk, a skipped command, failed there twice)
+/// opens the host again, so nothing starves.
+///
+/// Not ordinary: the merge queue and what was asked for on this machine.
+fn kept_for_speed(state: &SchedState, task: &QueuedTask, host: &HostState) -> bool {
+    let spec = &task.spec;
+    if !host.view.policy.speed_first
+        || spec.kind != TaskKind::TestShard
+        || task.class >= PriorityClass::Queue
+        || spec.requirements.pin.is_some()
+    {
+        return false;
+    }
+    // Emulation is no place for a test that depends on timing.
+    let accelerated = is_quiet_shard(spec)
+        && host
+            .accel_for(&spec.requirements)
+            .is_some_and(|a| a != Accel::Tcg);
+    let waited_s = state.now - task.waiting_since.unwrap_or(task.created);
+    state.hosts.iter().any(|h| {
+        if h.view.policy.speed_first {
+            return false;
+        }
+        let Ok(el) = eligible_once_free(task, h, &state.skips, state.now) else {
+            return false;
+        };
+        if accelerated && el.accel == Some(Accel::Tcg) {
+            return false;
+        }
+        let mut empty = Adjust {
+            ignore_load: !h.active.is_empty(),
+            ..Default::default()
+        };
+        for t in &h.active {
+            empty.release(&t.spec);
+        }
+        match admit_ready(state, task, h, el.image, &empty) {
+            Ok(()) => true,
+            Err(Inadmissible::MaxGuests { .. } | Inadmissible::MaxBuilds { .. }) => false,
+            Err(reason) => reason.passes() && waited_s < SPEED_FIRST_WAIT_S,
+        }
+    })
+}
+
 /// Lowest finish first; ties go to the host with the most free capacity
 /// (free guest slots, then free memory), then to the lower machine id.
 fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
@@ -1287,6 +1347,9 @@ fn better(works: &[Work<'_>], a: &Candidate, b: &Candidate) -> Ordering {
 ///
 /// A host where the task gave no result before is used when no other can
 /// start it soon ([`SchedConfig::avoid_wait_s`](crate::SchedConfig)).
+///
+/// A machine with the policy `speed_first` gets an ordinary shard only when
+/// no other machine can take it, now or later ([`kept_for_speed`]).
 ///
 /// Speed tests run alone as well, and for long. When one ends, the work that
 /// waited for its machine meanwhile goes before the next one ([`has_turn`]);
@@ -1446,6 +1509,10 @@ pub fn plan(state: &SchedState) -> Plan {
         let mut cands: Vec<Candidate> = Vec::new();
         for (idx, w) in works.iter().enumerate() {
             if extra && !spare(state, w) {
+                continue;
+            }
+            if kept_for_speed(state, task, w.host) {
+                why.push((w.host.id().clone(), WhyNot::SpeedFirst));
                 continue;
             }
             match evaluate(state, task, idx, w) {
@@ -1779,6 +1846,9 @@ pub fn plan(state: &SchedState) -> Plan {
             continue;
         }
         let would_help = |(t, best): &(&QueuedTask, Option<f64>)| {
+            if kept_for_speed(state, t, w.host) {
+                return false;
+            }
             let Ok(el) = eligible(t, w.host, &state.skips, state.now) else {
                 return false;
             };
@@ -3240,8 +3310,129 @@ mod tests {
         );
     }
 
+    fn speed_first(mut h: HostState) -> HostState {
+        h.view.policy.speed_first = true;
+        h
+    }
+
     #[test]
-    fn image_never_sent_to_a_non_pi() {
+    fn a_machine_kept_for_speed_tests_gets_only_what_no_other_can_take() {
+        // More than the desktop can start: the rest waits for it, and the
+        // laptop is not reported as idle.
+        let many = |class: PriorityClass| -> Vec<QueuedTask> {
+            let one = |i| {
+                let mut t = task(&format!("x{i:02}"), Arch::X86_64, 3);
+                t.class = class;
+                t
+            };
+            (0..30).map(one).collect()
+        };
+        let hosts = || vec![desktop(), speed_first(laptop())];
+        let p = plan(&state(hosts(), many(PriorityClass::Lane)));
+        assert!(!places(&p).is_empty() && !p.waiting.is_empty());
+        assert!(places(&p).iter().all(|(_, m)| *m == "desktop"));
+        for w in &p.waiting {
+            assert_eq!(why(&p, w.task.as_str(), "laptop"), &WhyNot::SpeedFirst);
+            assert_eq!(w.intended, Some("desktop".into()));
+        }
+        assert!(p.idle_while_work_waits.is_empty());
+        // The merge queue uses it.
+        let p = plan(&state(hosts(), many(PriorityClass::Queue)));
+        assert!(places(&p).iter().any(|(_, m)| *m == "laptop"));
+
+        let one = || task("t", Arch::X86_64, 3);
+        let on = |hosts: Vec<HostState>, t: QueuedTask| -> Option<String> {
+            let p = plan(&state(hosts, vec![t]));
+            p.placed_on("t").map(|m| m.to_string())
+        };
+        let laptop_takes = |other: HostState, t: QueuedTask| {
+            on(vec![other, speed_first(laptop())], t).as_deref() == Some("laptop")
+        };
+        assert!(!laptop_takes(desktop(), one()));
+        // Asked for there.
+        let mut pinned = one();
+        pinned.spec.requirements.pin = Some("laptop".into());
+        assert!(laptop_takes(desktop(), pinned));
+        // Nobody else can.
+        for s in [MachineState::Offline, MachineState::Draining] {
+            let mut d = desktop();
+            d.view.state = s;
+            assert!(laptop_takes(d, one()), "{s:?}");
+        }
+        assert!(laptop_takes(mac(), one()));
+        let mut failed = one();
+        failed.excluded_hosts.push("desktop".into());
+        assert!(laptop_takes(desktop(), failed));
+        let mut full = desktop();
+        snap(&mut full).disks[0].free_mb = 21 * 1024;
+        assert!(laptop_takes(full, one()));
+        // Two such machines do not wait for each other.
+        assert!(on(vec![speed_first(desktop()), speed_first(laptop())], one()).is_some());
+        // Held for another task: soon free again.
+        let mut held = desktop();
+        held.leases.push(HeldLease {
+            kind: Exclusive::Device,
+            holder: "other".into(),
+            expires: NOW + 60,
+            since: NOW,
+            shards: false,
+            class: None,
+            measures: false,
+        });
+        assert!(!laptop_takes(held, one()));
+        // Something that passes is waited for, but not for ever.
+        for (waited, takes) in [(60, false), (SPEED_FIRST_WAIT_S, true)] {
+            let mut d = desktop();
+            snap(&mut d).ts = NOW - 3600;
+            let mut t = one();
+            t.waiting_since = Some(NOW - waited);
+            assert_eq!(laptop_takes(d, t), takes, "{waited}");
+        }
+    }
+
+    #[test]
+    fn quiet_and_extra_shards_leave_a_speed_machine_alone_too() {
+        let quiet = |arch| {
+            let mut t = task("t", arch, 1);
+            t.spec.requirements.exclusive = Exclusive::Quiet;
+            t
+        };
+        // The other one is busy: the shard waits for it to be emptied.
+        let mut busy = mac();
+        fill(&mut busy, 5);
+        let p = plan(&state(
+            vec![busy, speed_first(pi1())],
+            vec![quiet(Arch::Aarch64)],
+        ));
+        assert_eq!(p.placed_on("t"), None);
+        assert_eq!(why(&p, "t", "pi1"), &WhyNot::SpeedFirst);
+        // Emulation is no alternative for it, but is for other shards.
+        let hosts = || vec![desktop(), speed_first(pi1())];
+        let p = plan(&state(hosts(), vec![quiet(Arch::Aarch64)]));
+        assert_eq!(p.placed_on("t"), Some(&"pi1".into()));
+        let p = plan(&state(hosts(), vec![task("t", Arch::Aarch64, 1)]));
+        assert_eq!(p.placed_on("t"), Some(&"desktop".into()));
+
+        // Over the limit of its lane.
+        let mut s = state(vec![desktop(), speed_first(laptop())], vec![]);
+        s.config.lane_extras = true;
+        for i in 0..40 {
+            let mut t = task(&format!("x{i:02}"), Arch::X86_64, 3);
+            t.lane = Some(LaneRoom {
+                name: "a".into(),
+                running: 0,
+                shards: 1,
+                extra: 0,
+            });
+            s.queued.push(t);
+        }
+        let p = plan(&s);
+        assert!(places(&p).len() > 1);
+        assert!(places(&p).iter().all(|(_, m)| *m == "desktop"));
+    }
+
+    #[test]
+    fn image_never_sent_to_a_machine_that_receives_none() {
         // Whatever is queued, a transfer only ever targets a host that receives images.
         let mut queued = Vec::new();
         for i in 0..20 {
