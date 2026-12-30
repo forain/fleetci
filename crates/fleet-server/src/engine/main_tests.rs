@@ -185,6 +185,8 @@ impl MainTests {
     }
 }
 
+const NONE_ONLINE: &str = "none of its machines is online";
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct State {
@@ -773,10 +775,16 @@ impl Core {
                 .min_by_key(|m| (load[*m], !run.passed_on.contains(*m), (*m).clone()));
             let Some(on) = on.cloned() else {
                 if run.tried.is_empty() {
-                    run.note = Some("none of its machines is online".into());
+                    run.note = Some(NONE_ONLINE.into());
                 }
                 continue;
             };
+            // Not true any more, and nothing else takes it away before the
+            // run has ended.
+            let lacked = |n: &String| n == NONE_ONLINE || n.starts_with("no machine has: ");
+            if run.note.as_ref().is_some_and(lacked) {
+                run.note = None;
+            }
             let kind = if !others_wait && load[&on] == 0 {
                 JobKind::Soak
             } else if late && !late_open {
