@@ -1026,12 +1026,14 @@ async fn a_refused_offer_goes_elsewhere_and_skip_lists_are_honoured() {
         command: "t2".into(),
         class: Some("pi".into()),
         machine: None,
+        only_on: Vec::new(),
         reason: "needs more memory than a Pi has".into(),
     });
     cfg.skip.push(fleet_server::config::SkipConfig {
         command: "t2".into(),
         class: None,
         machine: Some("desktop".into()),
+        only_on: Vec::new(),
         reason: "too slow under TCG".into(),
     });
     let f = Fleet::start_with(tmp.path(), cfg, &["desktop", "mac", "pi1"], T0).await;

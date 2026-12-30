@@ -825,6 +825,7 @@ async fn a_job_for_a_machine_that_may_not_run_it_ends_at_once() {
             command: X.into(),
             class: None,
             machine: Some("pi1".into()),
+            only_on: Vec::new(),
             reason: "no GPU".into(),
         });
     })

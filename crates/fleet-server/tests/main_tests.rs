@@ -456,6 +456,7 @@ async fn a_test_that_never_passes_on_a_machine_is_not_flaky() {
         command: "/bin/true".into(),
         class: None,
         machine: Some("mac".into()),
+        only_on: Vec::new(),
         reason: "cannot pass there".into(),
     });
     drop(r.f);

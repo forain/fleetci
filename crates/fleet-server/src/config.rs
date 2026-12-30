@@ -152,7 +152,7 @@ impl MachineConfig {
     }
 }
 
-/// One skip-list line. Exactly one of `class` and `machine` is set.
+/// One skip-list line. Exactly one of `class`, `machine` and `only_on` is set.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkipConfig {
@@ -162,6 +162,10 @@ pub struct SkipConfig {
     pub class: Option<String>,
     #[serde(default)]
     pub machine: Option<MachineId>,
+    /// The other way round: the command is placed on these machines only, so
+    /// on no other one, a machine added later included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only_on: Vec<MachineId>,
     /// Why. Required: a skip without a reason is refused.
     pub reason: String,
 }
@@ -605,6 +609,17 @@ impl ServerConfig {
     pub fn skip_lists(&self) -> SkipLists {
         let mut out = SkipLists::default();
         for s in &self.skip {
+            if !s.only_on.is_empty() {
+                for m in self
+                    .machines
+                    .iter()
+                    .filter(|m| !s.only_on.contains(&m.name))
+                {
+                    let scope = SkipScope::Machine(m.name.clone());
+                    out.add(s.command.clone(), scope, s.reason.clone());
+                }
+                continue;
+            }
             let scope = match (&s.class, &s.machine) {
                 (Some(c), _) => SkipScope::Class(HostClass::new(c.clone())),
                 (None, Some(m)) => SkipScope::Machine(m.clone()),
@@ -655,12 +670,24 @@ impl ServerConfig {
             if s.reason.trim().is_empty() {
                 bail!("[[skip]] {:?}: a reason is required", s.command);
             }
+            if !s.only_on.is_empty() {
+                if s.class.is_some() || s.machine.is_some() {
+                    bail!(
+                        "[[skip]] {:?}: `only_on` stands alone, without `class` or `machine`",
+                        s.command
+                    );
+                }
+                if let Some(m) = s.only_on.iter().find(|m| self.machine(m).is_none()) {
+                    bail!("[[skip]] {:?}: unknown machine {m}", s.command);
+                }
+                continue;
+            }
             match (&s.class, &s.machine) {
                 (Some(_), None) => {}
                 (None, Some(m)) if self.machine(m).is_some() => {}
                 (None, Some(m)) => bail!("[[skip]] {:?}: unknown machine {m}", s.command),
                 _ => bail!(
-                    "[[skip]] {:?}: set exactly one of `class` and `machine`",
+                    "[[skip]] {:?}: set exactly one of `class`, `machine` and `only_on`",
                     s.command
                 ),
             }
@@ -778,6 +805,41 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../../deploy/server.example.toml");
+
+    #[test]
+    fn only_on_skips_every_other_machine() {
+        let mut c = ServerConfig::from_toml(EXAMPLE).unwrap();
+        let first = c.machines[0].name.clone();
+        let entry = SkipConfig {
+            command: "host:needs-a-gpu.py".into(),
+            class: None,
+            machine: None,
+            only_on: vec![first.clone()],
+            reason: "needs a QEMU with a host GPU".into(),
+        };
+        c.skip = vec![entry.clone()];
+        c.validate().unwrap();
+        let skips = c.skip_lists();
+        assert!(c.machines.len() > 1);
+        for m in &c.machines {
+            let class = HostClass::new(m.name.as_str());
+            let reason = skips.skip_reason(&entry.command, &class, Some(&m.name));
+            assert_eq!(reason.is_some(), m.name != first, "{}", m.name);
+        }
+        for wrong in [
+            SkipConfig {
+                class: Some("pi".into()),
+                ..entry.clone()
+            },
+            SkipConfig {
+                only_on: vec![MachineId::new("nowhere")],
+                ..entry.clone()
+            },
+        ] {
+            c.skip = vec![wrong];
+            assert!(c.validate().is_err());
+        }
+    }
 
     #[test]
     fn accepted_skips_need_a_command_and_a_reason() {
