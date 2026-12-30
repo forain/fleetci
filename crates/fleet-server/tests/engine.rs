@@ -1059,6 +1059,47 @@ async fn a_refused_offer_goes_elsewhere_and_skip_lists_are_honoured() {
     let _ = has;
 }
 
+// A command failed on one machine and skipped itself on another. Its re-run
+// waits for the first, which is not free (it emulates the architecture): the
+// machine that skipped it must not take it in the meantime, again and again.
+#[tokio::test]
+async fn a_re_run_never_goes_to_a_machine_that_skipped_the_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start_with(
+        tmp.path(),
+        fleet_config(tmp.path()),
+        &["desktop", "mac"],
+        T0,
+    )
+    .await;
+    f.set_plan(&["t1"]);
+    let (on_mac, on_desktop) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (mac, desktop) = (on_mac.clone(), on_desktop.clone());
+    f.set_hook(move |m, s, r| {
+        if s.kind == TaskKind::TestShard {
+            for c in &mut r.commands {
+                if m == "mac" {
+                    mac.fetch_add(1, Ordering::SeqCst);
+                    c.status = CommandStatus::Skip;
+                } else if desktop.fetch_add(1, Ordering::SeqCst) == 0 {
+                    c.status = CommandStatus::Fail;
+                    c.rc = Some(1);
+                    r.rc = Some(1);
+                }
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert!(
+        on_mac.load(Ordering::SeqCst) <= 1,
+        "the skip was asked for again"
+    );
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert_eq!(on_desktop.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test]
 async fn a_policy_refusal_of_an_image_is_an_error_event_and_that_host_is_left_alone() {
     let tmp = tempfile::tempdir().unwrap();

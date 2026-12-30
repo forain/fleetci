@@ -1937,8 +1937,10 @@ impl Core {
             .collect();
         // Where each one is to run again; commands that run alone apart from
         // the others.
-        let mut reruns: BTreeMap<(MachineId, bool), (FlakyHostChoice, bool, Vec<PlannedCommand>)> =
-            BTreeMap::new();
+        let mut reruns: BTreeMap<
+            (MachineId, bool, Vec<MachineId>),
+            (FlakyHostChoice, bool, Vec<PlannedCommand>),
+        > = BTreeMap::new();
         let mut tried_by: BTreeMap<String, Vec<MachineId>> = BTreeMap::new();
         let mut stalls: BTreeSet<String> = BTreeSet::new();
         for n in v.rerun.iter().filter(|n| !in_flight.contains(n.as_str())) {
@@ -1952,9 +1954,23 @@ impl Core {
             ) = (v.commands.get(n), by_name.get(n.as_str()))
             {
                 let alone = self.cfg.tasks.runs_alone(c);
-                let hosts = self
+                let mut hosts = self
                     .flaky_hosts(eng, arch, alone, c, job.job.spec.machine.as_ref())
                     .await;
+                // One that skipped it has given its answer.
+                let skipped = |r: &&ShardReport| {
+                    r.results
+                        .iter()
+                        .any(|c| &c.name == n && c.status == CommandStatus::Skip)
+                };
+                let mut skippers: Vec<MachineId> = reports
+                    .iter()
+                    .filter(skipped)
+                    .map(|r| r.machine.clone())
+                    .collect();
+                skippers.sort();
+                skippers.dedup();
+                hosts.retain(|h| !skippers.contains(&h.id));
                 // Also a machine that skipped it or gave no proper report.
                 let mut tried: Vec<MachineId> = reports
                     .iter()
@@ -1978,7 +1994,7 @@ impl Core {
                 }
                 let free = hosts.iter().any(|h| h.free && &h.id == choice.machine());
                 reruns
-                    .entry((choice.machine().clone(), alone))
+                    .entry((choice.machine().clone(), alone, skippers))
                     .or_insert_with(|| (choice, free, Vec::new()))
                     .2
                     .push((*c).clone());
@@ -2050,7 +2066,7 @@ impl Core {
             )
             .await?;
         }
-        for ((machine, _), (choice, free, cmds)) in reruns {
+        for ((machine, _, skippers), (choice, free, cmds)) in reruns {
             let names: Vec<&String> = cmds.iter().map(|c| &c.name).collect();
             let mut tried: Vec<MachineId> = names
                 .iter()
@@ -2080,8 +2096,19 @@ impl Core {
             // Only to a machine that can start it now, and not to a slow one:
             // else it goes where it is done first, and that can be the same.
             let pin = free.then_some(machine);
-            self.make_shards(eng, job_id, leg_name, cmds, (avoid, vec![]), pin, true, now)
-                .await?;
+            // Where it skipped itself it never goes again, also not while the
+            // chosen machine is busy.
+            self.make_shards(
+                eng,
+                job_id,
+                leg_name,
+                cmds,
+                (avoid, skippers),
+                pin,
+                true,
+                now,
+            )
+            .await?;
         }
         if !idle {
             return Ok(());
