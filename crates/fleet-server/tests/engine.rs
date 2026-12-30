@@ -1102,6 +1102,325 @@ async fn a_re_run_never_goes_to_a_machine_that_skipped_the_command() {
     assert_eq!(on_desktop.load(Ordering::SeqCst), 2);
 }
 
+fn only_on(command: &str, machines: &[&str]) -> fleet_server::config::SkipConfig {
+    fleet_server::config::SkipConfig {
+        command: command.into(),
+        class: None,
+        machine: None,
+        only_on: machines.iter().map(|m| MachineId::new(*m)).collect(),
+        reason: "needs what only these have".into(),
+    }
+}
+
+fn infra(r: &mut TaskResult) {
+    r.outcome = TaskOutcome::Infra {
+        cause: InfraCause::GuestNeverBooted,
+        detail: "no boot banner".into(),
+    };
+    r.rc = None;
+    r.commands.clear();
+    r.final_lines_seen = false;
+}
+
+fn failing(r: &mut TaskResult) {
+    for c in &mut r.commands {
+        c.status = CommandStatus::Fail;
+        c.rc = Some(1);
+    }
+    r.rc = Some(1);
+}
+
+fn skipping(r: &mut TaskResult) {
+    for c in &mut r.commands {
+        c.status = CommandStatus::Skip;
+    }
+}
+
+/// Which machine got the shards of a job, in order.
+fn shard_hosts(f: &Fleet, job: &JobId) -> Vec<String> {
+    f.offers_of(job, TaskKind::TestShard)
+        .iter()
+        .map(|(m, _)| m.to_string())
+        .collect()
+}
+
+// It failed, and on its re-run the same machine skips it. Nobody is left to
+// run it: the failure stands, and the job ends.
+#[tokio::test]
+async fn a_failure_stands_when_every_machine_left_skipped_the_re_run() {
+    for tied in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = fleet_config(tmp.path());
+        if !tied {
+            cfg.skip.push(only_on("t1", &["mac"]));
+        }
+        let f = Fleet::start_with(tmp.path(), cfg, &["desktop", "mac"], T0).await;
+        f.set_plan(&["t1", "t2"]);
+        let n = Arc::new(AtomicU32::new(0));
+        f.set_hook(move |_, s, r| {
+            if s.kind == TaskKind::TestShard {
+                for c in r.commands.iter_mut().filter(|c| c.name == "t1") {
+                    if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                        c.status = CommandStatus::Fail;
+                        c.rc = Some(1);
+                        r.rc = Some(1);
+                    } else {
+                        c.status = CommandStatus::Skip;
+                    }
+                }
+            }
+            Do::Send
+        });
+        let job = if tied {
+            f.submit(
+                serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["aarch64"], "machine": "mac"}),
+            )
+            .await
+        } else {
+            f.lane_run(SHA_A, &["aarch64"]).await
+        };
+        let done = f.finished(&job.id).await;
+        assert_eq!(done.verdict, Some(Verdict::Fail), "{:?}", done.note);
+        let note = done.note.unwrap_or_default();
+        assert!(note.contains("t1") && note.contains("mac"), "{note}");
+        let tries = f
+            .offers_of(&job.id, TaskKind::TestShard)
+            .iter()
+            .filter(|(_, s)| s.commands.iter().any(|c| c.name == "t1"))
+            .count();
+        assert_eq!(tries, 2, "{:?}", f.offer_log());
+    }
+}
+
+// The same with two machines: one failed and then skipped, one skipped.
+#[tokio::test]
+async fn a_failure_stands_when_the_other_machine_skipped_it_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start_with(
+        tmp.path(),
+        fleet_config(tmp.path()),
+        &["desktop", "mac"],
+        T0,
+    )
+    .await;
+    f.set_plan(&["t1"]);
+    let n = Arc::new(AtomicU32::new(0));
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            match n.fetch_add(1, Ordering::SeqCst) {
+                0 => failing(r),
+                _ => skipping(r),
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Fail), "{:?}", done.note);
+    let mut hosts = shard_hosts(&f, &job.id);
+    assert!(hosts.len() <= 3, "{hosts:?}");
+    hosts.sort();
+    hosts.dedup();
+    assert_eq!(hosts, ["desktop", "mac"]);
+}
+
+// A report that is not whole says nothing, a skip in it neither: the machine
+// may still get the re-run.
+#[tokio::test]
+async fn a_skip_in_a_broken_report_does_not_bar_the_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fleet::start_with(
+        tmp.path(),
+        fleet_config(tmp.path()),
+        &["desktop", "mac"],
+        T0,
+    )
+    .await;
+    f.set_plan(&["t1"]);
+    let n = Arc::new(AtomicU32::new(0));
+    f.set_hook(move |_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            match n.fetch_add(1, Ordering::SeqCst) {
+                0 => failing(r),
+                1 => {
+                    skipping(r);
+                    r.final_lines_seen = false;
+                }
+                _ => {}
+            }
+        }
+        Do::Send
+    });
+    let job = f
+        .submit(serde_json::json!({"kind": "lane-run", "ref": SHA_A, "arches": ["aarch64"], "machine": "mac"}))
+        .await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    assert_eq!(shard_hosts(&f, &job.id), ["mac", "mac", "mac"]);
+}
+
+// Two infrastructure failures on the only machine that may run the command:
+// the others are no way out, whatever forbids it to them.
+#[tokio::test]
+async fn infra_failures_on_the_only_allowed_machine_end_the_job() {
+    // By the settings.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.skip.push(only_on("t1", &["mac"]));
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop", "mac", "pi1"], T0).await;
+    f.set_plan(&["t1"]);
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::TestShard {
+            infra(r);
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError), "{:?}", done.note);
+    assert_eq!(shard_hosts(&f, &job.id), ["mac", "mac"]);
+
+    // Because the other one skipped it.
+    let first = Arc::new(Mutex::new(None::<String>));
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.machines.retain(|m| m.name.as_str() != "pi1");
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop", "mac"], T0).await;
+    f.set_plan(&["t1"]);
+    f.set_hook(move |m, s, r| {
+        if s.kind == TaskKind::TestShard {
+            let mut first = first.lock().unwrap();
+            if first.get_or_insert_with(|| m.to_string()) == m {
+                skipping(r);
+            } else {
+                infra(r);
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError), "{:?}", done.note);
+    assert_eq!(shard_hosts(&f, &job.id).len(), 3);
+}
+
+// The images never get there, and there is no other machine to go to.
+#[tokio::test]
+async fn failed_builds_for_the_only_allowed_machine_end_the_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.skip.push(only_on("t1", &["pi1"]));
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop", "pi1"], T0).await;
+    f.set_plan(&["t1"]);
+    f.set_hook(|_, s, r| {
+        if s.kind == TaskKind::FetchArtifact {
+            r.outcome = TaskOutcome::Infra {
+                cause: InfraCause::LostSsh,
+                detail: "gone".into(),
+            };
+            r.rc = None;
+            r.artifact = None;
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::InfraError), "{:?}", done.note);
+    assert!(f.offers_of(&job.id, TaskKind::TestShard).is_empty());
+}
+
+// The only machine left for a re-run goes away: that wait is told.
+#[tokio::test]
+async fn a_wait_for_the_only_machine_left_is_an_alert_that_names_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.skip.push(only_on("t1", &["desktop", "mac"]));
+    let mut f = Fleet::start_with(tmp.path(), cfg, &["desktop", "mac"], T0).await;
+    f.set_plan(&["t1"]);
+    let hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = hosts.clone();
+    f.set_hook(move |m, s, r| {
+        if s.kind == TaskKind::TestShard {
+            let mut seen = seen.lock().unwrap();
+            seen.push(m.to_string());
+            match seen.len() {
+                1 | 2 => failing(r),
+                _ => {
+                    skipping(r);
+                    return Do::Hold;
+                }
+            }
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    // The other one has the last re-run; the first goes away before it skips.
+    let (second, spec) = loop {
+        let o = f.offers_of(&job.id, TaskKind::TestShard);
+        if o.len() == 3 {
+            break o[2].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let first = hosts.lock().unwrap()[0].clone();
+    assert_ne!(first, second.to_string());
+    f.kill(&first).await;
+    f.release(&second, &spec.id);
+    let mut tries = 0;
+    let told = loop {
+        tries += 1;
+        assert!(tries < 100, "no alert: {:?}", f.offer_log());
+        f.advance(30).await;
+        let e = events_of(&f.core, "alert.leg-waits").await;
+        if let Some(e) = e.first() {
+            break e.detail["why"].as_str().unwrap_or_default().to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(told.contains(&first), "{told}");
+    assert!(
+        told.contains(&format!("{second} (skipped itself there)")),
+        "{told}"
+    );
+}
+
+// A command with `only_on` goes to that machine alone, its re-run too, also
+// with a machine in the settings that came later.
+#[tokio::test]
+async fn an_only_on_command_and_its_re_run_go_to_the_named_machine_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fleet_config(tmp.path());
+    cfg.skip.push(only_on("t1", &["mac"]));
+    let mut later = cfg.machines[1].clone();
+    assert_eq!(later.name.as_str(), "mac");
+    later.name = MachineId::new("mac2");
+    cfg.machines.push(later);
+    let f = Fleet::start_with(tmp.path(), cfg, &["desktop", "mac", "pi1", "mac2"], T0).await;
+    f.set_plan(&["t1", "t2"]);
+    let n = Arc::new(AtomicU32::new(0));
+    f.set_hook(move |_, s, r| {
+        let has = s.commands.iter().any(|c| c.name == "t1");
+        if s.kind == TaskKind::TestShard && has && n.fetch_add(1, Ordering::SeqCst) == 0 {
+            for c in r.commands.iter_mut().filter(|c| c.name == "t1") {
+                c.status = CommandStatus::Fail;
+                c.rc = Some(1);
+            }
+            r.rc = Some(1);
+        }
+        Do::Send
+    });
+    let job = f.lane_run(SHA_A, &["aarch64"]).await;
+    let done = f.finished(&job.id).await;
+    assert_eq!(done.verdict, Some(Verdict::Pass), "{:?}", done.note);
+    let on: Vec<String> = f
+        .offers_of(&job.id, TaskKind::TestShard)
+        .iter()
+        .filter(|(_, s)| s.commands.iter().any(|c| c.name == "t1"))
+        .map(|(m, _)| m.to_string())
+        .collect();
+    assert_eq!(on, ["mac", "mac"]);
+}
+
 #[tokio::test]
 async fn a_policy_refusal_of_an_image_is_an_error_event_and_that_host_is_left_alone() {
     let tmp = tempfile::tempdir().unwrap();

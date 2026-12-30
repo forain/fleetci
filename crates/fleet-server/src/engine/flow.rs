@@ -25,12 +25,25 @@ use fleet_sched::{
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A machine that tests an architecture, for [`Core::settle_skip`].
+/// A machine that tests an architecture.
 struct Tester {
     id: MachineId,
     class: HostClass,
     has_cargo: bool,
     online: bool,
+}
+
+impl Tester {
+    /// Whether the settings and what is known of the machine allow it to run
+    /// `cmd`, and it is not among the `barred`.
+    fn may_run(&self, eng: &Engine, cmd: &PlannedCommand, barred: &[MachineId]) -> bool {
+        !barred.contains(&self.id)
+            && (self.has_cargo || !cmd.needs_cargo || !self.online)
+            && eng
+                .skips
+                .skip_reason(&cmd.name, &self.class, Some(&self.id))
+                .is_none()
+    }
 }
 
 /// An overflow "build" shorter than this found the key in the host's cache.
@@ -156,6 +169,19 @@ fn distrust(r: &mut CommandResult) {
         r.status = CommandStatus::Skip;
         r.detail = Some("reported ok after 0.0 s, nothing shows that it ran".to_string());
     }
+}
+
+/// The note of a failure that nobody is left to try again.
+fn stands_note(name: &str, failed_on: &[MachineId], skippers: &[MachineId]) -> String {
+    let list = |ms: &[MachineId]| {
+        let names: Vec<&str> = ms.iter().map(MachineId::as_str).collect();
+        names.join(", ")
+    };
+    format!(
+        "{name} failed on {}, its re-run skipped itself on {}, no other machine is left: the failure stands",
+        list(failed_on),
+        list(skippers)
+    )
 }
 
 /// Failures and tries of one command over the finished runs of a leg.
@@ -1635,6 +1661,7 @@ impl Core {
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut stranded = false;
             for s in shards {
                 if let Some(st) = eng.task_mut(&s) {
                     if st.state != TaskState::Queued {
@@ -1649,6 +1676,26 @@ impl Core {
                     }
                 }
                 self.save_t(eng, &s).await?;
+                if let Some(st) = eng.task(&s) {
+                    let barred = [&st.meta.excluded[..], &st.meta.skipped_on].concat();
+                    stranded |= self.hosts_left(eng, st, &barred).await.is_empty();
+                }
+            }
+            if stranded {
+                self.finish_leg(
+                    eng,
+                    j,
+                    l,
+                    Verdict::InfraError,
+                    Some(format!(
+                        "{what} failed {total} times for infrastructure reasons and no host is left to try; last on {}: {}",
+                        r.machine,
+                        outcome_text(r)
+                    )),
+                    now,
+                )
+                .await?;
+                continue;
             }
             // A build-only leg has no shard to pull the build along: retry it.
             if own_leg_build_only && j == &t.spec.job && l == &t.meta.leg {
@@ -1719,14 +1766,7 @@ impl Core {
                 return Ok(());
             }
             // Design 8.5: re-place elsewhere, 2 per host and 3 in total.
-            let eligible = match eng
-                .jobs
-                .get(&job_id)
-                .and_then(|j| j.job.spec.machine.clone())
-            {
-                Some(only) => vec![only],
-                None => self.tagged_machines(tester_tag(t.spec.requirements.arch)),
-            };
+            let eligible = self.hosts_left(eng, t, &t.meta.skipped_on).await;
             if images_gone(r) {
                 let note = format!(
                     "shard {}: its images were gone {} times when it was to start; last: {}",
@@ -1828,8 +1868,8 @@ impl Core {
         let mut settled = leg.skipped.clone();
         let mut v =
             fleet_sched::verdict_with_skips(&leg.planned, &reports, &self.cfg.admission, &settled);
+        let testers = self.testers(arch, job.job.spec.machine.as_ref()).await;
         if let Ok(first) = &v {
-            let testers = self.testers(arch, job.job.spec.machine.as_ref()).await;
             let known = settled.len();
             for (name, skips) in &first.skip_reports {
                 let Some(cmd) = leg.planned.iter().find(|c| &c.name == name) else {
@@ -1943,6 +1983,8 @@ impl Core {
         > = BTreeMap::new();
         let mut tried_by: BTreeMap<String, Vec<MachineId>> = BTreeMap::new();
         let mut stalls: BTreeSet<String> = BTreeSet::new();
+        // Failures nobody is left to try again, with the reason.
+        let mut stands: BTreeMap<String, String> = BTreeMap::new();
         for n in v.rerun.iter().filter(|n| !in_flight.contains(n.as_str())) {
             if let (
                 Some(CommandVerdict::NeedsRerun {
@@ -1957,20 +1999,34 @@ impl Core {
                 let mut hosts = self
                     .flaky_hosts(eng, arch, alone, c, job.job.spec.machine.as_ref())
                     .await;
-                // One that skipped it has given its answer.
-                let skipped = |r: &&ShardReport| {
-                    r.results
+                // The machines with this answer, in whole reports: the ledger
+                // does not read the others either.
+                let answered = |status: CommandStatus| -> Vec<MachineId> {
+                    let ms: BTreeSet<&MachineId> = reports
                         .iter()
-                        .any(|c| &c.name == n && c.status == CommandStatus::Skip)
+                        .filter(|r| r.defect().is_none())
+                        .filter(|r| r.results.iter().any(|c| &c.name == n && c.status == status))
+                        .map(|r| &r.machine)
+                        .collect();
+                    ms.into_iter().cloned().collect()
                 };
-                let mut skippers: Vec<MachineId> = reports
-                    .iter()
-                    .filter(skipped)
-                    .map(|r| r.machine.clone())
-                    .collect();
-                skippers.sort();
-                skippers.dedup();
+                // One that skipped it has given its answer.
+                let skippers = answered(CommandStatus::Skip);
                 hosts.retain(|h| !skippers.contains(&h.id));
+                // One that is not online is waited for only if it ran the
+                // command before.
+                let mut failed = answered(CommandStatus::Fail);
+                // Its last failure can be one of its time or of a stalled host.
+                if !failed.contains(failed_on) {
+                    failed.push(failed_on.clone());
+                }
+                let left = testers
+                    .iter()
+                    .any(|t| (t.online || failed.contains(&t.id)) && t.may_run(eng, c, &skippers));
+                if !skippers.is_empty() && !left {
+                    stands.insert(n.clone(), stands_note(n, &failed, &skippers));
+                    continue;
+                }
                 // Also a machine that skipped it or gave no proper report.
                 let mut tried: Vec<MachineId> = reports
                     .iter()
@@ -2007,7 +2063,9 @@ impl Core {
         let outcome = v.outcome;
         let mut failed = v.failed.clone();
         failed.extend(extra_failed.iter().cloned());
-        summary.failed += extra_failed.len() as u32;
+        failed.extend(stands.keys().cloned());
+        summary.failed += (extra_failed.len() + stands.len()) as u32;
+        summary.pending -= stands.len() as u32;
         let flaky_ok = v.flaky_ok.clone();
         let unrunnable = v.unrunnable.clone();
         let skip_list = |accepted: bool| -> String {
@@ -2114,6 +2172,11 @@ impl Core {
             return Ok(());
         }
         let (verdict, note) = match outcome {
+            // The ledger still wants the re-runs.
+            _ if !stands.is_empty() => (
+                Verdict::Fail,
+                Some(stands.into_values().collect::<Vec<_>>().join("; ")),
+            ),
             LedgerOutcome::Pass if !extra_failed.is_empty() => (
                 Verdict::Fail,
                 Some(format!(
@@ -2173,6 +2236,21 @@ impl Core {
             .await
     }
 
+    /// The machines that may still take a shard: not `barred`, and allowed to
+    /// run every command of it. Also those that are not online.
+    async fn hosts_left(&self, eng: &Engine, t: &TaskRow, barred: &[MachineId]) -> Vec<MachineId> {
+        let only = eng
+            .jobs
+            .get(&t.spec.job)
+            .and_then(|j| j.job.spec.machine.as_ref());
+        self.testers(t.spec.requirements.arch, only)
+            .await
+            .into_iter()
+            .filter(|m| t.spec.commands.iter().all(|c| m.may_run(eng, c, barred)))
+            .map(|m| m.id)
+            .collect()
+    }
+
     /// The configured testers of `arch` with whether they can take work now.
     async fn testers(&self, arch: Arch, only: Option<&MachineId>) -> Vec<Tester> {
         self.machine_states()
@@ -2208,17 +2286,10 @@ impl Core {
         testers: &[Tester],
     ) -> Option<SettledSkip> {
         let config = self.cfg.tasks.accepted_skip(&cmd.name, arch);
-        let tried: BTreeSet<&MachineId> = skips.iter().map(|(m, _)| m).collect();
+        let tried: Vec<MachineId> = skips.iter().map(|(m, _)| m.clone()).collect();
         let left: Vec<&Tester> = testers
             .iter()
-            .filter(|t| {
-                !tried.contains(&t.id)
-                    && (t.has_cargo || !cmd.needs_cargo || !t.online)
-                    && eng
-                        .skips
-                        .skip_reason(&cmd.name, &t.class, Some(&t.id))
-                        .is_none()
-            })
+            .filter(|t| t.may_run(eng, cmd, &tried))
             .collect();
         let whole_arch = config.is_some_and(|c| c.whole_arch);
         if !whole_arch && left.iter().any(|t| t.online) {

@@ -8,13 +8,13 @@
 use super::flow::outcome_text;
 use super::store::JobFilter;
 use super::types::{JobMeta, LegState, TaskRow};
-use super::{builder_tag, Engine, LEG_RPI5_BUILD};
+use super::{builder_tag, tester_tag, Engine, LEG_RPI5_BUILD};
 use crate::hub::Core;
 use anyhow::Result;
 use fleet_proto::{
-    board_capability, Arch, JobId, JobKind, JobSpec, MachineId, MachineState, MachineView, TaskId,
-    TaskKind, TaskOutcome, TaskResult, TaskSpec, TaskState, Ts, Verdict, PERF_CAPABILITY,
-    PERF_CMDLINE_CAPABILITY,
+    board_capability, Arch, JobId, JobKind, JobSpec, MachineId, MachineState, MachineView,
+    PlannedCommand, TaskId, TaskKind, TaskOutcome, TaskResult, TaskSpec, TaskState, Ts, Verdict,
+    PERF_CAPABILITY, PERF_CMDLINE_CAPABILITY,
 };
 use fleet_web::{Alert, AlertLevel};
 use serde::{Deserialize, Serialize};
@@ -223,9 +223,66 @@ impl Core {
 
     // -------------------------------------------------- legs nobody can run
 
-    /// Waiting tasks that need something no online machine offers, or that
-    /// wait beside an empty machine that cannot take them. They
-    /// stay queued: that is no fault of the commit.
+    /// Why no machine may take a waiting test shard now, `None` while one is
+    /// online for it. A machine that has just gone may be back in a moment.
+    fn nobody_takes(
+        &self,
+        eng: &Engine,
+        t: &TaskRow,
+        machines: &[(MachineView, bool)],
+        now: Ts,
+    ) -> Option<String> {
+        if t.spec.kind != TaskKind::TestShard {
+            return None;
+        }
+        let r = &t.spec.requirements;
+        let only = eng.jobs.get(&t.spec.job)?.job.spec.machine.as_ref();
+        let mut names = Vec::new();
+        for (m, connected) in machines {
+            let Some(mc) = self.cfg.machine(&m.id) else {
+                continue;
+            };
+            let class = mc.host_class();
+            let barred = |c: &PlannedCommand| {
+                eng.skips
+                    .skip_reason(&c.name, &class, Some(&m.id))
+                    .is_some()
+            };
+            if !m.tags.contains(&tester_tag(r.arch))
+                || only.is_some_and(|o| o != &m.id)
+                || t.spec.commands.iter().any(barred)
+            {
+                continue;
+            }
+            let why = if t.meta.skipped_on.contains(&m.id) {
+                "skipped itself there".to_string()
+            } else if t.meta.excluded.contains(&m.id) {
+                "failed there too often".to_string()
+            } else if t.spec.board.is_none()
+                && eng
+                    .failed_on(t.spec.key.as_ref(), r.arch)
+                    .any(|f| f == &m.id)
+            {
+                "its build failed there".to_string()
+            } else if *connected && m.state == MachineState::Online
+                || m.last_seen.is_some_and(|s| now - s < STUCK_ALERT_S)
+            {
+                return None;
+            } else {
+                state_name(m, *connected)
+            };
+            names.push(format!("{} ({why})", m.id));
+        }
+        Some(if names.is_empty() {
+            "no machine may run it".to_string()
+        } else {
+            format!("no machine may take it now: {}", names.join(", "))
+        })
+    }
+
+    /// Waiting tasks that need something no online machine offers, that wait
+    /// beside an empty machine that cannot take them, or test shards that no
+    /// machine may take. They stay queued: that is no fault of the commit.
     pub(crate) async fn stuck_tasks(&self) -> Vec<Stuck> {
         let machines = self.machine_states().await;
         let now = self.clock.now();
@@ -247,7 +304,8 @@ impl Core {
                     let w = eng.waiting.get(t.id())?;
                     let (_, why) = w.why.iter().find(|(m, _)| m == on)?;
                     Some(format!("{on} {why}"))
-                })?;
+                });
+                let why = why.or_else(|| self.nobody_takes(&eng, t, &machines, now))?;
                 Some(Stuck {
                     task: t.id().clone(),
                     job: t.spec.job.clone(),
