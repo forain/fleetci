@@ -149,8 +149,11 @@ does not, `max_guests` is never reached.
 
 ### `[[skip]]`
 
-`command`, `reason`, and one of `class` and `machine`: the command is never placed there. It still
-has to pass elsewhere, or the leg has no pass.
+`command`, `reason`, and one of `class`, `machine` and `only_on`. With `class` or `machine` the
+command is never placed there. With `only_on` (a list of machines) it is placed on those alone; use it
+for a test that needs hardware few machines have, such as a QEMU with a host GPU, so that a machine
+added later does not get it by default. The command still has to pass where it may run, or the leg has
+no pass.
 
 ### `[lanes]`
 
