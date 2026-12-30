@@ -557,3 +557,67 @@ async fn a_waiting_speed_test_goes_when_its_lane_moves_on() {
         }
     }
 }
+
+fn only_on(command: &str, machine: &str) -> SkipConfig {
+    SkipConfig {
+        command: command.into(),
+        class: None,
+        machine: None,
+        only_on: vec![machine.into()],
+        reason: "needs what only that machine has".into(),
+    }
+}
+
+/// Architecture and machine of every job of a suite.
+fn places(jobs: &[Job], suite: &str) -> Vec<(Arch, String)> {
+    let of = jobs.iter().filter(|j| j.spec.suites == [suite]);
+    of.map(|j| {
+        let on = j.spec.machine.as_ref().expect("a machine is chosen");
+        (j.spec.arches[0], on.to_string())
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_suite_goes_only_to_a_machine_that_may_run_its_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = rig(tmp.path(), ("", &[]), |c| {
+        c.skip.push(only_on("host:one.py", "mac"));
+    })
+    .await;
+    r.settle().await;
+    // The mac has no x86_64 guests, so nothing is started there.
+    assert_eq!(
+        places(&r.jobs().await, "one"),
+        [(Arch::Aarch64, "mac".to_string())]
+    );
+    let t = r.test("host:one.py", Arch::Aarch64).await;
+    assert_eq!(t.note, None);
+    let t = r.test("host:one.py", Arch::X86_64).await;
+    let note = t.note.unwrap();
+    assert!(note.starts_with("no machine may run it: "), "{note}");
+}
+
+#[tokio::test]
+async fn that_no_machine_is_online_is_said_only_while_it_is_true() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = rig(tmp.path(), ("", &[]), |c| {
+        c.skip.push(only_on("host:one.py", "mac"));
+    })
+    .await;
+    // Something else is open: the suites are listed, and none is started.
+    let body = serde_json::json!({"kind": "cargo-check", "ref": SHA_A, "checks": ["none"]});
+    r.f.submit(body).await;
+    r.settle().await;
+    r.f.kill("mac").await;
+    r.f.clock.advance(H);
+    r.f.beat().await;
+    r.f.core.main_tests_pump().await.unwrap();
+    let t = r.test("host:one.py", Arch::Aarch64).await;
+    assert_eq!(t.note.as_deref(), Some("none of its machines is online"));
+    r.f.connect("mac").await;
+    r.f.beat().await;
+    r.f.core.main_tests_pump().await.unwrap();
+    let t = r.test("host:one.py", Arch::Aarch64).await;
+    assert_eq!(t.note, None);
+}

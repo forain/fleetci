@@ -153,7 +153,9 @@ does not, `max_guests` is never reached.
 command is never placed there. With `only_on` (a list of machines) it is placed on those alone; use it
 for a test that needs hardware few machines have, such as a QEMU with a host GPU, so that a machine
 added later does not get it by default. The command still has to pass where it may run, or the leg has
-no pass.
+no pass. `only_on` holds for both architectures; at least one of its machines has to have a tester tag,
+and several entries for one command need a machine in common. The tests of main keep to it as well: a
+suite goes to the machines that may run the most of its commands, and to none that may run none.
 
 ### `[lanes]`
 

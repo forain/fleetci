@@ -186,6 +186,14 @@ impl MainTests {
 }
 
 const NONE_ONLINE: &str = "none of its machines is online";
+/// The starts of the notes of a suite that no machine can take.
+const NONE_HAS: &str = "no machine has: ";
+const NONE_MAY: &str = "no machine may run it: ";
+
+/// A note that holds only until a machine is found.
+fn no_machine(note: &str) -> bool {
+    note == NONE_ONLINE || note.starts_with(NONE_HAS) || note.starts_with(NONE_MAY)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -539,6 +547,40 @@ impl Core {
             .collect()
     }
 
+    /// Those of `machines` that `only_on` leaves the most commands of a
+    /// suite, and none that it leaves nothing.
+    fn allowed(
+        &self,
+        listed: Option<&Listed>,
+        suite: &str,
+        machines: Vec<MachineId>,
+    ) -> Vec<MachineId> {
+        let commands: Vec<&str> = listed
+            .and_then(|l| l.suites.get(suite))
+            .into_iter()
+            .flatten()
+            .filter(|(_, not_applicable)| not_applicable.is_none())
+            .map(|(c, _)| c.as_str())
+            .collect();
+        if commands.is_empty() {
+            return machines;
+        }
+        let runs = |m: &MachineId| {
+            let barred = |c: &str| {
+                self.cfg
+                    .skip
+                    .iter()
+                    .any(|s| s.command == c && !s.only_on.is_empty() && !s.only_on.contains(m))
+            };
+            commands.iter().filter(|c| !barred(c)).count()
+        };
+        let most = machines.iter().map(runs).max().unwrap_or(0);
+        machines
+            .into_iter()
+            .filter(|m| most > 0 && runs(m) == most)
+            .collect()
+    }
+
     async fn main_tests_judge(&self, st: &mut State, now: Ts) -> Result<()> {
         let open: Vec<(String, JobId)> = st
             .runs
@@ -598,6 +640,7 @@ impl Core {
                 .needs;
             let mem = self.cfg.main_tests.mem_mb(suite, arch);
             let others = self.machines_for(arch, &needs, mem, &states);
+            let others = self.allowed(st.listed.get(arch.as_str()), suite, others);
             let new = st.judge(&key, &on, said, &others, now);
             if new {
                 let run = &st.runs[&key];
@@ -759,14 +802,22 @@ impl Core {
                 continue;
             };
             let mem = self.cfg.main_tests.mem_mb(&suite, arch);
-            let able = self.machines_for(arch, &opts.needs, mem, &states);
+            let fit = self.machines_for(arch, &opts.needs, mem, &states);
+            let none_fits = fit.is_empty();
+            let able = self.allowed(st.listed.get(arch.as_str()), &suite, fit);
             let run = st.runs.entry(key).or_default();
+            if able.is_empty() && !none_fits {
+                run.note = Some(format!(
+                    "{NONE_MAY}`only_on` of its commands names none that could"
+                ));
+                continue;
+            }
             if able.is_empty() {
                 let mut lack = opts.needs.clone();
                 if mem > 0 {
                     lack.push(format!("{mem} MB of memory"));
                 }
-                run.note = Some(format!("no machine has: {}", lack.join(", ")));
+                run.note = Some(format!("{NONE_HAS}{}", lack.join(", ")));
                 continue;
             }
             let on = able
@@ -781,8 +832,7 @@ impl Core {
             };
             // Not true any more, and nothing else takes it away before the
             // run has ended.
-            let lacked = |n: &String| n == NONE_ONLINE || n.starts_with("no machine has: ");
-            if run.note.as_ref().is_some_and(lacked) {
+            if run.note.as_deref().is_some_and(no_machine) {
                 run.note = None;
             }
             let kind = if !others_wait && load[&on] == 0 {

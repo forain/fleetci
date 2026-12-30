@@ -680,6 +680,25 @@ impl ServerConfig {
                 if let Some(m) = s.only_on.iter().find(|m| self.machine(m).is_none()) {
                     bail!("[[skip]] {:?}: unknown machine {m}", s.command);
                 }
+                let tests = |m: &MachineConfig| {
+                    m.tags.contains(&MachineTag::TesterX86)
+                        || m.tags.contains(&MachineTag::TesterA64)
+                };
+                if !s.only_on.iter().filter_map(|m| self.machine(m)).any(tests) {
+                    bail!(
+                        "[[skip]] {:?}: no machine of `only_on` runs tests: give one a tester tag",
+                        s.command
+                    );
+                }
+                let same = |o: &&SkipConfig| o.command == s.command && !o.only_on.is_empty();
+                let all = self.skip.iter().filter(same);
+                let common = |m: &&MachineId| all.clone().all(|o| o.only_on.contains(m));
+                if !s.only_on.iter().any(|m| common(&m)) {
+                    bail!(
+                        "[[skip]] {:?}: its `only_on` entries have no machine in common",
+                        s.command
+                    );
+                }
                 continue;
             }
             match (&s.class, &s.machine) {
@@ -839,6 +858,35 @@ mod tests {
             c.skip = vec![wrong];
             assert!(c.validate().is_err());
         }
+    }
+
+    #[test]
+    fn only_on_needs_a_machine_that_can_run_the_command() {
+        let mut c = ServerConfig::from_toml(EXAMPLE).unwrap();
+        let entry = |m: &MachineConfig| SkipConfig {
+            command: "host:needs-a-gpu.py".into(),
+            class: None,
+            machine: None,
+            only_on: vec![m.name.clone()],
+            reason: "needs a QEMU with a host GPU".into(),
+        };
+        c.machines[0].tags = vec![MachineTag::TesterX86];
+        c.machines[1].tags = vec![MachineTag::TesterX86];
+        let (one, two) = (entry(&c.machines[0]), entry(&c.machines[1]));
+
+        // Two entries for one command leave it what both name: nothing.
+        c.skip = vec![one.clone(), two.clone()];
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("have no machine in common"), "{e}");
+        let mut both = two.clone();
+        both.only_on.extend(one.only_on.clone());
+        c.skip = vec![one.clone(), both];
+        c.validate().unwrap();
+
+        c.machines[0].tags = vec![MachineTag::BuilderX86];
+        c.skip = vec![one];
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("no machine of `only_on` runs tests"), "{e}");
     }
 
     #[test]
