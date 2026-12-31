@@ -300,6 +300,9 @@ The merge queue runs only some suites, so that a merge does not take hours. With
   one with a large guest a `mem_mb`.
 - A failure counts against main if the suite has passed on that machine before, or if it fails on two
   machines. Then there is an alert. Lanes and the queue are not touched.
+- The alert goes when every test of the suite has passed again, in whatever job, or when the suite is
+  left out. Until then the suite is run eight times as often once main has moved, and at once when its
+  options change.
 
 The page Tests and `fleet tests` show every test with the time since it last passed on main;
 `fleet tests --older 7` shows what needs a look. Tests that have not passed for `alert_days` raise an

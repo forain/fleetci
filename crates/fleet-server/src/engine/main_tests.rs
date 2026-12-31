@@ -86,6 +86,21 @@ pub struct SuiteOptions {
     pub leave_out: Option<String>,
 }
 
+/// A test's command can be a whole script: enough of it to know it by.
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s.to_string(),
+    }
+}
+
+impl SuiteOptions {
+    /// What of it can change the result of a run.
+    fn how(&self) -> String {
+        format!("{:?} {:?} {:?}", self.kcfg, self.env, self.needs)
+    }
+}
+
 impl MainTests {
     pub fn validate(&self, machine: impl Fn(&MachineId) -> bool) -> Result<()> {
         for (what, on) in &self.offers {
@@ -185,6 +200,8 @@ impl MainTests {
     }
 }
 
+/// A suite that fails on main is due this many times sooner once main has moved.
+const BROKEN_SOONER: i64 = 8;
 const NONE_ONLINE: &str = "none of its machines is online";
 /// The starts of the notes of a suite that no machine can take.
 const NONE_HAS: &str = "no machine has: ";
@@ -234,6 +251,21 @@ struct Run {
     /// Main is at fault, as far as anybody can tell: the job, and why.
     broken: Option<(JobId, String)>,
     note: Option<String>,
+    /// The settings it was last started with, see [`SuiteOptions::how`].
+    how: String,
+}
+
+impl Run {
+    /// Whether it is time for another round. One that fails on main does not
+    /// wait its whole period when its settings or main have changed since.
+    fn due(&self, how: &str, main: &str, every: i64, now: Ts) -> bool {
+        let broken = self.broken.is_some();
+        let every = match broken && self.sha != main {
+            true => every / BROKEN_SOONER,
+            false => every,
+        };
+        (broken && self.how != how) || now - self.done >= every
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -264,6 +296,31 @@ fn test_key(arch: Arch, suite: &str, command: &str) -> String {
 }
 
 impl State {
+    /// Takes back that main is at fault where every test of the suite has
+    /// passed since, in whatever job.
+    fn mend(&mut self, arch: Arch) {
+        let Some(listed) = self.listed.get(arch.as_str()) else {
+            return;
+        };
+        for (suite, commands) in &listed.suites {
+            let Some(run) = self.runs.get_mut(&run_key(arch, suite)) else {
+                continue;
+            };
+            let mut apply = commands.iter().filter(|(_, na)| na.is_none()).peekable();
+            if run.broken.is_none() || apply.peek().is_none() {
+                continue;
+            }
+            let passed = |c: &str| {
+                let t = self.tests.get(&test_key(arch, suite, c));
+                t.is_some_and(|t| t.result == "passed" && t.last_pass > run.done)
+            };
+            if apply.all(|(c, _)| passed(c)) {
+                run.broken = None;
+                run.note = None;
+            }
+        }
+    }
+
     /// Closes the running job of a suite. True when main is newly at fault.
     fn judge(
         &mut self,
@@ -507,6 +564,9 @@ impl Core {
         let ended = std::mem::take(&mut *self.main_results.lock().expect("not poisoned"));
         for rec in &ended {
             self.take_results(&mut st, rec);
+        }
+        if !ended.is_empty() {
+            Arch::ALL.into_iter().for_each(|a| st.mend(a));
         }
         self.main_tests_judge(&mut st, now).await?;
         self.main_tests_list(&mut st, &main, shortest, now).await?;
@@ -769,11 +829,14 @@ impl Core {
                 continue;
             };
             for suite in wanted(listed, &self.of_queue(listed), &self.cfg.main_tests, arch) {
-                let done = st.runs.get(&run_key(arch, suite)).map_or(0, |r| r.done);
-                let Some(every) = self.cfg.main_tests.every_s(suite, arch) else {
+                let cfg = &self.cfg.main_tests;
+                let (Some(every), Ok(opts)) = (cfg.every_s(suite, arch), cfg.of(suite, arch))
+                else {
                     continue;
                 };
-                if now - done >= every {
+                let run = st.runs.get(&run_key(arch, suite));
+                if run.is_none_or(|r| r.due(&opts.how(), main.as_str(), every, now)) {
+                    let done = run.map_or(0, |r| r.done);
                     due.push((done, arch, suite.to_string(), every));
                 }
             }
@@ -845,6 +908,7 @@ impl Core {
             };
             let mut spec = self.main_tests_job(kind, main, vec![arch]);
             spec.suites = vec![suite];
+            run.how = opts.how();
             spec.kcfg = opts.kcfg;
             spec.env = opts.env;
             spec.machine = Some(on.clone());
@@ -962,9 +1026,11 @@ impl Core {
             .filter_map(|(k, r)| {
                 let (_, why) = r.broken.as_ref()?;
                 let (arch, suite) = k.split_once(' ')?;
+                // One that is no longer run could never take it back.
+                self.cfg.main_tests.every_s(suite, arch.parse().ok()?)?;
                 Some(alert(
                     AlertLevel::Bad,
-                    format!("suite {suite} fails on main ({arch}): {why}"),
+                    format!("suite {suite} fails on main ({arch}): {}", clip(why, 160)),
                 ))
             })
             .collect();
@@ -1223,6 +1289,49 @@ mod tests {
         assert!(st.runs["x86_64 s"].broken.is_some());
         assert!(!run(&mut st, "b", Said::Pass, 50));
         assert!(st.runs["x86_64 s"].broken.is_none());
+    }
+
+    #[test]
+    fn a_later_pass_of_any_job_takes_a_failure_back() {
+        let mut st = State::default();
+        run(&mut st, "a", Said::Fail("x".into()), 10);
+        assert!(run(&mut st, "b", Said::Fail("x".into()), 20));
+        st.listed
+            .insert("x86_64".into(), listed(&[("s", &["c", "d"])]));
+        let mut pass = |st: &mut State, c: &str, at: Ts| {
+            let t = st.tests.entry(test_key(Arch::X86_64, "s", c)).or_default();
+            (t.result, t.last_pass) = ("passed".into(), at);
+            st.mend(Arch::X86_64);
+            st.runs["x86_64 s"].broken.is_none()
+        };
+        // Not by an old pass, nor by one of only some of its tests.
+        assert!(!pass(&mut st, "d", 20));
+        assert!(!pass(&mut st, "c", 30));
+        assert!(pass(&mut st, "d", 30));
+    }
+
+    #[test]
+    fn long_commands_are_cut() {
+        assert_eq!(clip("äbc", 3), "äbc");
+        assert_eq!(clip("äbc", 1), "ä…");
+    }
+
+    #[test]
+    fn a_broken_suite_is_run_again_when_something_changed() {
+        let mut r = Run {
+            sha: "m1".into(),
+            done: 1000,
+            how: "h1".into(),
+            ..Default::default()
+        };
+        let day = 86400;
+        assert!(!r.due("h2", "m2", day, 1000 + day / 2));
+        assert!(r.due("h1", "m1", day, 1000 + day));
+        r.broken = Some((JobId::new("j-1"), "x".into()));
+        assert!(!r.due("h1", "m1", day, 1000 + day / 2));
+        assert!(r.due("h2", "m1", day, 1001));
+        assert!(r.due("h1", "m2", day, 1000 + day / 2));
+        assert!(!r.due("h1", "m2", day, 1001));
     }
 
     #[test]
